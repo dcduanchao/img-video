@@ -1,0 +1,24 @@
+{
+  "name": "wanxiang-studio-vue",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "万象放映局 · Vue 3 AI 影像创作台 — 生图 / 生视频 / 无限画布工作台",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite --host 127.0.0.1 --port 5188",
+    "dev:server": "node server.mjs",
+    "build": "vite build",
+    "start": "node server.mjs",
+    "preview": "vite preview --host 127.0.0.1 --port 5188"
+  },
+  "dependencies": {
+    "lucide-vue-next": "^0.468.0",
+    "pptxgenjs": "^3.12.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "vite": "^6.0.7"
+  }
+}

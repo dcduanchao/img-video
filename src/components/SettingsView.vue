@@ -1,0 +1,680 @@
+<script setup>
+import { computed, reactive, ref } from 'vue'
+import {
+  Settings2, Plus, Pencil, Trash2, Check, Star, KeyRound, Globe, Eye, EyeOff, Copy, Download,
+  RotateCcw, Server, Activity, AlertTriangle, X, CheckCircle2, Loader2, PlugZap, Bot, Database,
+  Sparkles, ChevronRight, Layers, Film, Image as ImageIcon, Wand2, ShieldCheck, Clock3, CircleDot,
+  RefreshCw, ListFilter, MessageSquareText,
+} from 'lucide-vue-next'
+import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, toast, persistAll, clearAllData, uid } from '../store.js'
+import { proxied, authHeaders } from '../lib/api.js'
+import { classifyModelIds, extractModelIds } from '../lib/modelClassifier.js'
+import { CHANNEL_PRESETS } from '../lib/presets.js'
+import ModelPicker from './ModelPicker.vue'
+
+const tabs = [
+  { id: 'channels', name: '渠道配置', icon: PlugZap },
+  { id: 'defaults', name: '默认模型', icon: Star },
+  { id: 'enhance', name: '提示词增强', icon: Bot },
+  { id: 'data', name: '数据与诊断', icon: Database },
+]
+const tab = computed({
+  get: () => state.ui.settingsTab || 'channels',
+  set: (v) => { state.ui.settingsTab = v },
+})
+
+const channelModal = reactive({ open: false, mode: 'add', draft: null, showKey: false, testing: false, pullingModels: false, testResult: '', pullSummary: null, saving: false })
+const presetModal = ref(false)
+const deleteTarget = ref(null)
+const copiedDiag = ref(false)
+const resetConfirm = ref(false)
+
+function maskKey(k) { if (!k) return '未填写'; if (k.length <= 8) return '••••••••'; return k.slice(0, 4) + '••••••••' + k.slice(-4) }
+function protocolName(p) {
+  return { auto: '自动识别', openai: 'OpenAI 兼容', agnes: 'Agnes', dashscope: 'DashScope', google: 'Google 原生', seedream: 'Seedream', minimax: 'MiniMax' }[p] || p || '自动识别'
+}
+function defaultBadge(c) {
+  const out = []
+  if (state.settings.defaultImage.channelId === c.id && c.models?.length) out.push('默认生图')
+  if (state.settings.defaultVideo.channelId === c.id && c.videoModels?.length) out.push('默认视频')
+  if (state.settings.promptEnhance.channelId === c.id && c.textModels?.includes(state.settings.promptEnhance.model)) out.push('默认增强')
+  return out
+}
+
+function openAdd() { presetModal.value = true }
+function choosePreset(p) {
+  presetModal.value = false
+  channelModal.mode = 'add'
+  channelModal.draft = {
+    id: uid('ch'), name: p.name === '自定义 OpenAI 兼容服务' ? '我的渠道' : p.name, apiUrl: p.apiUrl, apiKey: '',
+    protocol: p.protocol || 'auto', modelsText: (p.models || []).join('\n'), videoModelsText: (p.videoModels || []).join('\n'),
+    textModelsText: (p.textModels || []).join('\n'), refLimit: 0, enabled: true, apiFormat: 'auto',
+  }
+  channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
+}
+function openEdit(c) {
+  channelModal.mode = 'edit'; channelModal.draft = {
+    id: c.id, name: c.name, apiUrl: c.apiUrl || '', apiKey: c.apiKey || '', protocol: c.protocol || 'auto',
+    modelsText: (c.models || []).join('\n'), videoModelsText: (c.videoModels || []).join('\n'),
+    textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, enabled: c.enabled !== false,
+  }
+  channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
+}
+function parseLines(text) { return [...new Set(String(text || '').split(/[\n,，]+/).map((s) => s.trim()).filter(Boolean))] }
+
+function saveChannel() {
+  const d = channelModal.draft
+  if (!d.name.trim()) { toast('请填写渠道名称', 'error'); return }
+  if (!d.apiUrl.trim()) { toast('请填写 API 地址', 'error'); return }
+  const models = parseLines(d.modelsText); const videoModels = parseLines(d.videoModelsText); const textModels = parseLines(d.textModelsText)
+  if (!models.length && !videoModels.length && !textModels.length) { toast('至少填写一个图像、视频或文本模型', 'error'); return }
+  const payload = {
+    id: d.id, name: d.name.trim(), apiUrl: d.apiUrl.trim().replace(/\/+$/, ''), apiKey: d.apiKey.trim(), protocol: d.protocol,
+    models, videoModels, textModels, refLimit: Number(d.refLimit) || 8, enabled: d.enabled !== false,
+  }
+  const idx = state.settings.channels.findIndex((c) => c.id === d.id)
+  if (idx >= 0) state.settings.channels[idx] = payload
+  else state.settings.channels.push(payload)
+  // 提示词增强若选中了被移除的文本模型，自动修复选择
+  if (state.settings.promptEnhance.channelId === payload.id && !payload.textModels.includes(state.settings.promptEnhance.model)) {
+    state.settings.promptEnhance = payload.textModels.length
+      ? { channelId: payload.id, model: payload.textModels[0] }
+      : { channelId: '', model: '' }
+  }
+  // 修复默认模型
+  if (payload.models.length) {
+    const g = imageGroups.value.find((x) => x.id === payload.id)
+    if (g && !g.models.includes(state.settings.defaultImage.model)) {
+      const dg = imageGroups.value.find((x) => x.id === state.settings.defaultImage.channelId && x.models.includes(state.settings.defaultImage.model))
+      if (!dg) state.settings.defaultImage = { channelId: g.id, model: g.models[0] }
+    }
+  }
+  if (payload.videoModels.length) {
+    const g = videoGroups.value.find((x) => x.id === payload.id)
+    if (g && !g.models.includes(state.settings.defaultVideo.model)) {
+      const dg = videoGroups.value.find((x) => x.id === state.settings.defaultVideo.channelId && x.models.includes(state.settings.defaultVideo.model))
+      if (!dg) state.settings.defaultVideo = { channelId: g.id, model: g.models[0] }
+    }
+  }
+  channelModal.open = false
+  persistAll()
+  toast(idx >= 0 ? '渠道已更新' : '渠道已添加')
+}
+
+function removeChannel(c) {
+  deleteTarget.value = c
+}
+function confirmRemove() {
+  const c = deleteTarget.value
+  if (!c) return
+  const idx = state.settings.channels.findIndex((x) => x.id === c.id)
+  if (idx >= 0) state.settings.channels.splice(idx, 1)
+  if (state.settings.defaultImage.channelId === c.id) {
+    const g = imageGroups.value[0]; state.settings.defaultImage = g ? { channelId: g.id, model: g.models[0] } : { channelId: '', model: '' }
+  }
+  if (state.settings.defaultVideo.channelId === c.id) {
+    const g = videoGroups.value[0]; state.settings.defaultVideo = g ? { channelId: g.id, model: g.models[0] } : { channelId: '', model: '' }
+  }
+  if (state.settings.promptEnhance.channelId === c.id) state.settings.promptEnhance = { channelId: '', model: '' }
+  deleteTarget.value = null
+  persistAll()
+  toast('渠道已删除')
+}
+
+const defaultImageChoice = computed({
+  get: () => state.settings.defaultImage,
+  set: (v) => { state.settings.defaultImage = { channelId: v.channelId, model: v.model }; if (state.studio.imageChannelId === '' || !findChannel(state.studio.imageChannelId)) { state.studio.imageChannelId = v.channelId; state.studio.imageModel = v.model } persistAll(); toast('默认生图模型已保存') },
+})
+const defaultVideoChoice = computed({
+  get: () => state.settings.defaultVideo,
+  set: (v) => { state.settings.defaultVideo = { channelId: v.channelId, model: v.model }; persistAll(); toast('默认视频模型已保存') },
+})
+const enhanceEnabled = computed(() => textGroups.value.some((g) => g.id === state.settings.promptEnhance.channelId && g.models.includes(state.settings.promptEnhance.model)))
+const enhanceChoice = computed({
+  get: () => ({ channelId: state.settings.promptEnhance.channelId || '', model: state.settings.promptEnhance.model || '' }),
+  set: (v) => { state.settings.promptEnhance = { channelId: v.channelId, model: v.model }; persistAll(); toast('提示词增强模型已保存') },
+})
+const enhanceChannel = computed(() => findChannel(enhanceChoice.value.channelId))
+const enhanceChannelKinds = computed(() => {
+  const c = enhanceChannel.value
+  if (!c) return []
+  const kinds = []
+  if (c.models?.length) kinds.push(`图像生图（${c.models.length}）`)
+  if (c.videoModels?.length) kinds.push(`视频生成（${c.videoModels.length}）`)
+  if (c.textModels?.length) kinds.push(`提示词增强（${c.textModels.length}）`)
+  return kinds
+})
+function enableEnhance() {
+  const first = textGroups.value[0]
+  if (!first) { toast('请先在渠道配置里为渠道拉取或填写文本 / 增强模型', 'info'); return }
+  state.settings.promptEnhance = { channelId: first.id, model: first.models[0] }
+  persistAll()
+  toast('已启用对话模型增强，可在上方切换渠道与文本模型')
+}
+
+async function testChannel() {
+  const d = channelModal.draft
+  if (!d.apiUrl) { channelModal.testResult = '请先填写 API 地址'; return }
+  channelModal.testing = true; channelModal.testResult = ''
+  try {
+    const r = await proxied(`${d.apiUrl.replace(/\/+$/, '')}/models`, { headers: authHeaders({ ...d, apiKey: d.apiKey }) }, 20000)
+    if (r.ok) channelModal.testResult = `连接成功 · HTTP ${r.status} · 返回 ${extractModelIds(r.json).length} 个模型`
+    else channelModal.testResult = `上游返回 HTTP ${r.status}：${r.json?.error?.message || r.bodyText?.slice(0, 100) || '请检查密钥或地址'}`
+  } catch (e) { channelModal.testResult = `连接失败：${String(e.message || e)}` }
+  finally { channelModal.testing = false }
+}
+
+/** 通过 {apiUrl}/models 拉取模型，并按图像 / 视频 / 文本（提示词增强）自动筛选归类。 */
+async function pullChannelModels() {
+  const d = channelModal.draft
+  if (!d.apiUrl.trim()) { toast('请先填写 API 地址', 'info'); return }
+  if (channelModal.pullingModels) return
+  channelModal.pullingModels = true; channelModal.testResult = ''; channelModal.pullSummary = null
+  try {
+    const r = await proxied(`${d.apiUrl.replace(/\/+$/, '')}/models`, { headers: authHeaders({ ...d, apiKey: d.apiKey }) }, 30000)
+    if (!r.ok) throw new Error(`上游返回 HTTP ${r.status}：${r.json?.error?.message || r.bodyText?.slice(0, 120) || '请检查密钥或地址'}`)
+    const ids = extractModelIds(r.json)
+    if (!ids.length) throw new Error('上游 /models 没有返回任何模型，请确认地址是否指向兼容 /v1/models 的网关')
+    const classified = classifyModelIds(ids)
+    d.modelsText = [...new Set([...parseLines(d.modelsText), ...classified.image])].join('\n')
+    d.videoModelsText = [...new Set([...parseLines(d.videoModelsText), ...classified.video])].join('\n')
+    d.textModelsText = [...new Set([...parseLines(d.textModelsText), ...classified.text])].join('\n')
+    channelModal.pullSummary = {
+      total: ids.length, image: classified.image.length, video: classified.video.length, text: classified.text.length, skipped: classified.skipped.length,
+      skippedSamples: classified.skipped.slice(0, 6),
+    }
+    channelModal.testResult = `拉取成功：共 ${ids.length} 个模型，已筛选并写入下方目录 —— 图像 ${classified.image.length}、视频 ${classified.video.length}、文本/增强 ${classified.text.length}，过滤 Embedding / TTS / Whisper 等非生成类 ${classified.skipped.length} 个。`
+    toast('已从 /v1/models 拉取并筛选模型，可继续手动增删')
+  } catch (e) {
+    channelModal.testResult = `拉取模型失败：${String(e.message || e)}`
+  } finally { channelModal.pullingModels = false }
+}
+
+function copyDiag() {
+  const text = state.diagnostics.length
+    ? state.diagnostics.map((d) => `[${d.time}] ${d.kind} · ${d.channel || ''} · ${d.model || ''}\n${d.message}`).join('\n\n')
+    : '暂无失败诊断记录。'
+  navigator.clipboard?.writeText(text).then(() => { copiedDiag.value = true; toast('诊断信息已复制', 'info', 1400); setTimeout(() => copiedDiag.value = false, 1800) }).catch(() => toast('复制失败', 'error'))
+}
+function exportData() {
+  const data = {
+    exportedAt: new Date().toISOString(), app: 'wanxiang-studio', settings: state.settings,
+    gallery: state.gallery, history: state.history.map((h) => ({ ...h, src: h.src?.startsWith('data:') ? '[data-url]' : h.src })),
+    canvases: state.canvases, usage: state.usage,
+  }
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `wanxiang-backup-${new Date().toISOString().slice(0, 10)}.json`; a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500)
+  toast('备份文件已导出')
+}
+function doReset() {
+  resetConfirm.value = false
+  clearAllData()
+  tab.value = 'channels'
+  state.studio.imageChannelId = 'local-channel'; state.studio.imageModel = 'gpt-image-2'
+  state.studio.vChannelId = ''; state.studio.vModel = ''
+}
+function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
+</script>
+
+<template>
+  <div class="settings page">
+    <div class="page-head">
+      <div>
+        <h1 class="page-title">设置</h1>
+        <p class="page-sub">管理模型渠道、默认模型、提示词增强与本地数据。所有配置保存在当前浏览器。</p>
+      </div>
+      <div class="head-right"><span class="local-pill"><ShieldCheck :size="13" /> 本机存储 · 密钥不上传</span></div>
+    </div>
+
+    <div class="settings-layout">
+      <aside class="set-tabs">
+        <button v-for="t in tabs" :key="t.id" :class="{ active: tab === t.id }" @click="tab = t.id">
+          <span class="tab-ico"><component :is="t.icon" :size="16" /></span><span>{{ t.name }}</span><ChevronRight :size="14" class="chev" />
+        </button>
+        <div class="set-help">
+          <strong>三步开始创作</strong>
+          <ol><li>添加一个模型服务并填写 API Key</li><li>选择默认图像模型或视频模型</li><li>回到工作台保存并开始生成</li></ol>
+        </div>
+        <div class="set-server">
+          <div><Server :size="14" /> 本地服务</div>
+          <span :class="{ ok: state.server.ok }"><i></i>{{ state.server.ok ? '运行中' : '未连接' }}</span>
+          <div class="server-line">ffmpeg：{{ state.server.ffmpeg ? '已就绪（视频拼接可用）' : '未检测到' }}</div>
+          <div class="server-line">端口：8787 / Vite 代理 5188</div>
+        </div>
+      </aside>
+
+      <main class="set-main">
+        <!-- 渠道 -->
+        <template v-if="tab === 'channels'">
+          <div class="sec-head">
+            <div><h2>模型渠道</h2><p>图像模型与视频模型分开管理，同一渠道可同时提供两类模型。</p></div>
+            <button class="btn btn-dark" @click="openAdd"><Plus :size="15" /> 添加渠道</button>
+          </div>
+          <div class="channel-grid">
+            <article v-for="c in state.settings.channels" :key="c.id" class="channel-card" :class="{ disabled: c.enabled === false }">
+              <div class="ch-head">
+                <div class="ch-logo" :style="{ background: 'linear-gradient(135deg,#2d2a26,#161412)' }">{{ (c.name || '渠').slice(0, 1) }}</div>
+                <div class="ch-title">
+                  <h3>{{ c.name }} <span v-if="c.builtin" class="badge">内置</span></h3>
+                  <div class="ch-url">{{ c.apiUrl || '未填写 API 地址' }}</div>
+                </div>
+                <button class="icon-btn" title="编辑渠道" @click="openEdit(c)"><Pencil :size="15" /></button>
+              </div>
+              <div class="ch-badges">
+                <span class="badge">{{ protocolName(c.protocol) }}</span>
+                <span v-for="b in defaultBadge(c)" :key="b" class="badge badge-accent"><Star :size="10" fill="currentColor" /> {{ b }}</span>
+                <span v-if="c.enabled === false" class="badge badge-red">已停用</span>
+              </div>
+              <div class="ch-models">
+                <div class="ch-model-row"><span class="ch-label"><ImageIcon :size="12" /> 图像模型</span><span class="ch-count">{{ (c.models || []).length }}</span></div>
+                <div class="ch-chips">
+                  <span v-for="m in (c.models || []).slice(0, 5)" :key="m" class="model-chip">{{ m }}</span>
+                  <span v-if="(c.models || []).length > 5" class="model-more">+{{ c.models.length - 5 }}</span>
+                  <span v-if="!(c.models || []).length" class="muted small">未配置图像模型</span>
+                </div>
+                <div class="ch-model-row" style="margin-top: 11px"><span class="ch-label"><Film :size="12" /> 视频模型</span><span class="ch-count">{{ (c.videoModels || []).length }}</span></div>
+                <div class="ch-chips">
+                  <span v-for="m in (c.videoModels || []).slice(0, 3)" :key="m" class="model-chip video">{{ m }}</span>
+                  <span v-if="(c.videoModels || []).length > 3" class="model-more">+{{ c.videoModels.length - 3 }}</span>
+                  <span v-if="!(c.videoModels || []).length" class="muted small">未配置视频模型</span>
+                </div>
+                <div class="ch-model-row" style="margin-top: 11px"><span class="ch-label"><MessageSquareText :size="12" /> 文本 / 增强模型</span><span class="ch-count">{{ (c.textModels || []).length }}</span></div>
+                <div class="ch-chips">
+                  <span v-for="m in (c.textModels || []).slice(0, 3)" :key="m" class="model-chip text">{{ m }}</span>
+                  <span v-if="(c.textModels || []).length > 3" class="model-more">+{{ c.textModels.length - 3 }}</span>
+                  <span v-if="!(c.textModels || []).length" class="muted small">未配置文本模型（可在编辑渠道里从 /v1/models 拉取筛选）</span>
+                </div>
+              </div>
+              <div class="ch-foot">
+                <div class="key-state" :class="{ has: keyPresent(c) }"><KeyRound :size="12" /> {{ keyPresent(c) ? maskKey(c.apiKey) : '未填写 API Key' }}</div>
+                <div class="ch-actions">
+                  <button v-if="(c.models || []).length" class="mini-action" title="设为默认生图渠道" @click="state.settings.defaultImage = { channelId: c.id, model: c.models[0] }; persistAll(); toast('已设为默认生图渠道')">设默认生图</button>
+                  <button v-if="(c.videoModels || []).length" class="mini-action" title="设为默认视频渠道" @click="state.settings.defaultVideo = { channelId: c.id, model: c.videoModels[0] }; persistAll(); toast('已设为默认视频渠道')">设默认视频</button>
+                  <button v-if="(c.textModels || []).length" class="mini-action" title="设为提示词增强渠道（使用其第一个文本模型）" @click="state.settings.promptEnhance = { channelId: c.id, model: c.textModels[0] }; persistAll(); toast('已设为默认提示词增强渠道')">设默认增强</button>
+                  <button v-if="!c.builtin" class="mini-action danger" title="删除渠道" @click="removeChannel(c)"><Trash2 :size="12" /></button>
+                </div>
+              </div>
+            </article>
+            <button class="channel-add-card" @click="openAdd"><Plus :size="22" /><span>添加新的模型服务</span><small>OpenAI 兼容 / 火山方舟 / Agnes / 通义千问 / MiniMax …</small></button>
+          </div>
+        </template>
+
+        <!-- 默认模型 -->
+        <template v-else-if="tab === 'defaults'">
+          <div class="sec-head"><div><h2>默认模型</h2><p>工作台与画布新建任务时优先使用这里的默认选择。</p></div></div>
+          <div class="default-grid">
+            <div class="default-card">
+              <div class="dc-icon warm"><ImageIcon :size="22" /></div>
+              <h3>默认图像模型</h3>
+              <p>文生图、图生图、电商套图、服饰穿戴与画布出图默认使用。</p>
+              <ModelPicker v-model="defaultImageChoice" :groups="imageGroups" placeholder="选择一个图像模型" />
+              <div class="dc-summary"><span>当前渠道</span><strong>{{ findChannel(defaultImageChoice.channelId)?.name || '未选择' }}</strong></div>
+              <div class="dc-summary"><span>当前模型</span><strong>{{ defaultImageChoice.model || '未选择' }}</strong></div>
+            </div>
+            <div class="default-card">
+              <div class="dc-icon cool"><Film :size="22" /></div>
+              <h3>默认视频模型</h3>
+              <p>文生视频、图生视频、首尾帧与画布视频配置节点默认使用。</p>
+              <ModelPicker v-model="defaultVideoChoice" :groups="videoGroups" placeholder="选择一个视频模型" />
+              <div class="dc-summary"><span>当前渠道</span><strong>{{ findChannel(defaultVideoChoice.channelId)?.name || '未选择' }}</strong></div>
+              <div class="dc-summary"><span>当前模型</span><strong>{{ defaultVideoChoice.model || '未选择' }}</strong></div>
+            </div>
+          </div>
+          <div class="info-banner"><Sparkles :size="16" /><div><strong>提示</strong><span>如果当前默认模型所属渠道被停用或删除，系统会自动回退到第一个可用模型；也可以随时在工作台的模型选择器中为单次任务改用其他模型。</span></div></div>
+          <div class="sec-head" style="margin-top: 26px"><div><h2>参考图容量</h2><p>渠道未单独设置时，图生图编辑最多发送的参考图张数。</p></div></div>
+          <div class="inline-setting"><label>默认参考图上限</label><div class="stepper"><button @click="state.settings.autoRefLimit = Math.max(1, state.settings.autoRefLimit - 1); persistAll()">−</button><span>{{ state.settings.autoRefLimit }} 张</span><button @click="state.settings.autoRefLimit = Math.min(20, state.settings.autoRefLimit + 1); persistAll()">+</button></div><small>单张 ≤10MB、合计 ≤16MB 的限制保持不变</small></div>
+        </template>
+
+        <!-- 提示词增强 -->
+        <template v-else-if="tab === 'enhance'">
+          <div class="sec-head"><div><h2>提示词增强模型</h2><p>渠道可与生图 / 视频共用，但提示词增强使用渠道自己的文本模型目录，独立选择模型、互不冲突。</p></div></div>
+          <div class="enhance-card">
+            <div class="enhance-left">
+              <div class="ec-icon"><Bot :size="22" /></div>
+              <h3>对话模型配置</h3>
+              <p>选择任意一个支持 <code>/chat/completions</code> 的渠道，并从该渠道的「文本 / 增强模型」里指定模型。未启用时，工作台会回退到本地规则润色，不消耗任何额度。</p>
+              <template v-if="enhanceEnabled">
+                <div class="form-row">
+                  <label>渠道与增强模型 <span class="muted">· 仅显示文本 / 增强模型</span></label>
+                  <ModelPicker v-model="enhanceChoice" :groups="textGroups" placeholder="选择提示词增强模型" />
+                </div>
+                <div class="enhance-channel-box">
+                  <div class="ecb-head"><strong>{{ enhanceChannel?.name }}</strong><span>{{ enhanceChannel?.apiUrl }}</span></div>
+                  <div class="ecb-kinds"><span v-for="k in enhanceChannelKinds" :key="k" class="chip chip-soft">{{ k }}</span></div>
+                  <p v-if="enhanceChannelKinds.length > 1">同一渠道可同时服务多类任务：生图、视频与提示词增强各自使用对应模型目录里的模型，互不影响。</p>
+                  <p v-else>在渠道配置里为它添加图像 / 视频模型后，也可以继续用同一渠道做生图或视频。</p>
+                </div>
+                <div class="enhance-actions"><button class="btn btn-dark" @click="toast('提示词增强配置已保存')"><Check :size="14" /> 保存配置</button><button class="btn" @click="state.settings.promptEnhance = { channelId: '', model: '' }; persistAll(); toast('已停用对话模型增强，使用本地规则润色', 'info')"><RotateCcw :size="14" /> 停用并恢复本地润色</button></div>
+              </template>
+              <div v-else class="enhance-empty">
+                <p>当前未启用对话模型增强，工作台「智能增强」会使用本地规则润色。</p>
+                <div class="enhance-empty-actions">
+                  <button class="btn btn-dark" :disabled="!textGroups.length" @click="enableEnhance"><Bot :size="14" /> 启用对话模型增强</button>
+                  <button class="btn" @click="tab = 'channels'"><PlugZap :size="14" /> 去渠道配置 / 拉取文本模型</button>
+                </div>
+                <small v-if="!textGroups.length">还没有渠道包含文本模型：在「渠道配置」添加或编辑渠道时，点击「从 /v1/models 拉取并筛选」，或在「文本 / 增强模型」里手动填写。</small>
+                <small v-else>已发现 {{ textGroups.length }} 个可用渠道、{{ textGroups.reduce((n, g) => n + g.models.length, 0) }} 个文本模型，点击上方按钮选择。</small>
+              </div>
+            </div>
+            <div class="enhance-right">
+              <div class="preview-label">增强效果预览</div>
+              <div class="preview-card">
+                <span class="pv-tag">输入</span>
+                <p>雨夜东京街头，撑伞的人</p>
+                <div class="pv-arrow"><Wand2 :size="16" /></div>
+                <span class="pv-tag accent">{{ enhanceEnabled ? '对话模型增强后' : '本地润色示例' }}</span>
+                <p class="pv-result">雨夜东京街头，撑着透明雨伞的独行者走过湿润的斑马线，珊瑚色与青色霓虹倒映在积水里，低机位广角构图，浅景深，电影级冷暖对比光线，赛博朋克动画电影质感，高细节，35mm 胶片颗粒。</p>
+              </div>
+              <div class="status-line"><span :class="{ on: enhanceEnabled }"><i></i>{{ enhanceEnabled ? `已启用对话模型增强 · ${enhanceChoice.model}` : '当前使用本地规则润色' }}</span></div>
+            </div>
+          </div>
+        </template>
+
+        <!-- 数据与诊断 -->
+        <template v-else>
+          <div class="sec-head"><div><h2>数据与诊断</h2><p>历史、素材库、画布与配置都保存在当前浏览器；失败请求会记录在本页诊断缓冲中。</p></div></div>
+          <div class="data-grid">
+            <div class="data-card">
+              <div class="data-card-head"><div><h3>本地数据</h3><p>共 {{ state.history.length }} 条历史 · {{ state.gallery.length }} 件素材 · {{ state.canvases.length }} 张画布</p></div><Database :size="18" /></div>
+              <div class="data-actions">
+                <button class="btn" @click="exportData"><Download :size="14" /> 导出 JSON 备份</button>
+                <button class="btn" @click="resetConfirm = true"><RotateCcw :size="14" /> 清空全部数据</button>
+              </div>
+              <div class="data-stat-row"><div><span>历史记录</span><strong>{{ state.history.length }}</strong></div><div><span>素材库</span><strong>{{ state.gallery.length }}</strong></div><div><span>画布</span><strong>{{ state.canvases.length }}</strong></div><div><span>已用资产</span><strong>{{ Object.keys(state.assets).length }}</strong></div></div>
+            </div>
+            <div class="data-card">
+              <div class="data-card-head"><div><h3>运行环境</h3><p>本地代理与本机 ffmpeg 检测结果</p></div><Activity :size="18" /></div>
+              <div class="env-row"><span>本地 API 服务（8787）</span><span class="status-dot" :class="{ on: state.server.ok }"><i></i>{{ state.server.ok ? '在线' : '未连接' }}</span></div>
+              <div class="env-row"><span>ffmpeg 视频拼接</span><span class="status-dot" :class="{ on: state.server.ffmpeg }"><i></i>{{ state.server.ffmpeg ? '可用' : '未安装' }}</span></div>
+              <div class="env-row"><span>浏览器</span><span class="muted small">IndexedDB + localStorage</span></div>
+              <div class="env-row"><span>上传体积限制</span><span class="muted small">图片单张 10MB · 视频片段 80MB</span></div>
+            </div>
+          </div>
+
+          <div class="diag-head"><div><h3>失败请求诊断 <span class="badge">{{ state.diagnostics.length }}</span></h3><p>只记录失败请求的渠道、模型与错误摘要，最多 100 条，刷新页面后清空。</p></div><div class="diag-actions"><button class="btn btn-sm" :disabled="!state.diagnostics.length" @click="copyDiag"><Check v-if="copiedDiag" :size="13" /><Copy v-else :size="13" /> {{ copiedDiag ? '已复制' : '复制全部' }}</button><button class="btn btn-sm" :disabled="!state.diagnostics.length" @click="state.diagnostics.splice(0)"><Trash2 :size="13" /> 清空</button></div></div>
+          <div class="diag-list">
+            <div v-if="!state.diagnostics.length" class="diag-empty"><CheckCircle2 :size="20" /><span>暂无失败请求，一切顺利。</span></div>
+            <div v-for="d in state.diagnostics" :key="d.id" class="diag-row">
+              <div class="diag-ico"><AlertTriangle :size="15" /></div>
+              <div class="diag-main"><div class="diag-title"><span class="badge">{{ d.kind === 'video' ? '视频' : '图像' }}</span><strong>{{ d.channel }}</strong><span>{{ d.model }}</span><time>{{ new Date(d.time).toLocaleTimeString('zh-CN') }}</time></div><p>{{ d.message }}</p></div>
+            </div>
+          </div>
+        </template>
+      </main>
+    </div>
+
+    <!-- 预置选择 -->
+    <Transition name="fade">
+      <div v-if="presetModal" class="modal-scrim" @click.self="presetModal = false">
+        <div class="preset-modal">
+          <div class="modal-head"><div><h3>添加模型服务</h3><p>选择一个预置渠道快速填入地址与模型，也可以从自定义开始。</p></div><button class="icon-btn" @click="presetModal = false"><X :size="18" /></button></div>
+          <div class="preset-grid">
+            <button v-for="p in CHANNEL_PRESETS" :key="p.id" class="preset-item" @click="choosePreset(p)">
+              <div class="preset-top"><strong>{{ p.name }}</strong><span class="badge">{{ p.id === 'custom' ? '自定义' : '预置' }}</span></div>
+              <p>{{ p.hint }}</p>
+              <div class="preset-meta"><span>{{ (p.models || []).length }} 图像</span><span>{{ (p.videoModels || []).length }} 视频</span><ChevronRight :size="14" /></div>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 渠道编辑 -->
+    <Transition name="fade">
+      <div v-if="channelModal.open" class="modal-scrim" @click.self="channelModal.open = false">
+        <div class="channel-modal">
+          <div class="modal-head"><div><h3>{{ channelModal.mode === 'edit' ? '编辑渠道' : '添加渠道' }}</h3><p>一个渠道可同时用于图像、视频与提示词增强，每类模型独立指定、互不影响。API 密钥只保存在当前浏览器。</p></div><button class="icon-btn" @click="channelModal.open = false"><X :size="18" /></button></div>
+          <div class="modal-body">
+            <div class="form-grid two">
+              <div class="form-row"><label>渠道名称</label><input v-model="channelModal.draft.name" class="input" placeholder="例如：我的 OpenAI 网关" /></div>
+              <div class="form-row"><label>接口协议</label><select v-model="channelModal.draft.protocol" class="select"><option value="auto">自动识别（按模型 ID）</option><option value="openai">通用 OpenAI 兼容</option><option value="agnes">Agnes</option><option value="dashscope">阿里云百炼 DashScope</option><option value="seedream">火山 Seedream</option><option value="minimax">MiniMax 原生</option><option value="google">Google Gemini 原生</option></select></div>
+            </div>
+            <div class="form-grid two">
+              <div class="form-row"><label>API 地址</label><input v-model="channelModal.draft.apiUrl" class="input mono" placeholder="https://api.example.com/v1" /></div>
+              <div class="form-row"><label>API Key <span class="muted">· 可选（本地网关可留空）</span></label><div class="key-input"><input v-model="channelModal.draft.apiKey" :type="channelModal.showKey ? 'text' : 'password'" class="input" placeholder="sk-…" autocomplete="off" /><button class="icon-btn" @click="channelModal.showKey = !channelModal.showKey"><EyeOff v-if="channelModal.showKey" :size="15" /><Eye v-else :size="15" /></button></div></div>
+            </div>
+            <div class="pull-row">
+              <button class="btn btn-sm" :disabled="channelModal.pullingModels" @click="pullChannelModels"><Loader2 v-if="channelModal.pullingModels" :size="13" class="spin" /><ListFilter v-else :size="13" /> {{ channelModal.pullingModels ? '正在拉取 /v1/models…' : '从 /v1/models 拉取并筛选模型' }}</button>
+              <span>自动归类为 图像 / 视频 / 文本（提示词增强），并过滤 Embedding、TTS、Whisper、Moderation 等非生成模型</span>
+            </div>
+            <div class="form-grid two">
+              <div class="form-row"><label>图像模型 <span class="muted">· 每行一个，可留空</span></label><textarea v-model="channelModal.draft.modelsText" class="textarea mono" rows="5" placeholder="gpt-image-2&#10;gpt-image-2.6"></textarea></div>
+              <div class="form-row"><label>视频模型 <span class="muted">· 每行一个，可留空</span></label><textarea v-model="channelModal.draft.videoModelsText" class="textarea mono" rows="5" placeholder="doubao-seedance-2-0-260128"></textarea></div>
+            </div>
+            <div class="form-row text-model-row"><label><MessageSquareText :size="13" /> 文本 / 提示词增强模型 <span class="muted">· 每行一个；与图像、视频模型分开指定，供提示词增强选择</span></label><textarea v-model="channelModal.draft.textModelsText" class="textarea mono" rows="4" placeholder="gpt-4o-mini&#10;qwen-plus&#10;deepseek-chat"></textarea></div>
+            <div class="form-grid two">
+              <div class="form-row"><label>参考图上限 <span class="muted">· 0 表示使用全局默认</span></label><input v-model.number="channelModal.draft.refLimit" type="number" min="0" max="20" class="input" /></div>
+              <div class="form-row"><label>渠道状态</label><label class="toggle-row"><input v-model="channelModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>{{ channelModal.draft.enabled ? '启用，可在工作台选择' : '停用，隐藏在工作台之外' }}</span></label></div>
+            </div>
+            <div v-if="channelModal.testResult" class="test-result" :class="{ ok: /成功|无需/.test(channelModal.testResult) }">{{ channelModal.testResult }}</div>
+            <div v-if="channelModal.pullSummary" class="pull-summary">
+              <span class="badge badge-accent">图像 {{ channelModal.pullSummary.image }}</span>
+              <span class="badge">视频 {{ channelModal.pullSummary.video }}</span>
+              <span class="badge">文本 / 增强 {{ channelModal.pullSummary.text }}</span>
+              <span class="badge">已过滤 {{ channelModal.pullSummary.skipped }}</span>
+              <span v-if="channelModal.pullSummary.skippedSamples.length" class="muted small">忽略示例：{{ channelModal.pullSummary.skippedSamples.join('、') }}</span>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button class="btn" :disabled="channelModal.testing" @click="testChannel"><Loader2 v-if="channelModal.testing" :size="14" class="spin" /><Globe v-else :size="14" /> {{ channelModal.testing ? '测试中…' : '测试连接' }}</button>
+            <div><button class="btn" @click="channelModal.open = false">取消</button><button class="btn btn-dark" @click="saveChannel"><Check :size="14" /> 保存渠道</button></div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 删除渠道 -->
+    <div v-if="deleteTarget" class="modal-scrim" @click.self="deleteTarget = null">
+      <div class="mini-confirm"><h3>删除渠道「{{ deleteTarget.name }}」？</h3><p>该渠道的 API 地址、密钥与模型目录会被移除；历史记录和素材不受影响。</p><div class="confirm-actions"><button class="btn" @click="deleteTarget = null">取消</button><button class="btn danger-btn" @click="confirmRemove">确认删除</button></div></div>
+    </div>
+
+    <!-- 清空全部数据 -->
+    <div v-if="resetConfirm" class="modal-scrim" @click.self="resetConfirm = false">
+      <div class="mini-confirm"><h3>清空全部本地数据？</h3><p>当前渠道配置、API Key、历史记录、素材库、画布、用量与已生成资产都会被删除，且不可恢复，建议先导出备份。</p><div class="confirm-actions"><button class="btn" @click="resetConfirm = false">取消</button><button class="btn danger-btn" @click="doReset">确认清空</button></div></div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.settings { background: #f7f6f3; }
+.head-right { flex-shrink: 0; }
+.local-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: #397957; background: #eef8f1; border: 1px solid #d4eddc; border-radius: 99px; padding: 5px 10px; }
+.settings-layout { flex: 1; min-height: 0; display: flex; gap: 18px; padding: 2px 24px 24px; overflow: hidden; }
+.set-tabs { width: 218px; flex-shrink: 0; background: #fff; border: 1px solid var(--line); border-radius: 15px; padding: 11px 9px; height: fit-content; box-shadow: var(--shadow-sm); }
+.set-tabs > button { width: 100%; height: 40px; display: flex; align-items: center; gap: 9px; padding: 0 9px; border-radius: 10px; font-size: 13px; color: var(--ink-2); text-align: left; margin-bottom: 2px; }
+.set-tabs > button:hover { background: #f8f6f2; }
+.set-tabs > button.active { background: #fff3ec; color: var(--accent-deep); font-weight: 700; }
+.tab-ico { width: 27px; height: 27px; border-radius: 8px; background: #f5f2ed; display: grid; place-items: center; color: var(--muted); }
+.set-tabs > button.active .tab-ico { background: #ffe5d6; color: var(--accent-deep); }
+.set-tabs .chev { margin-left: auto; opacity: .3; }
+.set-help { margin-top: 16px; padding: 12px 10px; background: #fbf9f6; border-radius: 11px; border: 1px solid #f1ede6; }
+.set-help strong { font-size: 11.5px; }
+.set-help ol { margin: 7px 0 0; padding-left: 16px; color: var(--muted); font-size: 11px; line-height: 1.85; }
+.set-server { margin-top: 12px; padding: 12px 10px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+.set-server > div:first-child { display: flex; align-items: center; gap: 5px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.set-server > span { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); margin-bottom: 6px; }
+.set-server > span i { width: 6px; height: 6px; border-radius: 50%; background: #c9c3ba; }
+.set-server > span.ok { color: #1b8a50; }
+.set-server > span.ok i { background: #1eaf59; }
+.server-line { color: var(--muted-2); font-size: 10.5px; line-height: 1.7; }
+.set-main { flex: 1; min-width: 0; overflow-y: auto; padding: 1px 4px 20px 2px; }
+.sec-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.sec-head h2 { margin: 0; font-size: 17px; font-weight: 800; letter-spacing: -.02em; }
+.sec-head p { margin: 4px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+.channel-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(315px, 1fr)); gap: 12px; }
+.channel-card { background: #fff; border: 1px solid var(--line); border-radius: 15px; padding: 14px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; transition: .18s; }
+.channel-card:hover { box-shadow: var(--shadow); border-color: #e0d9d0; }
+.channel-card.disabled { opacity: .62; }
+.ch-head { display: flex; align-items: flex-start; gap: 9px; }
+.ch-logo { width: 37px; height: 37px; border-radius: 11px; color: #fff; font-size: 14px; font-weight: 800; display: grid; place-items: center; flex-shrink: 0; }
+.ch-title { flex: 1; min-width: 0; }
+.ch-title h3 { margin: 0; font-size: 13.5px; font-weight: 800; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ch-title h3 .badge { font-size: 9.5px; padding: 1px 6px; font-weight: 600; }
+.ch-url { font-size: 10.5px; color: var(--muted-2); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono, monospace); }
+.ch-badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 11px; }
+.ch-models { margin-top: 12px; padding-top: 11px; border-top: 1px solid #f3f0eb; flex: 1; }
+.ch-model-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.ch-label { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; font-weight: 600; color: var(--muted); }
+.ch-count { font-size: 10px; color: var(--muted-2); background: #f5f2ed; border-radius: 99px; padding: 0 6px; line-height: 17px; }
+.ch-chips { display: flex; flex-wrap: wrap; gap: 4px; min-height: 22px; }
+.model-chip { font-size: 10px; color: var(--ink-2); background: #f8f5f0; border: 1px solid #f0ece5; border-radius: 6px; padding: 2px 6px; max-width: 165px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-chip.video { color: #3f5c8a; background: #f1f6fd; border-color: #e2edfa; }
+.model-chip.text { color: #5d478f; background: #f4f0fd; border-color: #e8defa; }
+.model-more { font-size: 10px; color: var(--muted); padding: 2px 4px; }
+.ch-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 13px; padding-top: 10px; border-top: 1px solid #f3f0eb; flex-wrap: wrap; }
+.key-state { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--muted-2); }
+.key-state.has { color: #19824a; }
+.ch-actions { display: flex; gap: 4px; margin-left: auto; }
+.mini-action { font-size: 10px; color: var(--ink-2); background: #f7f4ef; border-radius: 6px; padding: 3px 7px; transition: .15s; }
+.mini-action:hover { background: #ece7df; color: var(--ink); }
+.mini-action.danger:hover { background: #fdecec; color: #c53a3e; }
+.channel-add-card { min-height: 242px; border: 1.5px dashed #d8d1c7; border-radius: 15px; background: rgba(255,255,255,.45); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--muted); transition: .18s; padding: 20px; text-align: center; }
+.channel-add-card:hover { border-color: #ffad8c; background: #fff7f3; color: var(--accent-deep); }
+.channel-add-card span { font-size: 13px; font-weight: 600; }
+.channel-add-card small { font-size: 10.5px; color: var(--muted-2); max-width: 240px; line-height: 1.6; }
+.default-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.default-card { background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow-sm); }
+.dc-icon { width: 44px; height: 44px; border-radius: 13px; display: grid; place-items: center; margin-bottom: 12px; }
+.dc-icon.warm { background: #fff0e6; color: var(--accent-deep); }
+.dc-icon.cool { background: #edf3fd; color: #3d6dcc; }
+.default-card h3 { margin: 0; font-size: 15px; font-weight: 800; }
+.default-card > p { margin: 4px 0 14px; font-size: 11.5px; color: var(--muted); line-height: 1.6; }
+.dc-summary { display: flex; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid #f2efea; font-size: 11.5px; margin-top: 8px; }
+.dc-summary span { color: var(--muted-2); }
+.dc-summary strong { font-weight: 500; color: var(--ink-2); text-align: right; word-break: break-all; }
+.info-banner { display: flex; gap: 9px; margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: #fff8f3; border: 1px solid #ffe5d6; color: #a25637; }
+.info-banner strong { display: block; font-size: 11.5px; margin-bottom: 2px; }
+.info-banner span { font-size: 11px; line-height: 1.65; }
+.inline-setting { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: #fff; border: 1px solid var(--line); border-radius: 13px; padding: 13px 15px; }
+.inline-setting label { font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.inline-setting small { color: var(--muted-2); font-size: 10.5px; margin-left: auto; }
+.stepper { display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: #fbfaf8; }
+.stepper button { width: 29px; height: 29px; font-size: 16px; color: var(--muted); }
+.stepper button:hover { background: #f0ece5; color: var(--ink); }
+.stepper span { min-width: 48px; text-align: center; font-size: 12px; font-weight: 600; border-left: 1px solid var(--line); border-right: 1px solid var(--line); line-height: 29px; }
+.enhance-card { display: grid; grid-template-columns: 1.1fr .9fr; gap: 18px; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow-sm); }
+.ec-icon { width: 44px; height: 44px; border-radius: 13px; background: #f1edff; color: #6b54c9; display: grid; place-items: center; margin-bottom: 12px; }
+.enhance-left h3 { margin: 0; font-size: 15px; font-weight: 800; }
+.enhance-left > p { margin: 5px 0 15px; font-size: 11.5px; color: var(--muted); line-height: 1.65; }
+.enhance-left code { font-family: Consolas, monospace; font-size: 10.5px; background: #f5f2ed; padding: 1px 4px; border-radius: 4px; }
+.form-row { margin-bottom: 12px; }
+.form-row label { display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.form-row .input, .form-row .select { height: 38px; padding: 8px 10px; font-size: 12.5px; }
+.model-suggest { margin-top: 2px; }
+.model-suggest > span { font-size: 10.5px; color: var(--muted); display: block; margin-bottom: 6px; }
+.model-suggest .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.enhance-actions { display: flex; gap: 7px; margin-top: 16px; flex-wrap: wrap; }
+.enhance-channel-box { margin-top: 12px; padding: 11px 12px; border-radius: 11px; border: 1px solid #ece7f8; background: #faf8ff; }
+.ecb-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ecb-head strong { font-size: 12px; font-weight: 700; }
+.ecb-head span { font-size: 10px; color: var(--muted-2); word-break: break-all; }
+.ecb-kinds { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0 6px; }
+.ecb-kinds .chip { height: 25px; padding: 0 8px; font-size: 10px; }
+.enhance-channel-box p { margin: 0; font-size: 10.5px; line-height: 1.6; color: var(--muted); }
+.enhance-empty { margin-top: 4px; padding: 13px; border: 1px dashed var(--line-strong); border-radius: 11px; background: #fbfaf8; }
+.enhance-empty p { margin: 0 0 10px; font-size: 11.5px; color: var(--muted); line-height: 1.65; }
+.enhance-empty-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+.enhance-empty small { display: block; font-size: 10px; line-height: 1.6; color: var(--muted-2); }
+.enhance-right { background: #fbfaf8; border: 1px solid #f0ece6; border-radius: 13px; padding: 14px; display: flex; flex-direction: column; }
+.preview-label { font-size: 10.5px; font-weight: 700; color: var(--muted-2); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 9px; }
+.preview-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 13px; flex: 1; }
+.pv-tag { display: inline-block; font-size: 9.5px; font-weight: 700; color: var(--muted); background: #f4f1ec; border-radius: 5px; padding: 1px 6px; margin-bottom: 6px; }
+.pv-tag.accent { background: #fff0e6; color: var(--accent-deep); }
+.preview-card p { margin: 0; font-size: 12px; line-height: 1.75; color: var(--ink-2); }
+.preview-card .pv-result { color: var(--ink); }
+.pv-arrow { color: var(--accent); padding: 8px 0; }
+.status-line { margin-top: 10px; font-size: 10.5px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+.status-line span { display: inline-flex; align-items: center; gap: 5px; }
+.status-line i { width: 6px; height: 6px; border-radius: 50%; background: #c6c0b7; }
+.status-line span.on { color: #19824a; }
+.status-line span.on i { background: #1eaf59; }
+.data-grid { display: grid; grid-template-columns: 1.1fr .9fr; gap: 13px; }
+.data-card { background: #fff; border: 1px solid var(--line); border-radius: 15px; padding: 16px; box-shadow: var(--shadow-sm); }
+.data-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; color: var(--muted); margin-bottom: 12px; }
+.data-card-head h3 { margin: 0; font-size: 14px; font-weight: 800; color: var(--ink); }
+.data-card-head p { margin: 3px 0 0; font-size: 11px; color: var(--muted); }
+.data-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+.data-stat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 14px; }
+.data-stat-row > div { background: #fbf9f6; border: 1px solid #f2eee8; border-radius: 10px; padding: 9px 10px; }
+.data-stat-row span { display: block; font-size: 10px; color: var(--muted-2); }
+.data-stat-row strong { display: block; font-size: 18px; font-weight: 800; margin-top: 2px; letter-spacing: -.03em; }
+.env-row { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-top: 1px solid #f3f0eb; font-size: 11.5px; color: var(--ink-2); }
+.status-dot { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
+.status-dot i { width: 6px; height: 6px; border-radius: 50%; background: #c9c3ba; }
+.status-dot.on { color: #19824a; }
+.status-dot.on i { background: #1eaf59; }
+.diag-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 22px 0 10px; }
+.diag-head h3 { margin: 0; font-size: 15px; font-weight: 800; display: flex; align-items: center; gap: 7px; }
+.diag-head p { margin: 4px 0 0; font-size: 11px; color: var(--muted); }
+.diag-actions { display: flex; gap: 5px; flex-shrink: 0; }
+.diag-list { display: flex; flex-direction: column; gap: 7px; }
+.diag-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 36px; border: 1px dashed var(--line-strong); border-radius: 13px; color: var(--muted); font-size: 12px; background: rgba(255,255,255,.5); }
+.diag-empty svg { color: #27a35e; }
+.diag-row { display: flex; gap: 10px; background: #fff; border: 1px solid #f5dede; border-radius: 12px; padding: 11px 12px; }
+.diag-ico { color: #cf4b4f; padding-top: 2px; }
+.diag-main { min-width: 0; flex: 1; }
+.diag-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; }
+.diag-title strong { font-size: 12px; }
+.diag-title span { color: var(--muted); }
+.diag-title time { margin-left: auto; color: var(--muted-2); font-size: 10px; }
+.diag-main p { margin: 4px 0 0; font-size: 11.5px; color: #8c3a3e; line-height: 1.55; word-break: break-word; }
+
+.modal-scrim { position: fixed; inset: 0; z-index: 420; background: rgba(20,18,15,.38); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 22px; }
+.preset-modal, .channel-modal { background: #fff; border-radius: 18px; box-shadow: var(--shadow-lg); width: min(860px, 100%); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; }
+.channel-modal { width: min(730px, 100%); }
+.modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }
+.modal-head h3 { margin: 0; font-size: 16px; font-weight: 800; }
+.modal-head p { margin: 3px 0 0; font-size: 11.5px; color: var(--muted); line-height: 1.55; }
+.preset-grid { overflow-y: auto; padding: 15px 20px 20px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.preset-item { border: 1px solid var(--line); border-radius: 12px; padding: 12px; text-align: left; transition: .18s; background: #fff; display: flex; flex-direction: column; }
+.preset-item:hover { border-color: #ffb699; background: #fffaf7; box-shadow: var(--shadow-sm); }
+.preset-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.preset-top strong { font-size: 12.5px; }
+.preset-item p { margin: 5px 0 8px; font-size: 11px; color: var(--muted); line-height: 1.55; flex: 1; }
+.preset-meta { display: flex; align-items: center; gap: 9px; font-size: 10px; color: var(--muted-2); }
+.preset-meta svg { margin-left: auto; color: var(--accent-deep); }
+.modal-body { padding: 15px 20px 5px; overflow-y: auto; }
+.form-grid { display: grid; gap: 12px; }
+.form-grid.two { grid-template-columns: 1fr 1fr; }
+.form-grid .form-row { margin-bottom: 11px; }
+.form-row .textarea { resize: vertical; padding: 9px 10px; font-size: 11.5px; line-height: 1.6; }
+.key-input { position: relative; display: flex; align-items: center; }
+.key-input .input { padding-right: 38px; }
+.key-input .icon-btn { position: absolute; right: 3px; }
+.toggle-row { display: flex; align-items: center; gap: 7px; height: 38px; font-size: 12px; font-weight: 400; color: var(--ink-2); cursor: pointer; }
+.toggle-row input { display: none; }
+.toggle-ui { width: 32px; height: 18px; border-radius: 99px; background: #ddd7ce; position: relative; transition: .18s; flex-shrink: 0; }
+.toggle-ui::after { content: ''; position: absolute; width: 14px; height: 14px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: .18s; box-shadow: 0 1px 3px rgba(0,0,0,.18); }
+.toggle-row input:checked + .toggle-ui { background: var(--ink); }
+.toggle-row input:checked + .toggle-ui::after { left: 16px; }
+.test-result { font-size: 11.5px; border-radius: 9px; padding: 9px 11px; background: #fdf1f1; color: #a73b3f; border: 1px solid #f5d8d9; margin-bottom: 10px; line-height: 1.55; word-break: break-word; }
+.test-result.ok { background: #eef8f1; color: #197949; border-color: #cfebd8; }
+.pull-row { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin: -2px 0 13px; padding: 9px 10px; border: 1px solid #efeaf6; background: #faf8ff; border-radius: 10px; }
+.pull-row .btn { height: 31px; font-size: 11.5px; border-color: #e2d8f3; background: #fff; color: #5d478f; flex-shrink: 0; }
+.pull-row .btn:hover { border-color: #c9b6ea; background: #f6f1ff; }
+.pull-row .btn:disabled { opacity: .6; }
+.pull-row > span { font-size: 10.5px; line-height: 1.5; color: var(--muted); flex: 1; min-width: 200px; }
+.text-model-row label { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.pull-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; }
+.pull-summary .muted { flex-basis: 100%; font-size: 10px; line-height: 1.5; word-break: break-word; }
+.modal-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 20px; border-top: 1px solid var(--line); background: #fcfbf9; flex-wrap: wrap; }
+.modal-foot > div { display: flex; gap: 7px; }
+.mini-confirm { width: min(420px, 100%); background: #fff; border-radius: 17px; padding: 20px; box-shadow: var(--shadow-lg); }
+.mini-confirm h3 { margin: 0 0 7px; font-size: 15px; font-weight: 800; }
+.mini-confirm p { margin: 0 0 15px; font-size: 12px; color: var(--muted); line-height: 1.7; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 7px; }
+.danger-btn { background: #d9484d; color: #fff; border-color: #d9484d; }
+.danger-btn:hover { background: #c33e43; color: #fff; }
+.spin { animation: rot 1s linear infinite; }
+@keyframes rot { to { transform: rotate(360deg); } }
+@media (max-width: 1100px) { .default-grid, .data-grid, .enhance-card { grid-template-columns: 1fr; } }
+@media (max-width: 900px) {
+  .settings-layout { padding: 0 14px 18px; flex-direction: column; overflow-y: auto; }
+  .set-tabs { width: 100%; display: flex; gap: 4px; overflow-x: auto; padding: 7px; flex-shrink: 0; }
+  .set-tabs > button { width: auto; white-space: nowrap; flex-shrink: 0; margin: 0; }
+  .set-tabs .chev, .set-help, .set-server { display: none; }
+  .set-main { overflow: visible; flex: none; }
+  .preset-grid, .form-grid.two { grid-template-columns: 1fr; }
+}
+</style>

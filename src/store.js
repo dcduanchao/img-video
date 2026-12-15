@@ -1,0 +1,600 @@
+import { reactive, computed, watch } from 'vue'
+import { putAsset, loadAllAssets, clearAssets } from './lib/db.js'
+import {
+  RATIOS, requestImages, requestVideo, dataUrlToBlob, blobToDataUrl,
+  chatCompletion, localVideoPlan, downloadRemote,
+} from './lib/api.js'
+
+const LS = {
+  settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
+  canvases: 'wanxiang.canvases.v4', activeCanvas: 'wanxiang.activeCanvas.v4',
+  templatesRecent: 'wanxiang.templatesRecent.v3', usage: 'wanxiang.usage.v3', skills: 'wanxiang.skills.v3',
+  studio: 'wanxiang.studioDraft.v4',
+}
+/** 继承旧品牌下的渠道配置：只迁移真实渠道，演示渠道与演示模型会被过滤掉。 */
+const LEGACY_SETTINGS_KEY = 'tuantuan.settings.v1'
+
+function load(key, fallback) {
+  try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback } catch { return fallback }
+}
+function save(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)) } catch (e) { console.warn('[persist]', e) }
+}
+export const uid = (prefix = 'id') => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+const nowIso = () => new Date().toISOString()
+
+export const DEFAULT_CHANNELS = [
+  {
+    id: 'local-channel', name: '本地网关', apiUrl: 'http://127.0.0.1:38650/v1', apiKey: '', protocol: 'auto', enabled: true,
+    models: ['gpt-image-2', 'gpt-image-2.6', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'], videoModels: [], textModels: [],
+  },
+  {
+    id: 'hf-channel', name: 'HF Space', apiUrl: 'https://duan0320-hf-spaces-openai-gateway.hf.space/v1', apiKey: '', protocol: 'auto', enabled: true,
+    models: ['moss-image-8', 'moss-image-nsfw', 'mosss-image-4', 'z-image-turbo', 'a-qwen-image-2.1', 'a-qwen-image-2.1-2', 'a-qwen-image-2.1-6'], videoModels: [], textModels: [],
+  },
+]
+
+const defaultSettings = () => ({
+  channels: JSON.parse(JSON.stringify(DEFAULT_CHANNELS)),
+  defaultImage: { channelId: 'local-channel', model: 'gpt-image-2' },
+  defaultVideo: { channelId: '', model: '' },
+  promptEnhance: { channelId: '', model: '' },
+  autoRefLimit: 6,
+})
+
+/** 清除旧数据里的演示模式渠道 / 演示模型，并修复失效的默认选择。 */
+function sanitizeSettings(raw) {
+  const s = raw && typeof raw === 'object' ? JSON.parse(JSON.stringify(raw)) : defaultSettings()
+  const isDemoModel = (m) => /^tuantuan-demo/.test(String(m || ''))
+  const cleanChannel = (c) => {
+    if (!c || typeof c !== 'object') return null
+    if (c.id === 'demo-channel' || c.protocol === 'demo' || c.name === '演示模式') return null
+    const models = (Array.isArray(c.models) ? c.models : []).filter((m) => m && !isDemoModel(m))
+    const videoModels = (Array.isArray(c.videoModels) ? c.videoModels : []).filter((m) => m && !isDemoModel(m))
+    const textModels = (Array.isArray(c.textModels) ? c.textModels : []).filter((m) => m && !isDemoModel(m))
+    if (!models.length && !videoModels.length && !textModels.length) return null
+    return { ...c, protocol: c.protocol === 'demo' ? 'auto' : (c.protocol || 'auto'), models, videoModels, textModels }
+  }
+  s.channels = (Array.isArray(s.channels) ? s.channels : []).map(cleanChannel).filter(Boolean)
+  if (!s.channels.length) s.channels = JSON.parse(JSON.stringify(DEFAULT_CHANNELS))
+  const imageChannels = s.channels.filter((c) => c.enabled !== false && c.models.length)
+  const videoChannels = s.channels.filter((c) => c.enabled !== false && c.videoModels.length)
+  const valid = (choice, list, field) => choice && list.some((c) => c.id === choice.channelId && c[field].includes(choice.model))
+  if (!valid(s.defaultImage, imageChannels, 'models')) {
+    s.defaultImage = imageChannels[0] ? { channelId: imageChannels[0].id, model: imageChannels[0].models[0] } : { channelId: '', model: '' }
+  }
+  if (!valid(s.defaultVideo, videoChannels, 'videoModels')) {
+    s.defaultVideo = videoChannels[0] ? { channelId: videoChannels[0].id, model: videoChannels[0].videoModels[0] } : { channelId: '', model: '' }
+  }
+  // 旧版本的提示词增强模型是自由文本：迁移到所属渠道的文本模型目录里。
+  const pe = s.promptEnhance && typeof s.promptEnhance === 'object' ? s.promptEnhance : { channelId: '', model: '' }
+  const peChannel = s.channels.find((c) => c.id === pe.channelId)
+  if (peChannel && pe.model && !isDemoModel(pe.model)) {
+    if (!peChannel.textModels.includes(pe.model)) peChannel.textModels.push(pe.model)
+    s.promptEnhance = { channelId: peChannel.id, model: pe.model }
+  } else s.promptEnhance = { channelId: '', model: '' }
+  s.autoRefLimit = Number.isFinite(Number(s.autoRefLimit)) ? Math.max(1, Math.min(20, Number(s.autoRefLimit))) : 6
+  return s
+}
+
+function freshStudioDraft() {
+  const defaults = defaultSettings()
+  return {
+    mode: 'text', prompt: '', refs: [], ratio: '1:1', quality: '1k', count: 1, detail: 'auto', compare: false, compareModels: [],
+    imageChannelId: defaults.defaultImage.channelId, imageModel: defaults.defaultImage.model,
+    videoPrompt: '', videoMode: 'text', videoRefs: [], firstFrame: null, lastFrame: null, seconds: 5, vResolution: '720p', vAspect: '16:9',
+    vChannelId: defaults.defaultVideo.channelId, vModel: defaults.defaultVideo.model, directorPlan: true, videoPlan: null,
+  }
+}
+
+function normalizeStudioDraft(draft, settings) {
+  const d = { ...freshStudioDraft(), ...(draft && typeof draft === 'object' ? draft : {}) }
+  const isDemo = (v) => /^tuantuan-demo/.test(String(v || '')) || v === 'demo-channel'
+  if (!d.imageModel || isDemo(d.imageModel) || isDemo(d.imageChannelId)) {
+    d.imageChannelId = settings.defaultImage.channelId
+    d.imageModel = settings.defaultImage.model
+  }
+  if (!d.vModel || isDemo(d.vModel) || isDemo(d.vChannelId)) {
+    d.vChannelId = settings.defaultVideo.channelId
+    d.vModel = settings.defaultVideo.model
+  }
+  if (!Array.isArray(d.compareModels)) d.compareModels = []
+  d.compareModels = d.compareModels.filter((k) => !String(k).includes('demo-channel') && !String(k).includes('tuantuan-demo'))
+  if (!Array.isArray(d.refs)) d.refs = []
+  if (!Array.isArray(d.videoRefs)) d.videoRefs = []
+  if (typeof d.directorPlan !== 'boolean') d.directorPlan = true
+  return d
+}
+
+const initialSettings = sanitizeSettings(load(LS.settings, null) || load(LEGACY_SETTINGS_KEY, null) || defaultSettings())
+
+export const state = reactive({
+  ready: false,
+  view: 'studio',
+  mobileSidebar: false,
+  mobileInspector: false,
+  assets: {},
+  settings: initialSettings,
+  history: load(LS.history, []),
+  gallery: load(LS.gallery, []),
+  canvases: load(LS.canvases, []),
+  activeCanvasId: load(LS.activeCanvas, ''),
+  suiteTab: 'replica',
+  suiteTitleSeed: '',
+  templatesRecent: load(LS.templatesRecent, []),
+  usage: load(LS.usage, { images: 0, videos: 0, byDay: {} }),
+  diagnostics: [],
+  tasks: [],
+  skills: load(LS.skills, []),
+  studio: normalizeStudioDraft(load(LS.studio, null), initialSettings),
+  ui: {
+    templateDrawer: false, templateSource: 'all', settingsTab: 'channels',
+    lightbox: null, confirm: null, posterEditor: null, stageOpen: null, shortcutHelp: false,
+  },
+  toast: null,
+  server: { ok: false, ffmpeg: false },
+})
+
+/* ------------------------------ 计算属性 ------------------------------ */
+
+export const imageGroups = computed(() => state.settings.channels
+  .filter((c) => c.enabled !== false && Array.isArray(c.models) && c.models.length)
+  .map((c) => ({ id: c.id, name: c.name, models: [...c.models] })))
+
+export const videoGroups = computed(() => state.settings.channels
+  .filter((c) => c.enabled !== false && Array.isArray(c.videoModels) && c.videoModels.length)
+  .map((c) => ({ id: c.id, name: c.name, models: [...c.videoModels] })))
+
+export const textGroups = computed(() => state.settings.channels
+  .filter((c) => c.enabled !== false && Array.isArray(c.textModels) && c.textModels.length)
+  .map((c) => ({ id: c.id, name: c.name, models: [...c.textModels] })))
+
+export const activeCanvas = computed(() => state.canvases.find((c) => c.id === state.activeCanvasId) || state.canvases[0] || null)
+
+export function resolveChoice(groups, value, fallback) {
+  const model = value?.model?.trim?.() || ''
+  const g = groups.find((x) => x.id === value?.channelId && x.models.includes(model))
+    || groups.find((x) => x.id === fallback?.channelId && x.models.includes(fallback?.model))
+    || groups.find((x) => x.models.includes(model))
+    || groups.find((x) => x.id === value?.channelId)
+    || groups.find((x) => x.id === fallback?.channelId)
+    || groups[0]
+  return { channelId: g?.id || '', model: g && g.models.includes(model) ? model : (g?.models[0] || '') }
+}
+
+export function findChannel(id) { return state.settings.channels.find((c) => c.id === id) }
+
+export function srcOf(item) {
+  if (!item) return ''
+  if (item.src) return item.src
+  if (item.assetId) return state.assets[item.assetId]?.url || ''
+  return ''
+}
+
+/* ------------------------------ 本地持久化 ------------------------------ */
+
+const timers = {}
+function persist(key, value, delay = 250) {
+  clearTimeout(timers[key])
+  timers[key] = setTimeout(() => save(key, typeof value === 'function' ? value() : value), delay)
+}
+export function persistAll(immediate = false) {
+  save(LS.settings, state.settings)
+  save(LS.history, state.history)
+  save(LS.gallery, state.gallery)
+  save(LS.canvases, state.canvases)
+  save(LS.activeCanvas, state.activeCanvasId)
+  save(LS.templatesRecent, state.templatesRecent)
+  save(LS.usage, state.usage)
+  save(LS.studio, state.studio)
+  save(LS.skills, state.skills)
+}
+export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
+export function persistHistory() { persist('history', () => state.history, 250) }
+export function persistGallery() { persist('gallery', () => state.gallery, 250) }
+export function persistStudio() { persist('studio', () => state.studio, 400) }
+export function persistUsage() { save(LS.usage, state.usage) }
+watch(() => state.studio, () => persistStudio(), { deep: true })
+watch(() => state.settings, () => persist('settings', () => state.settings, 300), { deep: true })
+watch(() => state.gallery, () => persistGallery(), { deep: true })
+watch(() => state.history, () => persistHistory(), { deep: true })
+watch(() => state.canvases, () => persistCanvases(), { deep: true })
+watch(() => state.templatesRecent, () => save(LS.templatesRecent, state.templatesRecent), { deep: true })
+
+/* ------------------------------ 启动与资产 ------------------------------ */
+
+export async function initStore() {
+  try {
+    const assets = await loadAllAssets()
+    for (const a of assets) state.assets[a.id] = { url: URL.createObjectURL(a.blob), blob: a.blob, mime: a.mime, name: a.name }
+  } catch (e) { console.warn('load assets failed', e) }
+  try {
+    const r = await fetch('/api/health')
+    const j = await r.json()
+    state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg }
+  } catch { state.server = { ok: false, ffmpeg: false } }
+  if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
+  state.ready = true
+}
+
+export async function registerAsset(blob, meta = {}) {
+  const id = uid('asset')
+  await putAsset(id, blob, meta)
+  state.assets[id] = { url: URL.createObjectURL(blob), blob, mime: blob.type || meta.mime || '', name: meta.name || '' }
+  return id
+}
+
+export async function storeDataUrl(dataUrl, meta = {}) {
+  const blob = dataUrlToBlob(dataUrl)
+  return await registerAsset(blob, meta)
+}
+
+async function refToPayload(ref) {
+  let blob = null, dataUrl = ref.dataUrl || ''
+  if (ref.assetId && state.assets[ref.assetId]) {
+    blob = state.assets[ref.assetId].blob
+  } else if (ref.imageSrc || ref.src) {
+    // 图库素材：缩略图用于界面预览，提交生成时读取高分辨率原图
+    const source = ref.imageSrc || ref.src
+    if (source.startsWith('data:')) {
+      blob = dataUrlToBlob(source)
+    } else {
+      const r = await fetch(source)
+      if (!r.ok) throw new Error(`读取参考图失败：${ref.name || source}`)
+      const fetched = await r.blob()
+      if (!/^image\//.test(fetched.type || '') || !fetched.size) throw new Error(`参考图不是有效图片：${ref.name || ''}`)
+      blob = fetched
+    }
+  }
+  if (!blob && dataUrl) blob = dataUrlToBlob(dataUrl)
+  if (!blob) throw new Error('参考图素材无法读取')
+  if (!dataUrl) dataUrl = await blobToDataUrl(blob)
+  return { blob, dataUrl, mimeType: blob.type || 'image/png', name: ref.name || 'reference.png' }
+}
+
+export async function importImageFiles(files, { max = 5, maxBytes = 10 * 1024 * 1024 } = {}) {
+  const out = []
+  for (const file of Array.from(files || [])) {
+    if (!/^image\/(png|jpeg|webp|gif)/.test(file.type)) { toast(`不支持的图片格式：${file.name}`, 'error'); continue }
+    if (file.size > maxBytes) { toast(`单张图片不能超过 10MB：${file.name}`, 'error'); continue }
+    if (out.length >= max) { toast(`最多添加 ${max} 张参考图`, 'info'); break }
+    const assetId = await registerAsset(file, { name: file.name, mime: file.type })
+    out.push({ id: uid('ref'), assetId, name: file.name, size: file.size, type: file.type })
+  }
+  return out
+}
+
+export async function uploadBlobToServer(blob, filename = 'clip.mp4') {
+  const r = await fetch('/api/upload', { method: 'POST', headers: { 'Content-Type': blob.type || 'application/octet-stream', 'X-Filename': encodeURIComponent(filename) }, body: blob })
+  if (!r.ok) throw new Error('上传失败')
+  return await r.json()
+}
+
+export async function persistRemoteVideo(url) {
+  if (!url || url.startsWith('/')) return url
+  try {
+    const r = await fetch(`/api/download?url=${encodeURIComponent(url)}`)
+    if (!r.ok) throw new Error('下载失败')
+    const blob = await r.blob()
+    if (blob.size > 150 * 1024 * 1024) throw new Error('视频过大')
+    const up = await uploadBlobToServer(blob, 'generated-video.mp4')
+    return up.url
+  } catch (e) { console.warn('persistRemoteVideo', e); return url }
+}
+
+/* ------------------------------ 提示、诊断、用量 ------------------------------ */
+
+let toastTimer = null
+export function toast(message, type = 'success', ms = 2800) {
+  state.toast = { message, type, id: Date.now() }
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { state.toast = null }, ms)
+}
+
+export function pushDiagnostic(entry) {
+  state.diagnostics.unshift({ id: uid('diag'), time: nowIso(), ...entry })
+  if (state.diagnostics.length > 100) state.diagnostics.length = 100
+}
+
+function trackUsage(kind, count = 1) {
+  const day = new Date().toISOString().slice(0, 10)
+  if (kind === 'image') state.usage.images += count
+  if (kind === 'video') state.usage.videos += count
+  state.usage.byDay[day] = (state.usage.byDay[day] || 0) + count
+  if (Object.keys(state.usage.byDay).length > 60) {
+    const keys = Object.keys(state.usage.byDay).sort().slice(-60)
+    state.usage.byDay = Object.fromEntries(keys.map((k) => [k, state.usage.byDay[k]]))
+  }
+  save(LS.usage, state.usage)
+}
+
+/* ------------------------------ 历史与画廊 ------------------------------ */
+
+export function pushHistory(item) {
+  state.history.unshift(item)
+  if (state.history.length > 300) state.history.length = 300
+  save(LS.history, state.history)
+  return item
+}
+
+export function removeHistory(item) {
+  const i = state.history.findIndex((x) => x.id === item.id)
+  if (i >= 0) state.history.splice(i, 1)
+  toast('已删除历史记录')
+}
+
+export function clearHistory() {
+  state.history.splice(0, state.history.length)
+  toast('历史记录已清空')
+}
+
+export function addHistoryToGallery(item) {
+  if (state.gallery.some((g) => g.historyId === item.id)) { toast('已在素材库中', 'info'); return state.gallery.find((g) => g.historyId === item.id) }
+  const g = {
+    id: uid('g'), kind: item.kind, src: item.src, assetId: item.assetId, prompt: item.prompt, model: item.model,
+    channelName: item.channelName, ratio: item.ratio, width: item.width, height: item.height, duration: item.duration,
+    tags: [], favorite: false, createdAt: nowIso(), historyId: item.id,
+  }
+  state.gallery.unshift(g)
+  save(LS.gallery, state.gallery)
+  toast('已加入素材库')
+  return g
+}
+
+export function pushGalleryItem(item) {
+  const g = { id: uid('g'), kind: item.kind || 'image', tags: [], favorite: false, createdAt: nowIso(), ...item }
+  state.gallery.unshift(g)
+  save(LS.gallery, state.gallery)
+  return g
+}
+
+export function removeGalleryItem(item) {
+  const i = state.gallery.findIndex((x) => x.id === item.id)
+  if (i >= 0) state.gallery.splice(i, 1)
+  save(LS.gallery, state.gallery)
+}
+
+export function toggleGalleryFavorite(item) {
+  item.favorite = !item.favorite
+  const h = state.history.find((x) => x.id === item.historyId)
+  if (h) h.favorite = item.favorite
+  save(LS.gallery, state.gallery)
+  toast(item.favorite ? '已收藏' : '已取消收藏', 'info', 1400)
+}
+
+export function updateGalleryTags(item, tags) { item.tags = tags; save(LS.gallery, state.gallery) }
+
+/* ------------------------------ 图像生成 ------------------------------ */
+
+export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '' }) {
+  const clean = String(prompt || '').trim()
+  if (!clean) throw new Error('请输入画面描述')
+  if (clean.length > 4000) throw new Error('提示词超过 4000 字符，请精简描述')
+  const channel = findChannel(channelId)
+  if (!channel) throw new Error('没有可用的生成渠道，请先到设置中添加并配置 API')
+  if (!model) throw new Error('请先选择图像模型，再到设置中配置对应渠道')
+  if (!channel.apiUrl) throw new Error(`渠道「${channel.name}」尚未配置 API 地址`)
+  const limit = Math.min(20, Number(channel.refLimit || state.settings.autoRefLimit || 5))
+  if (refs.length > limit) throw new Error(`当前模型最多支持 ${limit} 张参考图，已选 ${refs.length} 张`)
+  const apiKey = channel.apiKey || ''
+  const taskId = uid('imgtask')
+  state.tasks.unshift({ id: taskId, kind: 'image', status: 'running', prompt: clean, model, channelName: channel.name, startedAt: Date.now(), count })
+  try {
+    const payloadRefs = await Promise.all(refs.map(refToPayload))
+    if (!apiKey && !/127\.0\.0\.1|localhost/.test(channel.apiUrl)) throw new Error(`请先在设置中填写渠道「${channel.name}」的 API Key`)
+    const reqs = []
+    for (let i = 0; i < count; i++) reqs.push(requestImages(channel, model, clean, { ratio, quality, count: 1, detail }, payloadRefs).then((arr) => arr[0]))
+    const results = await Promise.all(reqs)
+    const items = []
+    for (const res of results) {
+      let assetId = '', src = '', width = 0, height = 0
+      if (res.dataUrl) {
+        const blob = dataUrlToBlob(res.dataUrl)
+        assetId = await registerAsset(blob, { name: `${model}-${taskId}.png`, mime: blob.type })
+        try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
+      } else if (res.url) {
+        try {
+          const blob = await downloadRemote(res.url)
+          assetId = await registerAsset(blob, { name: `${model}-${taskId}.png`, mime: blob.type })
+          try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
+        } catch { src = res.url }
+      }
+      const item = pushHistory({
+        id: uid('h'), kind: 'image', assetId, src, prompt: clean, enhancedPrompt: label || undefined, model,
+        channelName: channel.name, ratio: ratio === 'auto' ? '1:1' : ratio, width, height, createdAt: nowIso(), mode,
+        status: 'done', refsCount: refs.length,
+      })
+      if (gallery) addHistoryToGallery(item)
+      items.push(item)
+    }
+    trackUsage('image', items.length)
+    const task = state.tasks.find((t) => t.id === taskId)
+    if (task) { task.status = 'done'; task.finishedAt = Date.now() }
+    if (source === 'studio') toast(`已生成 ${items.length} 张图片`)
+    return items
+  } catch (e) {
+    pushDiagnostic({ kind: 'image', channel: channel.name, model, message: String(e.message || e) })
+    const task = state.tasks.find((t) => t.id === taskId)
+    if (task) { task.status = 'failed'; task.error = String(e.message || e); task.finishedAt = Date.now() }
+    throw e
+  }
+}
+
+async function imageDim(assetId, which) {
+  const asset = state.assets[assetId]
+  if (!asset) return 0
+  const url = asset.url
+  const img = new Image()
+  await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url })
+  return which === 'w' ? img.naturalWidth : img.naturalHeight
+}
+
+export async function enhancePromptText(prompt) {
+  const clean = String(prompt || '').trim()
+  if (!clean) throw new Error('请先输入提示词')
+  const cfg = state.settings.promptEnhance
+  const channel = cfg?.channelId ? findChannel(cfg.channelId) : null
+  if (channel && cfg.model) {
+    const text = await chatCompletion(channel, cfg.model, [
+      { role: 'system', content: '你是顶级视觉导演和提示词工程师。把用户的简短想法扩写成一段具体、可直接交给图像生成模型的中文提示词，包含主体、构图、光线、材质、镜头与风格。只输出提示词正文，不要解释。' },
+      { role: 'user', content: clean },
+    ])
+    return { prompt: text.trim().slice(0, 4000), source: '对话模型' }
+  }
+  const local = `${clean}，主体清晰突出，电影感构图，柔和而富有层次的光线，细腻材质与真实细节，高级视觉质感，高分辨率，画面干净克制。`
+  return { prompt: local.slice(0, 4000), source: '本地润色' }
+}
+
+/* ------------------------------ 视频生成 ------------------------------ */
+
+export async function runVideoGeneration({ prompt, mode = 'text', channelId, model, seconds = 5, resolution = '720p', aspect = '16:9', firstFrame = null, lastFrame = null, references = [], source = 'studio', gallery = false, onProgress = null }) {
+  const clean = String(prompt || '').trim()
+  if (!clean) throw new Error('请输入视频描述')
+  if (clean.length > 4000) throw new Error('视频描述超过 4000 字符，请精简')
+  const channel = findChannel(channelId)
+  if (!channel) throw new Error('没有可用的视频渠道，请先到设置中添加视频模型')
+  if (!model) throw new Error('请先选择视频模型，再到设置中配置支持视频的渠道')
+  if (!channel.apiUrl) throw new Error(`渠道「${channel.name}」尚未配置 API 地址`)
+  const task = { id: uid('vidtask'), kind: 'video', status: 'running', prompt: clean, model, channelName: channel.name, startedAt: Date.now(), mode }
+  state.tasks.unshift(task)
+  try {
+    onProgress?.('准备输入素材…')
+    const refs = {}
+    if (firstFrame) refs.first = await refToPayload(firstFrame)
+    if (lastFrame) refs.last = await refToPayload(lastFrame)
+    if (references.length) refs.references = await Promise.all(references.map(refToPayload))
+    onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
+    const res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
+    const url = await persistRemoteVideo(res.url)
+    const duration = res.duration || seconds
+    const item = pushHistory({
+      id: uid('h'), kind: 'video', src: url, prompt: clean, model, channelName: channel.name, ratio: aspect,
+      createdAt: nowIso(), mode, status: 'done', duration, resolution,
+    })
+    if (gallery) addHistoryToGallery(item)
+    trackUsage('video', 1)
+    task.status = 'done'; task.finishedAt = Date.now()
+    if (source === 'studio') toast('视频已生成')
+    return item
+  } catch (e) {
+    pushDiagnostic({ kind: 'video', channel: channel.name, model, message: String(e.message || e) })
+    task.status = 'failed'; task.error = String(e.message || e); task.finishedAt = Date.now()
+    throw e
+  }
+}
+
+export function planVideo(prompt, opts = {}) {
+  return localVideoPlan(prompt, opts)
+}
+
+/* ------------------------------ 画布 ------------------------------ */
+
+export function setActiveCanvas(id) { state.activeCanvasId = id; save(LS.activeCanvas, id) }
+
+export function createCanvas(title = '未命名画布', nodes = [], edges = []) {
+  const c = { id: uid('canvas'), title, nodes, edges, updatedAt: nowIso() }
+  state.canvases.unshift(c)
+  setActiveCanvas(c.id)
+  save(LS.canvases, state.canvases)
+  return c
+}
+
+export function updateCanvasTitle(id, title) {
+  const c = state.canvases.find((x) => x.id === id)
+  if (c) { c.title = title; c.updatedAt = nowIso(); save(LS.canvases, state.canvases) }
+}
+
+export function deleteCanvas(id) {
+  const i = state.canvases.findIndex((c) => c.id === id)
+  if (i >= 0) state.canvases.splice(i, 1)
+  if (state.activeCanvasId === id) setActiveCanvas(state.canvases[0]?.id || '')
+  save(LS.canvases, state.canvases)
+}
+
+export function openCanvas() { state.view = 'canvas'; state.mobileSidebar = false }
+
+export function addHistoryToCanvas(item, opts = {}) {
+  let canvas = activeCanvas.value
+  if (!canvas) canvas = createCanvas('灵感画布')
+  const count = canvas.nodes.length
+  const node = {
+    id: uid('n'), type: item.kind === 'video' ? 'video' : 'image', x: opts.x ?? (80 + (count % 4) * 330), y: opts.y ?? (100 + Math.floor(count / 4) * 270),
+    w: 300, h: 250, title: item.kind === 'video' ? '视频片段' : '历史图片', src: item.src, assetId: item.assetId,
+    status: 'done', model: item.model, meta: { prompt: item.prompt, ratio: item.ratio, duration: item.duration, sourceHistoryId: item.id, createdAt: item.createdAt },
+  }
+  canvas.nodes.push(node)
+  canvas.updatedAt = nowIso()
+  save(LS.canvases, state.canvases)
+  state.view = 'canvas'
+  toast('已加入画布')
+  return node
+}
+
+export function addAssetObjectToCanvas(obj = {}) {
+  let canvas = activeCanvas.value
+  if (!canvas) canvas = createCanvas('灵感画布')
+  const count = canvas.nodes.length
+  canvas.nodes.push({
+    id: uid('n'), type: obj.type || 'image', x: obj.x ?? (100 + (count % 4) * 320), y: obj.y ?? (110 + Math.floor(count / 4) * 260),
+    w: obj.w || 280, h: obj.h || 240, title: obj.title || '图片节点', src: obj.src, assetId: obj.assetId, text: obj.text,
+    prompt: obj.prompt, model: obj.model, channelId: obj.channelId, status: obj.status || 'done', meta: obj.meta || {},
+  })
+  canvas.updatedAt = nowIso()
+  save(LS.canvases, state.canvases)
+  state.view = 'canvas'
+  return canvas.nodes[canvas.nodes.length - 1]
+}
+
+export function applyTemplateToPrompt(prompt, mode = 'replace') {
+  if (state.view !== 'studio') state.view = 'studio'
+  if (state.studio.mode === 'video') {
+    state.studio.videoPrompt = mode === 'append' && state.studio.videoPrompt ? `${state.studio.videoPrompt}\n${prompt}` : prompt
+    state.studio.videoPlan = null
+  } else {
+    state.studio.prompt = mode === 'append' && state.studio.prompt ? `${state.studio.prompt}\n${prompt}` : prompt
+  }
+  const entry = { id: uid('tpl'), title: prompt.slice(0, 40), prompt, usedAt: Date.now() }
+  state.templatesRecent = [entry, ...state.templatesRecent.filter((x) => x.prompt !== prompt)].slice(0, 24)
+  toast('提示词已填入工作台')
+}
+
+/* ------------------------------ 全局操作 ------------------------------ */
+
+export function openLightbox(item) {
+  state.ui.lightbox = { ...item, src: srcOf(item) }
+}
+
+export function closeLightbox() { state.ui.lightbox = null }
+
+export function downloadCurrent(src, name = 'wanxiang-art') {
+  if (!src) return
+  const a = document.createElement('a')
+  a.href = src
+  const ext = src.startsWith('data:video') ? 'mp4' : src.includes('.mp4') ? 'mp4' : (src.includes('data:image/png') ? 'png' : 'jpg')
+  a.download = `${name}.${ext}`
+  a.target = '_blank'
+  a.rel = 'noopener'
+  document.body.appendChild(a); a.click(); a.remove()
+}
+
+/** 清空当前浏览器里的全部创作数据与配置，恢复到干净的初始状态。 */
+export function clearAllData() {
+  state.settings = defaultSettings()
+  state.history = []
+  state.gallery = []
+  state.canvases = []
+  state.activeCanvasId = ''
+  state.studio = freshStudioDraft()
+  state.templatesRecent = []
+  state.usage = { images: 0, videos: 0, byDay: {} }
+  state.skills = []
+  state.diagnostics = []
+  state.tasks = []
+  state.assets = {}
+  clearAssets().catch(() => {})
+  for (const key of Object.keys(localStorage)) if (key.startsWith('wanxiang.') || key.startsWith('tuantuan.')) localStorage.removeItem(key)
+  persistAll()
+  toast('已清空全部本地数据')
+}
+
+export { RATIOS, nowIso }

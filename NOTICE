@@ -1,0 +1,28 @@
+dsh-imagegen-video
+Copyright 2026 q253595422
+
+This product includes code from dsh-imagegen:
+
+    dsh-imagegen
+    Copyright dickpy
+    https://github.com/dickpy/dsh-imagegen
+    Licensed under the Apache License, Version 2.0
+
+That attribution covers every part of this product that derives from that
+project, whichever release it came from. Changes made here are this project's
+own and are recorded in CHANGELOG.md.
+
+Third-party components bundled or referenced by this project are listed in
+THIRD_PARTY_NOTICES.md.
+
+Outfit reference gallery
+------------------------
+The 服饰穿戴 reference gallery integrates metadata and images from
+anhao/ai-pose-gallery-zh (https://github.com/anhao/ai-pose-gallery-zh,
+https://ai-pose-gallery.anhao.app/), pinned to commit
+488939139c69acfe078372b39d4bd0c457dc060e. The gallery project is licensed
+under the MIT License. Its README notes that reference images belong to their
+original authors and are not covered by the code license; users must follow
+the terms of the original source sites. The gallery indexes shipped under
+public/outfit-gallery/data are unmodified copies of the Chinese indexes from
+that revision. Images are fetched on demand and cached under storage/outfit/.

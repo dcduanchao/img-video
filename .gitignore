@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.vite/
+*.local
+.DS_Store
+Thumbs.db
+shots/
+storage/uploads/*
+storage/videos/*
+storage/tmp/*
+storage/outfit/*
+!storage/uploads/.gitkeep
+!storage/videos/.gitkeep
+!storage/tmp/.gitkeep
+!storage/outfit/.gitkeep
