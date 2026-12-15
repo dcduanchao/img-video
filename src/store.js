@@ -5,7 +5,7 @@ import {
   chatCompletion, localVideoPlan, downloadRemote,
 } from './lib/api.js'
 import {
-  ALL_ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
+  ALL_ENHANCE_SYSTEM_PRESETS, ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
 } from './lib/promptPresets.js'
 
 const LS = {
@@ -13,6 +13,9 @@ const LS = {
   canvases: 'wanxiang.canvases.v4', activeCanvas: 'wanxiang.activeCanvas.v4',
   templatesRecent: 'wanxiang.templatesRecent.v3', usage: 'wanxiang.usage.v3', skills: 'wanxiang.skills.v3',
   studio: 'wanxiang.studioDraft.v4',
+  theme: 'wanxiang.theme.v1',
+  sidebarCollapsed: 'wanxiang.sidebarCollapsed.v1',
+  historyCollapsed: 'wanxiang.historyCollapsed.v1',
 }
 /** 继承旧品牌下的渠道配置：只迁移真实渠道，演示渠道与演示模型会被过滤掉。 */
 const LEGACY_SETTINGS_KEY = 'tuantuan.settings.v1'
@@ -37,12 +40,18 @@ export const DEFAULT_CHANNELS = [
   },
 ]
 
+const defaultSystemPrompts = () => ENHANCE_SYSTEM_PRESETS.map((p) => ({
+  id: p.id, name: p.name, hint: p.hint || '', prompt: p.prompt, builtin: true,
+}))
+
 const defaultSettings = () => ({
   channels: JSON.parse(JSON.stringify(DEFAULT_CHANNELS)),
   defaultImage: { channelId: 'local-channel', model: 'gpt-image-2' },
   defaultVideo: { channelId: '', model: '' },
   promptEnhance: {
     channelId: '', model: '',
+    systemPrompts: defaultSystemPrompts(),
+    activeSystemPromptId: '',
     systemPrompt: DEFAULT_ENHANCE_SYSTEM_PROMPT,
     systemPromptEnabled: false,
     systemPromptPreset: DEFAULT_ENHANCE_SYSTEM_PRESET_ID,
@@ -83,12 +92,42 @@ function sanitizeSettings(raw) {
     ? pe.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LENGTH)
     : DEFAULT_ENHANCE_SYSTEM_PROMPT
   const systemPromptEnabled = pe.systemPromptEnabled === true
+  let systemPrompts = Array.isArray(pe.systemPrompts) && pe.systemPrompts.length
+    ? pe.systemPrompts
+      .filter((x) => x && typeof x === 'object' && typeof x.prompt === 'string')
+      .map((x) => ({
+        id: String(x.id || uid('sp')),
+        name: String(x.name || '未命名系统提示词').trim() || '未命名系统提示词',
+        hint: String(x.hint || '').trim(),
+        prompt: String(x.prompt || '').slice(0, MAX_SYSTEM_PROMPT_LENGTH),
+        builtin: !!x.builtin,
+      }))
+    : defaultSystemPrompts()
+  if (!systemPrompts.length) systemPrompts = defaultSystemPrompts()
+
+  let activeSystemPromptId = typeof pe.activeSystemPromptId === 'string' ? pe.activeSystemPromptId : ''
+  // 从旧版单条配置迁移：如果旧版开启了系统提示词且尚无 activeSystemPromptId
+  if (!Array.isArray(pe.systemPrompts) && systemPromptEnabled) {
+    if (systemPromptPreset === 'custom' && systemPrompt.trim()) {
+      const migratedId = 'custom_migrated'
+      systemPrompts.unshift({ id: migratedId, name: '自定义系统提示词', hint: '从旧版配置迁移', prompt: systemPrompt, builtin: false })
+      activeSystemPromptId = migratedId
+    } else if (systemPrompts.some((p) => p.id === systemPromptPreset)) {
+      activeSystemPromptId = systemPromptPreset
+    }
+  }
+  if (activeSystemPromptId && !systemPrompts.some((p) => p.id === activeSystemPromptId)) activeSystemPromptId = ''
+
   let peChannelId = '', peModel = ''
   if (peChannel && pe.model && !isDemoModel(pe.model)) {
     if (!peChannel.textModels.includes(pe.model)) peChannel.textModels.push(pe.model)
     peChannelId = peChannel.id; peModel = pe.model
   }
-  s.promptEnhance = { channelId: peChannelId, model: peModel, systemPrompt, systemPromptEnabled, systemPromptPreset }
+  s.promptEnhance = {
+    channelId: peChannelId, model: peModel,
+    systemPrompts, activeSystemPromptId,
+    systemPrompt, systemPromptEnabled: !!activeSystemPromptId, systemPromptPreset,
+  }
   s.autoRefLimit = Number.isFinite(Number(s.autoRefLimit)) ? Math.max(1, Math.min(20, Number(s.autoRefLimit))) : 6
   return s
 }
@@ -145,7 +184,11 @@ export const state = reactive({
   studio: normalizeStudioDraft(load(LS.studio, null), initialSettings),
   ui: {
     templateDrawer: false, templateSource: 'all', settingsTab: 'channels',
-    lightbox: null, confirm: null, posterEditor: null, stageOpen: null, shortcutHelp: false,
+    lightbox: null, lightboxList: [], confirm: null, posterEditor: null, stageOpen: null,
+    shortcutHelp: false, commandOpen: false,
+    theme: load(LS.theme, 'light'),
+    sidebarCollapsed: !!load(LS.sidebarCollapsed, false),
+    historyCollapsed: !!load(LS.historyCollapsed, false),
   },
   toast: null,
   server: { ok: false, ffmpeg: false },
@@ -219,7 +262,26 @@ watch(() => state.templatesRecent, () => save(LS.templatesRecent, state.template
 
 /* ------------------------------ 启动与资产 ------------------------------ */
 
+export function applyTheme(theme) {
+  const t = theme === 'dark' ? 'dark' : 'light'
+  state.ui.theme = t
+  document.documentElement.setAttribute('data-theme', t)
+  save(LS.theme, t)
+}
+export function toggleTheme() {
+  applyTheme(state.ui.theme === 'dark' ? 'light' : 'dark')
+}
+export function toggleSidebar() {
+  state.ui.sidebarCollapsed = !state.ui.sidebarCollapsed
+  save(LS.sidebarCollapsed, state.ui.sidebarCollapsed)
+}
+export function toggleHistoryPanel() {
+  state.ui.historyCollapsed = !state.ui.historyCollapsed
+  save(LS.historyCollapsed, state.ui.historyCollapsed)
+}
+
 export async function initStore() {
+  document.documentElement.setAttribute('data-theme', state.ui.theme === 'dark' ? 'dark' : 'light')
   try {
     const assets = await loadAllAssets()
     for (const a of assets) state.assets[a.id] = { url: URL.createObjectURL(a.blob), blob: a.blob, mime: a.mime, name: a.name }
@@ -445,21 +507,31 @@ async function imageDim(assetId, which) {
   return which === 'w' ? img.naturalWidth : img.naturalHeight
 }
 
-export async function enhancePromptText(prompt) {
+export async function enhancePromptText(prompt, override = null) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请先输入提示词')
   const cfg = state.settings.promptEnhance
-  const channel = cfg?.channelId ? findChannel(cfg.channelId) : null
-  if (channel && cfg.model) {
-    const customSystem = cfg.systemPromptEnabled && typeof cfg.systemPrompt === 'string' && cfg.systemPrompt.trim()
-      ? cfg.systemPrompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
+  const useLocal = override && override.channelId === '__local__'
+  const channelId = useLocal ? '' : (override?.channelId || cfg?.channelId || '')
+  const model = useLocal ? '' : (override?.model || cfg?.model || '')
+  const channel = channelId ? findChannel(channelId) : null
+  if (channel && model) {
+    const activeItem = Array.isArray(cfg?.systemPrompts)
+      ? cfg.systemPrompts.find((p) => p.id === cfg.activeSystemPromptId && p.prompt?.trim())
+      : null
+    const customSystem = activeItem
+      ? activeItem.prompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
       : ''
     const systemPrompt = customSystem || DEFAULT_ENHANCE_SYSTEM_PROMPT
-    const text = await chatCompletion(channel, cfg.model, [
+    const text = await chatCompletion(channel, model, [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: clean },
     ])
-    return { prompt: text.trim().slice(0, 4000), source: '对话模型', systemPromptSource: customSystem ? 'custom' : 'default' }
+    return {
+      prompt: text.trim().slice(0, 4000),
+      source: `对话模型 · ${model}${activeItem ? ` · ${activeItem.name}` : ''}`,
+      systemPromptSource: customSystem ? 'custom' : 'default',
+    }
   }
   const local = `${clean}，主体清晰突出，电影感构图，柔和而富有层次的光线，细腻材质与真实细节，高级视觉质感，高分辨率，画面干净克制。`
   return { prompt: local.slice(0, 4000), source: '本地润色' }
@@ -580,11 +652,21 @@ export function applyTemplateToPrompt(prompt, mode = 'replace') {
 
 /* ------------------------------ 全局操作 ------------------------------ */
 
-export function openLightbox(item) {
+export function openLightbox(item, list = null) {
+  if (!item) return
   state.ui.lightbox = { ...item, src: srcOf(item) }
+  if (Array.isArray(list) && list.length) {
+    state.ui.lightboxList = list
+  } else if (state.history.some((h) => h.id === item.id)) {
+    state.ui.lightboxList = state.history
+  } else if (state.gallery.some((g) => g.id === item.id)) {
+    state.ui.lightboxList = state.gallery
+  } else {
+    state.ui.lightboxList = [item]
+  }
 }
 
-export function closeLightbox() { state.ui.lightbox = null }
+export function closeLightbox() { state.ui.lightbox = null; state.ui.lightboxList = [] }
 
 export function downloadCurrent(src, name = 'wanxiang-art') {
   if (!src) return

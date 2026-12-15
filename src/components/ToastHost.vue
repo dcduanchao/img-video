@@ -18,13 +18,21 @@ import { state } from '../store.js'
 </template>
 
 <style scoped>
-.toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 900; display: flex; align-items: center; gap: 8px; max-width: min(520px, calc(100vw - 32px)); background: #1c1a17; color: #fff; padding: 11px 13px 11px 14px; border-radius: 12px; box-shadow: 0 14px 40px rgba(0,0,0,.28); font-size: 12.5px; font-weight: 500; line-height: 1.45; }
-.toast.error { background: #8f2a2e; }
-.toast.success svg:first-child { color: #7fe0a2; }
-.toast.error svg:first-child { color: #ffd0d1; }
-.toast.info svg:first-child { color: #ffd08b; }
-.toast button { color: rgba(255,255,255,.6); display: grid; place-items: center; padding: 2px; margin-left: 3px; }
-.toast button:hover { color: #fff; }
-.toast-enter-active, .toast-leave-active { transition: all .22s cubic-bezier(.2,.8,.2,1); }
-.toast-enter-from, .toast-leave-to { opacity: 0; transform: translate(-50%, 12px) scale(.97); }
+.toast {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); z-index: 900;
+  display: flex; align-items: center; gap: 9px;
+  max-width: min(520px, calc(100vw - 32px));
+  background: rgba(24, 23, 21, .94); backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, .1);
+  color: #fff; padding: 11px 13px 11px 14px; border-radius: 13px;
+  box-shadow: 0 16px 42px rgba(0, 0, 0, .34); font-size: 12.5px; font-weight: 500; line-height: 1.45;
+}
+.toast.error { background: rgba(143, 38, 42, .96); border-color: rgba(255, 180, 180, .2); }
+.toast.success svg:first-child { color: #6ee7a0; flex-shrink: 0; }
+.toast.error svg:first-child { color: #ffd0d1; flex-shrink: 0; }
+.toast.info svg:first-child { color: #ffd08b; flex-shrink: 0; }
+.toast button { color: rgba(255, 255, 255, .6); display: grid; place-items: center; padding: 2px; margin-left: 3px; border-radius: 5px; transition: .14s; }
+.toast button:hover { color: #fff; background: rgba(255, 255, 255, .12); }
+.toast-enter-active, .toast-leave-active { transition: all .22s cubic-bezier(.2, .8, .2, 1); }
+.toast-enter-from, .toast-leave-to { opacity: 0; transform: translate(-50%, 14px) scale(.96); }
 </style>

@@ -1,15 +1,12 @@
-/** 渠道预置目录（整理自原插件 presets.ts），新建渠道时可一键带入。 */
+/** 渠道预置目录：仅保留自定义 OpenAI 兼容服务。 */
 export const CHANNEL_PRESETS = [
-  { id: 'closeai', name: 'CloseAI', apiUrl: 'https://api.closeai.hk/v1', protocol: 'auto', hint: 'OpenAI 图片接口：gpt-image-2.6 / 2.5 / 2 / chatgpt-image-latest。', models: ['gpt-image-2.6', 'gpt-image-2.5', 'gpt-image-2', 'chatgpt-image-latest'], videoModels: [] },
-  { id: 'openai', name: 'OpenAI 官方', apiUrl: 'https://api.openai.com/v1', protocol: 'auto', hint: 'OpenAI 官方图像生成与编辑接口。', models: ['gpt-image-2.5', 'gpt-image-2'], videoModels: [] },
-  { id: 'volc', name: '火山方舟（Seedream / Seedance）', apiUrl: 'https://ark.cn-beijing.volces.com/api/v3', protocol: 'auto', hint: 'Seedream 文生图 / 图生图与 Seedance 文生视频 / 首尾帧，模型 ID 使用 doubao-seedream-* / doubao-seedance-*。', models: ['doubao-seedream-5-0-pro-260628', 'doubao-seedream-5-0-260128', 'doubao-seedream-4-5-251128', 'seedream-4.0'], videoModels: ['doubao-seedance-2-0-260128', 'doubao-seedance-2-0-fast-260128', 'doubao-seedance-1-0-pro-250528'] },
-  { id: 'agnes', name: 'Agnes AI 官方', apiUrl: 'https://apihub.agnes-ai.com/v1', protocol: 'auto', hint: '文生图与图生图共用 /images/generations，参考图走 extra_body.image，尺寸使用档位 + ratio。', models: ['agnes-image-2.5-flash', 'agnes-image-2.1-flash', 'agnes-image-2.0-flash'], videoModels: ['agnes-video-2.5-flash', 'agnes-video-2.5'] },
-  { id: 'zhipu', name: '智谱 AI 官方', apiUrl: 'https://open.bigmodel.cn/api/paas/v4', protocol: 'auto', hint: '智谱 GLM-Image 图像生成接口。', models: ['glm-image'], videoModels: [] },
-  { id: 'dashscope', name: '阿里云百炼（Qwen-Image）', apiUrl: 'https://dashscope.aliyuncs.com/api/v1', protocol: 'auto', hint: 'DashScope 原生多模态生成接口：qwen-image 系列。', models: ['qwen-image-3.0-pro', 'qwen-image-3.0', 'qwen-image-2.0-pro', 'qwen-image-2.0', 'qwen-image-max', 'qwen-image-plus', 'qwen-image'], videoModels: [] },
-  { id: 'minimax', name: 'MiniMax 官方', apiUrl: 'https://api.minimax.io/v1', protocol: 'auto', hint: 'MiniMax 原生 /image_generation 接口，模型 image-01（国内站改为 https://api.minimaxi.com/v1）。', models: ['image-01'], videoModels: [] },
-  { id: 'xai', name: 'xAI（Grok）', apiUrl: 'https://api.x.ai/v1', protocol: 'auto', hint: 'Grok Imagine 图像与视频系列。', models: ['grok-imagine-image'], videoModels: ['grok-imagine-video-1.5', 'grok-imagine-video-1.5-lite'] },
-  { id: 'google', name: 'Google Gemini（原生）', apiUrl: 'https://generativelanguage.googleapis.com/v1beta', protocol: 'google', hint: 'Google Generative Language 原生接口，密钥填 Google API Key，最多 5 张参考图。', models: ['gemini-3-pro-image', 'gemini-2.5-flash-image'], videoModels: [] },
-  { id: 'nbility', name: 'Nbility · MiniMax-H3', apiUrl: 'https://api.nbility.ai/v1', protocol: 'auto', hint: 'MiniMax-H3 视频：固定 768P、1–15 秒，支持文生视频、首尾帧与参考图。', models: [], videoModels: ['MiniMax-H3'] },
-  { id: 'qihang', name: '启航AIGC（Wan 3.0）', apiUrl: 'https://qh.token6688.com/v1', protocol: 'auto', hint: 'Wan 3.0 视频：文生 / 首帧 / 首尾帧 / 多参考图。', models: [], videoModels: ['wan-3-0'] },
-  { id: 'custom', name: '自定义 OpenAI 兼容服务', apiUrl: '', protocol: 'auto', hint: '自建网关、One-API / New API / LiteLLM，或任何 OpenAI 兼容 Images 接口。', models: [], videoModels: [] },
+  {
+    id: 'custom',
+    name: '自定义 OpenAI 兼容服务',
+    apiUrl: '',
+    protocol: 'auto',
+    hint: '自建网关、One-API / New API / LiteLLM，或任何 OpenAI 兼容接口。',
+    models: [],
+    videoModels: [],
+  },
 ]

@@ -75,15 +75,15 @@ function remove(id) { emit('update:modelValue', props.modelValue.filter((x) => x
 .clear-link { font-size: 11px; color: var(--accent-deep); font-weight: 500; }
 .clear-link:hover { text-decoration: underline; }
 .ru-grid { display: flex; flex-wrap: wrap; gap: 7px; padding: 3px; border-radius: 11px; transition: .15s; }
-.ru-grid.dragging { background: #fff4ee; box-shadow: inset 0 0 0 1px #ffc7b1; }
-.ru-thumb { width: 62px; height: 62px; border-radius: 9px; overflow: hidden; position: relative; border: 1px solid var(--line); background: #f3f0eb; flex-shrink: 0; }
+.ru-grid.dragging { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); }
+.ru-thumb { width: 62px; height: 62px; border-radius: 9px; overflow: hidden; position: relative; border: 1px solid var(--line); background: var(--panel-soft); flex-shrink: 0; }
 .compact .ru-thumb { width: 100%; height: 104px; flex: 1; min-width: 90px; }
 .ru-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .ru-index { position: absolute; left: 4px; top: 4px; min-width: 17px; height: 17px; border-radius: 5px; background: rgba(15,14,12,.72); color: #fff; font-size: 10px; display: grid; place-items: center; padding: 0 4px; }
 .ru-x { position: absolute; right: 3px; top: 3px; width: 18px; height: 18px; border-radius: 50%; background: rgba(15,14,12,.7); color: #fff; display: grid; place-items: center; opacity: 0; transition: .15s; }
 .ru-thumb:hover .ru-x { opacity: 1; }
-.ru-add { width: 62px; height: 62px; border-radius: 9px; border: 1.5px dashed #d9d2c8; background: #fbfaf8; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); font-size: 10.5px; transition: .15s; flex-shrink: 0; }
-.ru-add:hover { border-color: #ffb59c; background: #fff6f1; color: var(--accent-deep); }
+.ru-add { width: 62px; height: 62px; border-radius: 9px; border: 1.5px dashed var(--line-strong); background: var(--panel-soft); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); font-size: 10.5px; transition: .15s; flex-shrink: 0; }
+.ru-add:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-deep); }
 .ru-add.small { width: 44px; height: 62px; }
 .compact .ru-add { width: 100%; height: 104px; flex: 1; flex-direction: row; gap: 7px; font-size: 12px; }
 .compact .ru-grid:not(.compat) .ru-add.small { width: auto; }

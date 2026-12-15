@@ -4,7 +4,7 @@ import {
   Settings2, Plus, Pencil, Trash2, Check, Star, KeyRound, Globe, Eye, EyeOff, Copy, Download,
   RotateCcw, Server, Activity, AlertTriangle, X, CheckCircle2, Loader2, PlugZap, Bot, Database,
   Sparkles, ChevronRight, Layers, Film, Image as ImageIcon, Wand2, ShieldCheck, Clock3, CircleDot,
-  RefreshCw, ListFilter, MessageSquareText,
+  RefreshCw, ListFilter, MessageSquareText, Search,
 } from 'lucide-vue-next'
 import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, toast, persistAll, clearAllData, uid } from '../store.js'
 import { proxied, authHeaders } from '../lib/api.js'
@@ -20,6 +20,7 @@ const tabs = [
   { id: 'channels', name: '渠道配置', icon: PlugZap },
   { id: 'defaults', name: '默认模型', icon: Star },
   { id: 'enhance', name: '提示词增强', icon: Bot },
+  { id: 'sysprompts', name: '系统提示词', icon: MessageSquareText },
   { id: 'data', name: '数据与诊断', icon: Database },
 ]
 const tab = computed({
@@ -28,7 +29,12 @@ const tab = computed({
 })
 
 const channelModal = reactive({ open: false, mode: 'add', draft: null, showKey: false, testing: false, pullingModels: false, testResult: '', pullSummary: null, saving: false })
-const presetModal = ref(false)
+const modelPickerModal = reactive({
+  open: false,
+  query: '',
+  typeFilter: 'all', // 'all' | 'text' | 'image' | 'video' | 'selected'
+  items: [], // [{ id, checked, type: 'text' | 'image' | 'video' }]
+})
 const deleteTarget = ref(null)
 const copiedDiag = ref(false)
 const resetConfirm = ref(false)
@@ -45,12 +51,11 @@ function defaultBadge(c) {
   return out
 }
 
-function openAdd() { presetModal.value = true }
-function choosePreset(p) {
-  presetModal.value = false
+function openAdd() {
+  const p = CHANNEL_PRESETS[0]
   channelModal.mode = 'add'
   channelModal.draft = {
-    id: uid('ch'), name: p.name === '自定义 OpenAI 兼容服务' ? '我的渠道' : p.name, apiUrl: p.apiUrl, apiKey: '',
+    id: uid('ch'), name: '自定义 OpenAI', apiUrl: p.apiUrl, apiKey: '',
     protocol: p.protocol || 'auto', modelsText: (p.models || []).join('\n'), videoModelsText: (p.videoModels || []).join('\n'),
     textModelsText: (p.textModels || []).join('\n'), refLimit: 0, enabled: true, apiFormat: 'auto',
   }
@@ -158,39 +163,110 @@ function enableEnhance() {
   toast('已启用对话模型增强，可在上方切换渠道与文本模型')
 }
 
-/* ---------------------- 系统提示词预设 ---------------------- */
-const sysPromptEnabled = computed({
-  get: () => state.settings.promptEnhance.systemPromptEnabled === true,
-  set: (v) => {
-    state.settings.promptEnhance.systemPromptEnabled = !!v
-    persistAll()
-    toast(v ? '已开启系统提示词预设，请求模型时会携带' : '已关闭系统提示词预设，改用内置默认提示词', 'info', 1600)
-  },
+/* ---------------------- 多份系统提示词管理（单选开启） ---------------------- */
+const systemPrompts = computed(() => {
+  if (!Array.isArray(state.settings.promptEnhance.systemPrompts)) {
+    state.settings.promptEnhance.systemPrompts = ENHANCE_SYSTEM_PRESETS.map((p) => ({ ...p, builtin: true }))
+  }
+  return state.settings.promptEnhance.systemPrompts
 })
-const sysPresetInfo = computed(() => ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === state.settings.promptEnhance.systemPromptPreset)
-  || ENHANCE_SYSTEM_PRESETS[0])
-function applySystemPreset(id) {
-  const preset = ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === id)
-  if (!preset) return
+const activeSysPromptId = computed(() => state.settings.promptEnhance.activeSystemPromptId || '')
+const activeSysPrompt = computed(() => systemPrompts.value.find((p) => p.id === activeSysPromptId.value) || null)
+
+const sysModal = reactive({
+  open: false,
+  mode: 'add', // 'add' | 'edit'
+  draft: null,
+  enableOnSave: false,
+})
+
+function toggleSystemPrompt(item) {
   const pe = state.settings.promptEnhance
-  pe.systemPromptPreset = id
-  if (id !== CUSTOM_SYSTEM_PRESET.id) pe.systemPrompt = preset.prompt
-  persistAll()
-  toast(`系统提示词预设：${preset.name}`, 'info', 1400)
+  if (pe.activeSystemPromptId === item.id) {
+    pe.activeSystemPromptId = ''
+    pe.systemPromptEnabled = false
+    persistAll()
+    toast(`已关闭「${item.name}」，将使用内置默认系统提示词`, 'info', 1600)
+  } else {
+    pe.activeSystemPromptId = item.id
+    pe.systemPromptEnabled = true
+    persistAll()
+    toast(`已开启「${item.name}」（其他系统提示词已自动关闭）`, 'success', 1600)
+  }
 }
-function onSystemPromptInput(e) {
-  const pe = state.settings.promptEnhance
-  pe.systemPrompt = e.target.value
-  pe.systemPromptPreset = CUSTOM_SYSTEM_PRESET.id
+
+function openAddSysPrompt() {
+  sysModal.mode = 'add'
+  sysModal.draft = { id: uid('sp'), name: '', hint: '', prompt: '', builtin: false }
+  sysModal.enableOnSave = true
+  sysModal.open = true
 }
-function resetSystemPrompt() {
-  const pe = state.settings.promptEnhance
-  const presetId = pe.systemPromptPreset === CUSTOM_SYSTEM_PRESET.id ? ENHANCE_SYSTEM_PRESETS[0].id : pe.systemPromptPreset
-  const preset = ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === presetId) || ENHANCE_SYSTEM_PRESETS[0]
-  pe.systemPromptPreset = preset.id
-  pe.systemPrompt = preset.prompt
+
+function openEditSysPrompt(item) {
+  sysModal.mode = 'edit'
+  sysModal.draft = { id: item.id, name: item.name, hint: item.hint || '', prompt: item.prompt || '', builtin: !!item.builtin }
+  sysModal.enableOnSave = activeSysPromptId.value === item.id
+  sysModal.open = true
+}
+
+function saveSysPrompt() {
+  const d = sysModal.draft
+  if (!d) return
+  const name = d.name.trim()
+  const prompt = d.prompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
+  if (!name) { toast('请填写系统提示词名称', 'error'); return }
+  if (!prompt) { toast('请填写系统提示词内容', 'error'); return }
+  const list = systemPrompts.value
+  const idx = list.findIndex((x) => x.id === d.id)
+  const payload = { id: d.id, name, hint: d.hint.trim(), prompt, builtin: !!d.builtin }
+  if (idx >= 0) list[idx] = payload
+  else list.push(payload)
+  if (sysModal.enableOnSave) {
+    state.settings.promptEnhance.activeSystemPromptId = payload.id
+    state.settings.promptEnhance.systemPromptEnabled = true
+  } else if (state.settings.promptEnhance.activeSystemPromptId === payload.id) {
+    state.settings.promptEnhance.activeSystemPromptId = ''
+    state.settings.promptEnhance.systemPromptEnabled = false
+  }
+  sysModal.open = false
   persistAll()
-  toast(`已恢复预设默认：${preset.name}`, 'info', 1500)
+  toast(idx >= 0 ? '系统提示词已更新' : '系统提示词已添加')
+}
+
+function duplicateSysPrompt(item) {
+  const copy = {
+    id: uid('sp'),
+    name: `${item.name}（副本）`,
+    hint: item.hint || '',
+    prompt: item.prompt || '',
+    builtin: false,
+  }
+  systemPrompts.value.push(copy)
+  persistAll()
+  toast(`已复制「${copy.name}」`, 'info', 1400)
+}
+
+function resetBuiltinSysPrompt(item) {
+  const orig = ENHANCE_SYSTEM_PRESETS.find((p) => p.id === item.id)
+  if (!orig) return
+  item.name = orig.name
+  item.hint = orig.hint || ''
+  item.prompt = orig.prompt
+  persistAll()
+  toast(`已恢复默认：${orig.name}`, 'info', 1400)
+}
+
+function deleteSysPrompt(item) {
+  const list = systemPrompts.value
+  const idx = list.findIndex((x) => x.id === item.id)
+  if (idx < 0) return
+  list.splice(idx, 1)
+  if (state.settings.promptEnhance.activeSystemPromptId === item.id) {
+    state.settings.promptEnhance.activeSystemPromptId = ''
+    state.settings.promptEnhance.systemPromptEnabled = false
+  }
+  persistAll()
+  toast(`已删除「${item.name}」`, 'info', 1400)
 }
 
 async function testChannel() {
@@ -205,7 +281,7 @@ async function testChannel() {
   finally { channelModal.testing = false }
 }
 
-/** 通过 {apiUrl}/models 拉取模型，并按图像 / 视频 / 文本（提示词增强）自动筛选归类。 */
+/** 通过 {apiUrl}/models 拉取模型，弹出可视化模型选择器，支持勾选并逐个指定类型（文本 / 图片 / 视频）。 */
 async function pullChannelModels() {
   const d = channelModal.draft
   if (!d.apiUrl.trim()) { toast('请先填写 API 地址', 'info'); return }
@@ -216,19 +292,90 @@ async function pullChannelModels() {
     if (!r.ok) throw new Error(`上游返回 HTTP ${r.status}：${r.json?.error?.message || r.bodyText?.slice(0, 120) || '请检查密钥或地址'}`)
     const ids = extractModelIds(r.json)
     if (!ids.length) throw new Error('上游 /models 没有返回任何模型，请确认地址是否指向兼容 /v1/models 的网关')
+
+    const existingImg = new Set(parseLines(d.modelsText))
+    const existingVid = new Set(parseLines(d.videoModelsText))
+    const existingTxt = new Set(parseLines(d.textModelsText))
     const classified = classifyModelIds(ids)
-    d.modelsText = [...new Set([...parseLines(d.modelsText), ...classified.image])].join('\n')
-    d.videoModelsText = [...new Set([...parseLines(d.videoModelsText), ...classified.video])].join('\n')
-    d.textModelsText = [...new Set([...parseLines(d.textModelsText), ...classified.text])].join('\n')
-    channelModal.pullSummary = {
-      total: ids.length, image: classified.image.length, video: classified.video.length, text: classified.text.length, skipped: classified.skipped.length,
-      skippedSamples: classified.skipped.slice(0, 6),
-    }
-    channelModal.testResult = `拉取成功：共 ${ids.length} 个模型，已筛选并写入下方目录 —— 图像 ${classified.image.length}、视频 ${classified.video.length}、文本/增强 ${classified.text.length}，过滤 Embedding / TTS / Whisper 等非生成类 ${classified.skipped.length} 个。`
-    toast('已从 /v1/models 拉取并筛选模型，可继续手动增删')
+    const imgGuess = new Set(classified.image)
+    const vidGuess = new Set(classified.video)
+
+    const mergedIds = [...new Set([...ids, ...existingImg, ...existingVid, ...existingTxt])]
+    modelPickerModal.items = mergedIds.map((id) => {
+      if (existingImg.has(id)) return { id, checked: true, type: 'image' }
+      if (existingVid.has(id)) return { id, checked: true, type: 'video' }
+      if (existingTxt.has(id)) return { id, checked: true, type: 'text' }
+      const guessed = vidGuess.has(id) ? 'video' : (imgGuess.has(id) ? 'image' : 'text')
+      return { id, checked: false, type: guessed }
+    })
+    modelPickerModal.query = ''
+    modelPickerModal.typeFilter = 'all'
+    modelPickerModal.open = true
   } catch (e) {
     channelModal.testResult = `拉取模型失败：${String(e.message || e)}`
   } finally { channelModal.pullingModels = false }
+}
+
+const filteredPickerItems = computed(() => {
+  const q = modelPickerModal.query.trim().toLowerCase()
+  return modelPickerModal.items.filter((item) => {
+    if (modelPickerModal.typeFilter === 'selected' && !item.checked) return false
+    if (['text', 'image', 'video'].includes(modelPickerModal.typeFilter) && item.type !== modelPickerModal.typeFilter) return false
+    if (q && !item.id.toLowerCase().includes(q)) return false
+    return true
+  })
+})
+
+const pickerCounts = computed(() => {
+  let total = 0, image = 0, video = 0, text = 0
+  for (const item of modelPickerModal.items) {
+    if (!item.checked) continue
+    total++
+    if (item.type === 'image') image++
+    else if (item.type === 'video') video++
+    else text++
+  }
+  return { total, image, video, text }
+})
+
+const allFilteredSelected = computed(() => (
+  filteredPickerItems.value.length > 0 && filteredPickerItems.value.every((i) => i.checked)
+))
+
+function toggleSelectAllFiltered() {
+  const target = !allFilteredSelected.value
+  for (const item of filteredPickerItems.value) item.checked = target
+}
+
+function setPickerItemType(item, type) {
+  item.type = type
+  item.checked = true
+}
+
+function applyPickedModels() {
+  const d = channelModal.draft
+  if (!d) return
+  const images = [], videos = [], texts = []
+  for (const item of modelPickerModal.items) {
+    if (!item.checked) continue
+    if (item.type === 'image') images.push(item.id)
+    else if (item.type === 'video') videos.push(item.id)
+    else texts.push(item.id)
+  }
+  d.modelsText = images.join('\n')
+  d.videoModelsText = videos.join('\n')
+  d.textModelsText = texts.join('\n')
+  channelModal.pullSummary = {
+    total: modelPickerModal.items.length,
+    image: images.length,
+    video: videos.length,
+    text: texts.length,
+    skipped: 0,
+    skippedSamples: [],
+  }
+  channelModal.testResult = `已更新模型列表：图片 ${images.length} 个、视频 ${videos.length} 个、文本 ${texts.length} 个。`
+  modelPickerModal.open = false
+  toast(`已更新模型列表（共 ${images.length + videos.length + texts.length} 个）`)
 }
 
 function copyDiag() {
@@ -337,7 +484,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 </div>
               </div>
             </article>
-            <button class="channel-add-card" @click="openAdd"><Plus :size="22" /><span>添加新的模型服务</span><small>OpenAI 兼容 / 火山方舟 / Agnes / 通义千问 / MiniMax …</small></button>
+            <button class="channel-add-card" @click="openAdd"><Plus :size="22" /><span>添加自定义 OpenAI 渠道</span><small>自建网关、One-API / New API / LiteLLM 等 OpenAI 兼容服务</small></button>
           </div>
         </template>
 
@@ -397,31 +544,6 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <small v-else>已发现 {{ textGroups.length }} 个可用渠道、{{ textGroups.reduce((n, g) => n + g.models.length, 0) }} 个文本模型，点击上方按钮选择。</small>
               </div>
 
-              <!-- 系统提示词预设 -->
-              <div class="sys-prompt-card" :class="{ enabled: sysPromptEnabled }">
-                <div class="sys-head">
-                  <div class="sys-title">
-                    <MessageSquareText :size="15" />
-                    <strong>系统提示词预设</strong>
-                    <span class="badge" :class="sysPromptEnabled ? 'badge-green' : ''"><i class="sys-dot"></i>{{ sysPromptEnabled ? '已开启' : '未开启' }}</span>
-                  </div>
-                  <label class="switch-inline sys-switch"><input v-model="sysPromptEnabled" type="checkbox" /><span class="switch"></span>{{ sysPromptEnabled ? '请求模型时携带该系统提示词' : '使用内置默认系统提示词' }}</label>
-                </div>
-                <p class="sys-desc">开启后，智能增强请求会把下面的文字作为 <code>system</code> 消息发给对话模型（<code>messages[0].role = "system"</code>）；未开启或内容为空时使用内置默认提示词。</p>
-                <div class="sys-preset-row">
-                  <label>预设</label>
-                  <select class="select" :value="state.settings.promptEnhance.systemPromptPreset" @change="applySystemPreset($event.target.value)">
-                    <option v-for="p in ALL_ENHANCE_SYSTEM_PRESETS" :key="p.id" :value="p.id">{{ p.name }}</option>
-                  </select>
-                  <span class="sys-preset-hint">{{ sysPresetInfo.hint }}</span>
-                </div>
-                <textarea class="textarea mono sys-textarea" :value="state.settings.promptEnhance.systemPrompt" :maxlength="MAX_SYSTEM_PROMPT_LENGTH" rows="6" placeholder="填写作为 system 消息发送给对话模型的系统提示词…" @input="onSystemPromptInput" @change="persistAll()"></textarea>
-                <div class="sys-foot">
-                  <span>{{ (state.settings.promptEnhance.systemPrompt || '').length }} / {{ MAX_SYSTEM_PROMPT_LENGTH }} 字符 · 内容与开关状态保存在本机</span>
-                  <button class="tiny-link" @click="resetSystemPrompt">恢复该预设默认</button>
-                </div>
-              </div>
-
               <div v-if="enhanceEnabled" class="enhance-actions"><button class="btn btn-dark" @click="toast('提示词增强配置已保存')"><Check :size="14" /> 保存配置</button><button class="btn" @click="state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: '', model: '' }; persistAll(); toast('已停用对话模型增强，使用本地规则润色', 'info')"><RotateCcw :size="14" /> 停用并恢复本地润色</button></div>
             </div>
             <div class="enhance-right">
@@ -434,8 +556,69 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <p class="pv-result">雨夜东京街头，撑着透明雨伞的独行者走过湿润的斑马线，珊瑚色与青色霓虹倒映在积水里，低机位广角构图，浅景深，电影级冷暖对比光线，赛博朋克动画电影质感，高细节，35mm 胶片颗粒。</p>
               </div>
               <div class="status-line"><span :class="{ on: enhanceEnabled }"><i></i>{{ enhanceEnabled ? `已启用对话模型增强 · ${enhanceChoice.model}` : '当前使用本地规则润色' }}</span></div>
-              <div class="sys-status-line"><MessageSquareText :size="12" /><span>系统提示词：</span><strong :class="{ on: sysPromptEnabled }">{{ sysPromptEnabled ? `${sysPresetInfo.name} · 已开启` : '内置默认 · 未开启' }}</strong></div>
+              <div class="sys-status-line">
+                <MessageSquareText :size="12" />
+                <span>系统提示词：</span>
+                <strong :class="{ on: !!activeSysPrompt }">{{ activeSysPrompt ? `${activeSysPrompt.name} · 已开启` : '内置默认 · 未开启' }}</strong>
+                <button class="tiny-link" style="margin-left: auto" @click="tab = 'sysprompts'">管理 →</button>
+              </div>
             </div>
+          </div>
+        </template>
+
+        <!-- 系统提示词（独立管理多份，使用开启的一条） -->
+        <template v-else-if="tab === 'sysprompts'">
+          <div class="sec-head">
+            <div>
+              <h2>系统提示词</h2>
+              <p>可添加并维护多份系统提示词，同一时间最多开启 1 条；「智能增强」调用对话模型时会发送当前开启的那条作为 <code>system</code> 消息，全部关闭时使用内置默认。</p>
+            </div>
+            <button class="btn btn-dark" @click="openAddSysPrompt"><Plus :size="15" /> 添加系统提示词</button>
+          </div>
+
+          <div class="sp-banner" :class="{ active: !!activeSysPrompt }">
+            <MessageSquareText :size="15" />
+            <div v-if="activeSysPrompt">
+              当前生效：<strong>{{ activeSysPrompt.name }}</strong>
+              <span>（请求对话模型增强提示词时会自动携带该系统提示词）</span>
+            </div>
+            <div v-else>
+              当前未开启自定义系统提示词 <span>（将使用内置默认系统提示词）</span>
+            </div>
+          </div>
+
+          <div class="sp-grid">
+            <article v-for="item in systemPrompts" :key="item.id" class="sp-card" :class="{ active: activeSysPromptId === item.id }">
+              <div class="sp-card-head">
+                <div class="sp-card-title">
+                  <h3>{{ item.name }}</h3>
+                  <div class="sp-badges">
+                    <span v-if="activeSysPromptId === item.id" class="badge badge-green">已开启</span>
+                    <span v-if="item.builtin" class="badge">预置</span>
+                  </div>
+                </div>
+                <label class="toggle-row sp-toggle" :title="activeSysPromptId === item.id ? '点击关闭' : '点击开启（将自动关闭其他项）'">
+                  <input type="checkbox" :checked="activeSysPromptId === item.id" @change="toggleSystemPrompt(item)" />
+                  <span class="toggle-ui"></span>
+                </label>
+              </div>
+              <p v-if="item.hint" class="sp-hint">{{ item.hint }}</p>
+              <div class="sp-preview mono">{{ item.prompt }}</div>
+              <div class="sp-foot">
+                <span class="sp-len">{{ (item.prompt || '').length }} 字符</span>
+                <div class="sp-actions">
+                  <button class="mini-action" @click="openEditSysPrompt(item)"><Pencil :size="11" /> 编辑</button>
+                  <button class="mini-action" @click="duplicateSysPrompt(item)"><Copy :size="11" /> 复制</button>
+                  <button v-if="item.builtin" class="mini-action" title="恢复预置原文" @click="resetBuiltinSysPrompt(item)"><RotateCcw :size="11" /></button>
+                  <button v-else class="mini-action danger" title="删除" @click="deleteSysPrompt(item)"><Trash2 :size="11" /></button>
+                </div>
+              </div>
+            </article>
+            <button class="channel-add-card sp-add-card" @click="openAddSysPrompt">
+              <Plus :size="22" />
+              <span>添加新的系统提示词</span>
+              <small>按风格 / 业务场景分别维护，随时一键切换开启</small>
+            </button>
           </div>
         </template>
 
@@ -472,22 +655,6 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
       </main>
     </div>
 
-    <!-- 预置选择 -->
-    <Transition name="fade">
-      <div v-if="presetModal" class="modal-scrim" @click.self="presetModal = false">
-        <div class="preset-modal">
-          <div class="modal-head"><div><h3>添加模型服务</h3><p>选择一个预置渠道快速填入地址与模型，也可以从自定义开始。</p></div><button class="icon-btn" @click="presetModal = false"><X :size="18" /></button></div>
-          <div class="preset-grid">
-            <button v-for="p in CHANNEL_PRESETS" :key="p.id" class="preset-item" @click="choosePreset(p)">
-              <div class="preset-top"><strong>{{ p.name }}</strong><span class="badge">{{ p.id === 'custom' ? '自定义' : '预置' }}</span></div>
-              <p>{{ p.hint }}</p>
-              <div class="preset-meta"><span>{{ (p.models || []).length }} 图像</span><span>{{ (p.videoModels || []).length }} 视频</span><ChevronRight :size="14" /></div>
-            </button>
-          </div>
-        </div>
-      </div>
-    </Transition>
-
     <!-- 渠道编辑 -->
     <Transition name="fade">
       <div v-if="channelModal.open" class="modal-scrim" @click.self="channelModal.open = false">
@@ -503,8 +670,8 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <div class="form-row"><label>API Key <span class="muted">· 可选（本地网关可留空）</span></label><div class="key-input"><input v-model="channelModal.draft.apiKey" :type="channelModal.showKey ? 'text' : 'password'" class="input" placeholder="sk-…" autocomplete="off" /><button class="icon-btn" @click="channelModal.showKey = !channelModal.showKey"><EyeOff v-if="channelModal.showKey" :size="15" /><Eye v-else :size="15" /></button></div></div>
             </div>
             <div class="pull-row">
-              <button class="btn btn-sm" :disabled="channelModal.pullingModels" @click="pullChannelModels"><Loader2 v-if="channelModal.pullingModels" :size="13" class="spin" /><ListFilter v-else :size="13" /> {{ channelModal.pullingModels ? '正在拉取 /v1/models…' : '从 /v1/models 拉取并筛选模型' }}</button>
-              <span>自动归类为 图像 / 视频 / 文本（提示词增强），并过滤 Embedding、TTS、Whisper、Moderation 等非生成模型</span>
+              <button class="btn btn-sm" :disabled="channelModal.pullingModels" @click="pullChannelModels"><Loader2 v-if="channelModal.pullingModels" :size="13" class="spin" /><ListFilter v-else :size="13" /> {{ channelModal.pullingModels ? '正在拉取 /v1/models…' : '从 /v1/models 选择模型' }}</button>
+              <span>拉取全部可用模型，勾选并指定每个模型的类型（文本 / 图片 / 视频），使用时自动按类型过滤</span>
             </div>
             <div class="form-grid two">
               <div class="form-row"><label>图像模型 <span class="muted">· 每行一个，可留空</span></label><textarea v-model="channelModal.draft.modelsText" class="textarea mono" rows="5" placeholder="gpt-image-2&#10;gpt-image-2.6"></textarea></div>
@@ -527,6 +694,98 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
           <div class="modal-foot">
             <button class="btn" :disabled="channelModal.testing" @click="testChannel"><Loader2 v-if="channelModal.testing" :size="14" class="spin" /><Globe v-else :size="14" /> {{ channelModal.testing ? '测试中…' : '测试连接' }}</button>
             <div><button class="btn" @click="channelModal.open = false">取消</button><button class="btn btn-dark" @click="saveChannel"><Check :size="14" /> 保存渠道</button></div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 选择模型弹窗 -->
+    <Transition name="fade">
+      <div v-if="modelPickerModal.open" class="modal-scrim picker-scrim" @click.self="modelPickerModal.open = false">
+        <div class="mpick-modal" role="dialog" aria-label="选择模型">
+          <div class="mpick-head">
+            <div>
+              <h3>选择模型</h3>
+              <p>以下是模型提供商的可用模型，勾选的模型即为模型列表，并可在右侧指定类型（文本 / 图片 / 视频）。</p>
+            </div>
+            <button class="icon-btn" @click="modelPickerModal.open = false"><X :size="18" /></button>
+          </div>
+          <div class="mpick-toolbar">
+            <div class="mpick-search">
+              <Search :size="14" />
+              <input v-model="modelPickerModal.query" placeholder="搜索模型" autofocus />
+              <button v-if="modelPickerModal.query" class="mpick-clear" @click="modelPickerModal.query = ''"><X :size="13" /></button>
+            </div>
+            <button class="mpick-select-all" @click="toggleSelectAllFiltered">{{ allFilteredSelected ? '取消全选' : '全选' }}</button>
+          </div>
+          <div class="mpick-tabs">
+            <button :class="{ active: modelPickerModal.typeFilter === 'all' }" @click="modelPickerModal.typeFilter = 'all'">全部 <em>{{ modelPickerModal.items.length }}</em></button>
+            <button :class="{ active: modelPickerModal.typeFilter === 'text' }" @click="modelPickerModal.typeFilter = 'text'">文本 <em>{{ modelPickerModal.items.filter((i) => i.type === 'text').length }}</em></button>
+            <button :class="{ active: modelPickerModal.typeFilter === 'image' }" @click="modelPickerModal.typeFilter = 'image'">图片 <em>{{ modelPickerModal.items.filter((i) => i.type === 'image').length }}</em></button>
+            <button :class="{ active: modelPickerModal.typeFilter === 'video' }" @click="modelPickerModal.typeFilter = 'video'">视频 <em>{{ modelPickerModal.items.filter((i) => i.type === 'video').length }}</em></button>
+            <button :class="{ active: modelPickerModal.typeFilter === 'selected' }" @click="modelPickerModal.typeFilter = 'selected'">已选 <em>{{ pickerCounts.total }}</em></button>
+          </div>
+          <div class="mpick-list">
+            <div v-if="!filteredPickerItems.length" class="mpick-empty">没有匹配的模型</div>
+            <div v-for="item in filteredPickerItems" :key="item.id" class="mpick-row" :class="{ checked: item.checked }">
+              <label class="mpick-left">
+                <input v-model="item.checked" type="checkbox" />
+                <span class="mpick-box"><Check v-if="item.checked" :size="11" /></span>
+                <span class="mpick-id mono" :title="item.id">{{ item.id }}</span>
+              </label>
+              <div class="mpick-types" role="radiogroup" :aria-label="item.id + ' 类型'">
+                <button type="button" :class="{ active: item.type === 'text' }" @click="setPickerItemType(item, 'text')">文本</button>
+                <button type="button" :class="{ active: item.type === 'image' }" @click="setPickerItemType(item, 'image')">图片</button>
+                <button type="button" :class="{ active: item.type === 'video' }" @click="setPickerItemType(item, 'video')">视频</button>
+              </div>
+            </div>
+          </div>
+          <div class="mpick-foot">
+            <span class="mpick-summary">
+              已选 <strong>{{ pickerCounts.total }}</strong> 个
+              <small v-if="pickerCounts.total">（文本 {{ pickerCounts.text }} · 图片 {{ pickerCounts.image }} · 视频 {{ pickerCounts.video }}）</small>
+            </span>
+            <div class="mpick-actions">
+              <button class="btn" @click="modelPickerModal.open = false">取消</button>
+              <button class="btn btn-dark" @click="applyPickedModels">更新列表</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 添加/编辑系统提示词弹窗 -->
+    <Transition name="fade">
+      <div v-if="sysModal.open" class="modal-scrim" @click.self="sysModal.open = false">
+        <div class="channel-modal sp-modal" role="dialog" aria-label="系统提示词编辑">
+          <div class="modal-head">
+            <div>
+              <h3>{{ sysModal.mode === 'edit' ? '编辑系统提示词' : '添加系统提示词' }}</h3>
+              <p>开启后，提示词增强请求会把这段内容作为 <code>system</code> 消息发给对话模型。</p>
+            </div>
+            <button class="icon-btn" @click="sysModal.open = false"><X :size="18" /></button>
+          </div>
+          <div class="modal-body">
+            <div class="form-grid two">
+              <div class="form-row"><label>名称</label><input v-model="sysModal.draft.name" class="input" placeholder="例如：二次元插画扩写 / 电商白底图" /></div>
+              <div class="form-row"><label>简介 <span class="muted">· 可选</span></label><input v-model="sysModal.draft.hint" class="input" placeholder="简短说明适用场景" /></div>
+            </div>
+            <div class="form-row">
+              <label>系统提示词内容 <span class="muted">· {{ (sysModal.draft.prompt || '').length }} / {{ MAX_SYSTEM_PROMPT_LENGTH }}</span></label>
+              <textarea v-model="sysModal.draft.prompt" class="textarea mono" rows="8" :maxlength="MAX_SYSTEM_PROMPT_LENGTH" placeholder="你是顶级视觉导演和提示词工程师…"></textarea>
+            </div>
+            <label class="toggle-row" style="margin-bottom: 10px">
+              <input v-model="sysModal.enableOnSave" type="checkbox" />
+              <span class="toggle-ui"></span>
+              <span>保存后开启此条系统提示词（同一时间仅生效 1 条，会自动关闭其他已开启项）</span>
+            </label>
+          </div>
+          <div class="modal-foot">
+            <span class="muted small">保存在当前浏览器本地</span>
+            <div>
+              <button class="btn" @click="sysModal.open = false">取消</button>
+              <button class="btn btn-dark" @click="saveSysPrompt"><Check :size="14" /> 保存</button>
+            </div>
           </div>
         </div>
       </div>
@@ -715,7 +974,104 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 .diag-title time { margin-left: auto; color: var(--muted-2); font-size: 10px; }
 .diag-main p { margin: 4px 0 0; font-size: 11.5px; color: #8c3a3e; line-height: 1.55; word-break: break-word; }
 
-.modal-scrim { position: fixed; inset: 0; z-index: 420; background: rgba(20,18,15,.38); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 22px; }
+.sp-banner {
+  display: flex; align-items: center; gap: 9px; padding: 11px 14px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink-2);
+  font-size: 12px; margin-bottom: 14px;
+}
+.sp-banner.active { border-color: rgba(24, 160, 88, .32); background: rgba(24, 160, 88, .08); color: var(--ink); }
+.sp-banner.active svg { color: var(--green); }
+.sp-banner span { color: var(--muted); }
+.sp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 13px; }
+.sp-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 15px;
+  padding: 15px 16px; display: flex; flex-direction: column; gap: 9px;
+  box-shadow: var(--shadow-sm); transition: border-color .16s ease, box-shadow .16s ease;
+}
+.sp-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
+.sp-card.active { border-color: rgba(24, 160, 88, .48); box-shadow: 0 0 0 2px rgba(24, 160, 88, .12), var(--shadow-sm); }
+.sp-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.sp-card-title { min-width: 0; }
+.sp-card-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; color: var(--ink); line-height: 1.35; }
+.sp-badges { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
+.sp-toggle { height: auto; }
+.sp-hint { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.sp-preview {
+  flex: 1; font-size: 11.5px; line-height: 1.65; color: var(--ink-2);
+  background: var(--panel-soft); border: 1px solid var(--line-soft); border-radius: 10px;
+  padding: 10px 11px; white-space: pre-wrap; word-break: break-word;
+  display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden;
+}
+.sp-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line-soft); }
+.sp-len { font-size: 11px; color: var(--muted-2); }
+.sp-actions { display: flex; align-items: center; gap: 5px; }
+.sp-actions .mini-action { display: inline-flex; align-items: center; gap: 3px; }
+.sp-add-card { min-height: 190px; }
+.sp-modal { width: min(640px, 100%); }
+
+.modal-scrim { position: fixed; inset: 0; z-index: 420; background: var(--scrim); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 22px; }
+.picker-scrim { z-index: 480; }
+.mpick-modal {
+  width: min(560px, 100%); max-height: min(640px, 86vh);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 18px;
+  box-shadow: var(--shadow-lg); display: flex; flex-direction: column; overflow: hidden;
+}
+.mpick-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 12px; }
+.mpick-head h3 { margin: 0; font-size: 16.5px; font-weight: 800; color: var(--ink); }
+.mpick-head p { margin: 5px 0 0; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.mpick-toolbar { display: flex; align-items: center; gap: 10px; padding: 4px 20px 10px; }
+.mpick-search {
+  flex: 1; display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px;
+  border: 1px solid var(--line); border-radius: 11px; background: var(--panel); color: var(--muted); transition: .15s;
+}
+.mpick-search:focus-within { border-color: var(--accent-border); box-shadow: 0 0 0 3px rgba(255, 106, 61, .1); }
+.mpick-search input { flex: 1; border: 0; background: transparent; outline: none; font-size: 13px; color: var(--ink); }
+.mpick-clear { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; color: var(--muted); }
+.mpick-clear:hover { background: var(--panel-hover); color: var(--ink); }
+.mpick-select-all { font-size: 12.5px; font-weight: 600; color: var(--ink-2); padding: 6px 8px; border-radius: 8px; white-space: nowrap; transition: .15s; }
+.mpick-select-all:hover { background: var(--panel-hover); color: var(--ink); }
+.mpick-tabs { display: flex; gap: 6px; padding: 0 20px 10px; border-bottom: 1px solid var(--line-soft); overflow-x: auto; scrollbar-width: none; }
+.mpick-tabs button {
+  height: 27px; padding: 0 10px; border-radius: 99px; border: 1px solid var(--line);
+  background: var(--panel); font-size: 11.5px; color: var(--ink-2);
+  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; transition: .14s;
+}
+.mpick-tabs button:hover { border-color: var(--line-strong); color: var(--ink); }
+.mpick-tabs button.active { background: var(--ink); color: var(--panel); border-color: var(--ink); font-weight: 600; }
+.mpick-tabs button em { font-style: normal; font-size: 10.5px; opacity: .7; }
+.mpick-list { flex: 1; overflow-y: auto; padding: 8px 14px; display: flex; flex-direction: column; gap: 2px; }
+.mpick-empty { padding: 44px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
+.mpick-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 8px; border-radius: 10px; transition: background-color .12s ease;
+}
+.mpick-row:hover { background: var(--panel-soft); }
+.mpick-row.checked { background: var(--accent-soft); }
+.mpick-left { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.mpick-left input { display: none; }
+.mpick-box {
+  width: 17px; height: 17px; border-radius: 5px; border: 1.5px solid var(--line-strong);
+  background: var(--panel); display: grid; place-items: center; flex-shrink: 0; color: #fff; transition: .14s;
+}
+.mpick-row.checked .mpick-box { background: var(--ink); border-color: var(--ink); color: var(--panel); }
+.mpick-id { font-size: 12.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mpick-types {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  border-radius: 8px; background: var(--panel-soft); border: 1px solid var(--line); flex-shrink: 0;
+}
+.mpick-types button {
+  height: 22px; padding: 0 7px; border-radius: 6px; font-size: 11px; font-weight: 500;
+  color: var(--muted); transition: all .14s ease;
+}
+.mpick-types button:hover { color: var(--ink); }
+.mpick-types button.active { background: var(--ink); color: var(--panel); font-weight: 600; }
+.mpick-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel-soft); flex-wrap: wrap;
+}
+.mpick-summary { font-size: 12px; color: var(--ink-2); }
+.mpick-summary small { color: var(--muted); font-size: 11px; margin-left: 3px; }
+.mpick-actions { display: flex; gap: 8px; }
 .preset-modal, .channel-modal { background: #fff; border-radius: 18px; box-shadow: var(--shadow-lg); width: min(860px, 100%); max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; }
 .channel-modal { width: min(730px, 100%); }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 18px 20px 14px; border-bottom: 1px solid var(--line); }

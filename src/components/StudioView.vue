@@ -3,12 +3,12 @@ import { computed, ref, reactive, onMounted, watch } from 'vue'
 import {
   Sparkles, Loader2, LibraryBig, Wand2, Download, Trash2, RefreshCw, Maximize2, Plus, X, Check,
   Image as ImageIcon, Video, Film, Clock, RotateCcw, FolderPlus, ChevronDown, Play, SlidersHorizontal,
-  Lightbulb, AlertCircle, Search, Copy, ArrowUpRight, Shuffle,
+  Lightbulb, AlertCircle, Search, Copy, ArrowUpRight, Shuffle, PanelRightClose, PanelRightOpen, Eraser,
 } from 'lucide-vue-next'
 import {
-  state, imageGroups, videoGroups, resolveChoice, srcOf, runImageGeneration, runVideoGeneration,
+  state, imageGroups, videoGroups, textGroups, resolveChoice, srcOf, runImageGeneration, runVideoGeneration,
   enhancePromptText, planVideo, addHistoryToGallery, removeHistory, clearHistory, openLightbox,
-  downloadCurrent, toast, addHistoryToCanvas, RATIOS, nowIso,
+  downloadCurrent, toast, addHistoryToCanvas, RATIOS, nowIso, registerAsset, toggleHistoryPanel, persistAll,
 } from '../store.js'
 import ModelPicker from './ModelPicker.vue'
 import ReferenceUploader from './ReferenceUploader.vue'
@@ -39,6 +39,27 @@ const videoChoice = computed({
 })
 const imageChannel = computed(() => state.settings.channels.find((c) => c.id === imageChoice.value.channelId))
 const maxRefs = computed(() => Math.min(20, Number(imageChannel.value?.refLimit || state.settings.autoRefLimit || 5)))
+
+const enhanceModelKey = computed({
+  get: () => {
+    const pe = state.settings.promptEnhance
+    if (pe?.channelId && pe?.model && textGroups.value.some((g) => g.id === pe.channelId && g.models.includes(pe.model))) {
+      return `${pe.channelId}::${pe.model}`
+    }
+    return '__local__'
+  },
+  set: (val) => {
+    if (!val || val === '__local__') {
+      state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: '', model: '' }
+      persistAll()
+      return
+    }
+    const [channelId, ...rest] = String(val).split('::')
+    const model = rest.join('::')
+    state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId, model }
+    persistAll()
+  },
+})
 
 watch(() => studio.videoPrompt, () => { studio.videoPlan = null })
 watch(() => [studio.vAspect, studio.seconds], () => { studio.videoPlan = null })
@@ -72,6 +93,63 @@ function fmtTime(iso) {
 }
 function ratioLabel(r) { return RATIOS.find((x) => x.id === r)?.id || r || '1:1' }
 
+function ratioBoxStyle(id) {
+  const parts = String(id || '1:1').split(':').map(Number)
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return { width: '11px', height: '11px' }
+  const [w, h] = parts
+  const max = 12
+  if (w >= h) return { width: `${max}px`, height: `${Math.max(5, Math.round((h / w) * max))}px` }
+  return { height: `${max}px`, width: `${Math.max(5, Math.round((w / h) * max))}px` }
+}
+
+const quickImagePrompts = [
+  { label: '胶片人像', prompt: '午后金色阳光穿过咖啡馆落地窗，年轻女孩低头翻书，柯达 Portra 400 胶片质感，柔和景深，电影级布光' },
+  { label: '赛博霓虹', prompt: '雨夜赛博朋克都市街道，霓虹招牌倒映在积水路面，雾气弥漫，广角电影构图，超高细节，8K 写实' },
+  { label: '国风水墨', prompt: '云雾缭绕的江南山水古亭，一叶扁舟停泊岸边，宋代青绿山水与留白水墨结合，淡雅宣纸质感' },
+  { label: '产品摄影', prompt: '极简磨砂玻璃香水瓶置于温润天然石材底座上，清晨柔和侧逆光，水珠微光，高级商业静物摄影' },
+]
+const quickVideoPrompts = [
+  { label: '雨窗推镜', prompt: '镜头从雨滴滑落的复古木窗缓慢推近，室内暖黄台灯下橘猫安静打盹，胶片颗粒感，治愈慢节奏' },
+  { label: '航拍日出', prompt: '无人机低空掠过金色云海与雪山山脊，晨光逐渐点亮山峰，宏大史诗级电影运镜，丝滑流畅' },
+  { label: '霓虹穿行', prompt: '第一视角夜晚穿梭于东京繁华小巷，灯笼与霓虹光斑在镜头边缘流淌，浅景深，氛围感拉满' },
+  { label: '微距绽放', prompt: '延时微距摄影，清晨沾满露珠的白茶花在柔和阳光下缓缓绽放，花瓣纹理清晰，自然呼吸感' },
+]
+
+function applyStarter(p) {
+  if (isVideo.value) studio.videoPrompt = p.prompt
+  else studio.prompt = p.prompt
+  toast(`已填入「${p.label}」灵感提示词`, 'info', 1400)
+}
+
+function onPromptKeydown(e) {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault()
+    generate()
+  }
+}
+
+async function onPromptPaste(e) {
+  const files = [...(e.clipboardData?.files || [])].filter((f) => f.type?.startsWith('image/'))
+  if (!files.length) return
+  e.preventDefault()
+  let added = 0
+  for (const file of files) {
+    if (studio.refs.length >= maxRefs.value) {
+      toast(`参考图已达上限 ${maxRefs.value} 张`, 'info')
+      break
+    }
+    try {
+      const assetId = await registerAsset(file, { name: file.name || '剪贴板图片', mime: file.type })
+      studio.refs.push({ id: `ref_${Date.now()}_${Math.random()}`, assetId, name: file.name || '剪贴板图片' })
+      added++
+    } catch { /* ignore */ }
+  }
+  if (added) {
+    if (tab.value === 'text') tab.value = 'edit'
+    toast(`已粘贴 ${added} 张参考图并切换到图生图`, 'success')
+  }
+}
+
 function setAsReference(item) {
   if (!item || item.kind === 'video') return
   if (studio.refs.length >= maxRefs.value) { toast(`参考图已达上限 ${maxRefs.value} 张`, 'info'); return }
@@ -99,12 +177,18 @@ function restoreHistory(item) {
   toast('已恢复提示词与参数', 'info')
 }
 
-async function doEnhance() {
-  if (!studio.prompt.trim()) { toast('请先输入提示词', 'info'); return }
+async function doEnhance(target = 'image') {
+  const current = target === 'video' ? studio.videoPrompt : studio.prompt
+  if (!current.trim()) { toast('请先输入提示词', 'info'); return }
   enhancing.value = true
   try {
-    const res = await enhancePromptText(studio.prompt)
-    studio.prompt = res.prompt
+    const key = enhanceModelKey.value
+    const override = key === '__local__'
+      ? { channelId: '__local__', model: '' }
+      : { channelId: key.split('::')[0], model: key.split('::').slice(1).join('::') }
+    const res = await enhancePromptText(current, override)
+    if (target === 'video') studio.videoPrompt = res.prompt
+    else studio.prompt = res.prompt
     toast(`提示词已增强 · ${res.source}`, 'success')
   } catch (e) { toast(String(e.message || e), 'error') }
   finally { enhancing.value = false }
@@ -237,25 +321,50 @@ onMounted(() => {
           <ReferenceUploader v-if="tab === 'edit'" v-model="studio.refs" :max="maxRefs" title="参考图片" hint="可多选、拖拽或粘贴；首张会作为主要参考，其余作为补充素材" />
 
           <div class="field-block">
-            <div class="field-label"><span>画面描述</span><small>{{ studio.prompt.length }}/2000</small></div>
+            <div class="field-label">
+              <span>画面描述</span>
+              <span class="label-right">
+                <button v-if="studio.prompt" class="clear-mini" title="清空提示词" @click="studio.prompt = ''"><Eraser :size="11" /> 清空</button>
+                <small>{{ studio.prompt.length }}/2000</small>
+              </span>
+            </div>
             <div class="prompt-box">
-              <textarea v-model="studio.prompt" class="textarea prompt-area" maxlength="2000" placeholder="描述你想要的画面，例如：一只戴着宇航员头盔的橘猫，在月球上举起望远镜，水彩风格，柔和光线…"></textarea>
+              <textarea
+                v-model="studio.prompt"
+                class="textarea prompt-area"
+                maxlength="2000"
+                placeholder="描述你想要的画面，支持 Ctrl+Enter 快速生成，或直接粘贴图片作为参考图…"
+                @keydown="onPromptKeydown"
+                @paste="onPromptPaste"
+              ></textarea>
             </div>
             <div class="prompt-tools">
               <button class="tool-chip" @click="state.ui.templateDrawer = true"><LibraryBig :size="13" /> 模板库</button>
-              <button class="tool-chip" :disabled="enhancing" @click="doEnhance">
-                <Loader2 v-if="enhancing" :size="13" class="spin" /><Wand2 v-else :size="13" /> {{ enhancing ? '增强中…' : '智能增强' }}
-              </button>
+              <div class="enhance-group">
+                <select v-model="enhanceModelKey" class="enhance-select" title="选择用于提示词增强的文本模型">
+                  <option value="__local__">本地润色</option>
+                  <optgroup v-for="g in textGroups" :key="g.id" :label="g.name">
+                    <option v-for="m in g.models" :key="`${g.id}::${m}`" :value="`${g.id}::${m}`">{{ m }}</option>
+                  </optgroup>
+                </select>
+                <button class="tool-chip enhance-btn" :disabled="enhancing" @click="doEnhance('image')">
+                  <Loader2 v-if="enhancing" :size="13" class="spin" /><Wand2 v-else :size="13" /> {{ enhancing ? '增强中…' : '智能增强' }}
+                </button>
+              </div>
             </div>
           </div>
 
           <div class="field-block">
             <div class="field-label"><span>尺寸比例</span><small>{{ studio.ratio }}</small></div>
             <div class="chip-grid">
-              <button v-for="r in RATIOS.slice(0, 6)" :key="r.id" class="chip chip-soft" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">{{ r.label }}</button>
+              <button v-for="r in RATIOS.slice(0, 6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
+                <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
+              </button>
             </div>
             <div class="chip-grid" style="margin-top: 7px">
-              <button v-for="r in RATIOS.slice(6)" :key="r.id" class="chip chip-soft" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">{{ r.label }}</button>
+              <button v-for="r in RATIOS.slice(6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
+                <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
+              </button>
             </div>
           </div>
 
@@ -330,10 +439,33 @@ onMounted(() => {
             <ReferenceUploader v-else v-model="studio.videoRefs" :max="9" title="多参考图" hint="最多 9 张，可作为角色、风格与场景参考" />
           </div>
           <div class="field-block">
-            <div class="field-label"><span>视频描述</span><small>{{ studio.videoPrompt.length }}/4000</small></div>
-            <textarea v-model="studio.videoPrompt" class="textarea prompt-area video-prompt" maxlength="4000" placeholder="描述画面内容、主体动作、运镜与情绪，例如：镜头从窗外的雨缓慢推近到橘猫的侧脸，雨滴滑落，暖色胶片光影…"></textarea>
+            <div class="field-label">
+              <span>视频描述</span>
+              <span class="label-right">
+                <button v-if="studio.videoPrompt" class="clear-mini" title="清空描述" @click="studio.videoPrompt = ''"><Eraser :size="11" /> 清空</button>
+                <small>{{ studio.videoPrompt.length }}/4000</small>
+              </span>
+            </div>
+            <textarea
+              v-model="studio.videoPrompt"
+              class="textarea prompt-area video-prompt"
+              maxlength="4000"
+              placeholder="描述画面内容、主体动作、运镜与情绪，支持 Ctrl+Enter 快速生成…"
+              @keydown="onPromptKeydown"
+            ></textarea>
             <div class="prompt-tools">
               <button class="tool-chip" :disabled="planning" @click="doPlan"><Loader2 v-if="planning" :size="13" class="spin" /><Sparkles v-else :size="13" /> 预览导演规划</button>
+              <div class="enhance-group">
+                <select v-model="enhanceModelKey" class="enhance-select" title="选择用于提示词增强的文本模型">
+                  <option value="__local__">本地润色</option>
+                  <optgroup v-for="g in textGroups" :key="g.id" :label="g.name">
+                    <option v-for="m in g.models" :key="`${g.id}::${m}`" :value="`${g.id}::${m}`">{{ m }}</option>
+                  </optgroup>
+                </select>
+                <button class="tool-chip enhance-btn" :disabled="enhancing" @click="doEnhance('video')">
+                  <Loader2 v-if="enhancing" :size="13" class="spin" /><Wand2 v-else :size="13" /> {{ enhancing ? '增强中…' : '智能增强' }}
+                </button>
+              </div>
               <label class="switch-inline"><input v-model="studio.directorPlan" type="checkbox" /><span class="switch"></span> 提交前先规划</label>
             </div>
             <div v-if="studio.videoPlan" class="plan-card">
@@ -378,7 +510,8 @@ onMounted(() => {
         <button class="generate-btn" :disabled="generating" @click="generate">
           <Loader2 v-if="generating" :size="17" class="spin" />
           <Sparkles v-else :size="16" />
-          {{ generating ? (isVideo ? '视频渲染中…' : '正在生成…') : (isVideo ? '开始生成视频' : (studio.compare ? `对比生成 · ${compareSelected.length} 个模型` : '开始生成')) }}
+          <span>{{ generating ? (isVideo ? '视频渲染中…' : '正在生成…') : (isVideo ? '开始生成视频' : (studio.compare ? `对比生成 · ${compareSelected.length} 个模型` : '开始生成')) }}</span>
+          <kbd v-if="!generating" class="gen-kbd">⌘↵</kbd>
         </button>
         <div class="gen-foot">
           <span><i></i>{{ (isVideo ? videoChoice.model : imageChoice.model) ? '请求经本地服务转发' : '请先到设置配置模型渠道' }}</span>
@@ -423,12 +556,13 @@ onMounted(() => {
           </div>
           <div v-if="!isVideo" class="results-grid" :class="{ 'one': resultItems.length === 1 }">
             <article v-for="item in resultItems" :key="item.id" class="result-card">
-              <div class="result-art" @click="openLightbox(item)">
+              <div class="result-art" @click="openLightbox(item, resultItems)">
                 <img :src="srcOf(item)" alt="" />
                 <div class="art-badges"><span class="badge">{{ item.model }}</span></div>
                 <div class="art-actions">
-                  <button title="全屏预览" @click.stop="openLightbox(item)"><Maximize2 :size="15" /></button>
+                  <button title="全屏预览" @click.stop="openLightbox(item, resultItems)"><Maximize2 :size="15" /></button>
                   <button title="下载" @click.stop="downloadCurrent(srcOf(item), 'wanxiang-' + item.id)"><Download :size="15" /></button>
+                  <button title="复制提示词" @click.stop="copyPrompt(item.prompt)"><Copy :size="15" /></button>
                   <button title="设为参考图" @click.stop="setAsReference(item)"><ImageIcon :size="15" /></button>
                   <button title="加入素材库" @click.stop="addHistoryToGallery(item)"><FolderPlus :size="15" /></button>
                   <button title="删除" @click.stop="deleteResult(item)"><Trash2 :size="15" /></button>
@@ -469,7 +603,21 @@ onMounted(() => {
         <div v-else class="stage-section stage-blank">
           <div class="blank-art"><Sparkles :size="28" /></div>
           <h2>{{ isVideo ? '写下你的第一个镜头' : '描述你的第一张画面' }}</h2>
-          <p>{{ isVideo ? '在左侧输入主体动作、运镜与氛围，选择已配置的视频模型后开始生成。生成记录只会来自你的真实任务。' : '在左侧输入画面描述并选择已配置的图像模型，生成结果会自动出现在这里和历史记录中。需要灵感时，可以从模板库挑选提示词。' }}</p>
+          <p>{{ isVideo ? '在左侧输入主体动作、运镜与氛围，选择已配置的视频模型后开始生成。生成记录只会来自你的真实任务。' : '在左侧输入画面描述并选择已配置的图像模型，生成结果会自动出现在这里和历史记录中。支持直接 Ctrl+V 粘贴参考图。' }}</p>
+          <div class="starter-wrap">
+            <div class="starter-label">一键试试灵感提示词</div>
+            <div class="starter-grid">
+              <button
+                v-for="p in (isVideo ? quickVideoPrompts : quickImagePrompts)"
+                :key="p.label"
+                class="starter-card"
+                @click="applyStarter(p)"
+              >
+                <strong>{{ p.label }}</strong>
+                <span>{{ p.prompt }}</span>
+              </button>
+            </div>
+          </div>
           <div class="blank-actions">
             <button class="btn btn-dark" @click="state.ui.templateDrawer = true"><LibraryBig :size="14" /> 打开提示词模板库</button>
             <button class="btn" @click="state.view = 'settings'; state.ui.settingsTab = 'channels'"><SlidersHorizontal :size="14" /> 配置模型渠道</button>
@@ -480,10 +628,13 @@ onMounted(() => {
     </section>
 
     <!-- 右侧历史 -->
-    <aside class="history-panel">
+    <aside v-if="!state.ui.historyCollapsed" class="history-panel">
       <div class="history-head">
         <div><h3>历史记录</h3><span>{{ filteredHistory.length }} / {{ state.history.length }}</span></div>
-        <button class="tiny-link danger" :disabled="!state.history.length" @click="clearHistory(); clearResults()">清空</button>
+        <div class="history-head-right">
+          <button class="tiny-link danger" :disabled="!state.history.length" @click="clearHistory(); clearResults()">清空</button>
+          <button class="icon-btn mini-icon-btn" title="收起历史面板" @click="toggleHistoryPanel"><PanelRightClose :size="15" /></button>
+        </div>
       </div>
       <div class="history-filters">
         <div class="search-box"><Search :size="14" /><input v-model="historySearch" placeholder="搜索提示词或模型…" /></div>
@@ -495,14 +646,14 @@ onMounted(() => {
       <div class="history-list">
         <div v-if="!filteredHistory.length" class="history-empty"><Clock :size="20" /><span>没有匹配的历史记录</span></div>
         <article v-for="item in filteredHistory" :key="item.id" class="history-card" :class="{ selected: resultIds.includes(item.id) }">
-          <button class="h-thumb" @click="openLightbox(item)">
+          <button class="h-thumb" @click="openLightbox(item, filteredHistory)">
             <video v-if="item.kind === 'video'" :src="srcOf(item)" muted preload="metadata"></video>
             <img v-else :src="srcOf(item)" alt="" loading="lazy" />
             <span v-if="item.kind === 'video'" class="h-video"><Play :size="13" fill="currentColor" /></span>
             <span class="h-kind">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }}</span>
           </button>
           <div class="h-body">
-            <button class="h-prompt" @click="openLightbox(item)">{{ item.prompt }}</button>
+            <button class="h-prompt" @click="openLightbox(item, filteredHistory)">{{ item.prompt }}</button>
             <div class="h-meta">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }} · {{ item.model }} · {{ fmtTime(item.createdAt) }}</div>
             <div class="h-actions">
               <button @click="restoreHistory(item)"><RotateCcw :size="11" /> 恢复</button>
@@ -515,25 +666,45 @@ onMounted(() => {
       </div>
       <div class="history-foot"><span><Clock :size="12" /> 自动保存在本机，最多保留 300 条</span></div>
     </aside>
+    <aside v-else class="history-rail">
+      <button class="rail-expand" title="展开历史记录" @click="toggleHistoryPanel">
+        <PanelRightOpen :size="16" />
+        <span class="rail-text">历史</span>
+        <span class="rail-count">{{ state.history.length }}</span>
+      </button>
+    </aside>
   </div>
 </template>
 
 <style scoped>
-.studio { height: 100%; display: flex; gap: 14px; padding: 14px 16px 16px 16px; overflow: hidden; background: linear-gradient(180deg, #f7f6f3 0%, #f5f3ef 100%); }
-.studio-left { width: 326px; flex-shrink: 0; background: #fff; border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; box-shadow: var(--shadow-sm); overflow: hidden; }
-.seg-tabs { display: flex; gap: 4px; padding: 12px 12px 10px; border-bottom: 1px solid #f2efea; background: #fff; flex-shrink: 0; }
+.studio { height: 100%; display: flex; gap: 14px; padding: 14px 16px 16px 16px; overflow: hidden; background: var(--bg-grad); }
+.studio-left { width: 326px; flex-shrink: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; box-shadow: var(--shadow-sm); overflow: hidden; }
+.seg-tabs { display: flex; gap: 4px; padding: 12px 12px 10px; border-bottom: 1px solid var(--line-soft); background: var(--panel); flex-shrink: 0; }
 .seg-tabs button { flex: 1; height: 34px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; font-size: 12.5px; font-weight: 500; color: var(--muted); transition: .15s; }
-.seg-tabs button:hover { color: var(--ink); background: #f8f6f3; }
-.seg-tabs button.active { background: #171614; color: #fff; font-weight: 600; box-shadow: 0 4px 10px rgba(20,18,15,.14); }
+.seg-tabs button:hover { color: var(--ink); background: var(--panel-hover); }
+.seg-tabs button.active { background: var(--ink); color: var(--panel); font-weight: 600; box-shadow: 0 4px 10px rgba(0, 0, 0, .14); }
 .left-scroll { flex: 1; overflow-y: auto; padding: 14px 14px 8px; display: flex; flex-direction: column; gap: 15px; }
 .field-block { display: block; }
+.label-right { display: inline-flex; align-items: center; gap: 8px; }
+.clear-mini { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); padding: 1px 5px; border-radius: 5px; transition: .14s; }
+.clear-mini:hover { background: var(--panel-hover); color: var(--ink); }
 .prompt-box { position: relative; }
-.prompt-area { min-height: 112px; resize: vertical; font-size: 13px; padding: 11px 12px; background: #fcfbfa; line-height: 1.7; }
+.prompt-area { min-height: 112px; resize: vertical; font-size: 13px; padding: 11px 12px; background: var(--panel-soft); line-height: 1.7; }
 .video-prompt { min-height: 118px; }
-.prompt-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
-.tool-chip { display: inline-flex; align-items: center; gap: 5px; height: 29px; border: 1px solid var(--line); background: #fff; border-radius: 99px; padding: 0 11px; font-size: 11.5px; font-weight: 500; color: var(--ink-2); transition: .15s; }
-.tool-chip:hover { border-color: #ffc0a8; color: var(--accent-deep); background: #fff8f4; }
+.prompt-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.enhance-group { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.enhance-select {
+  height: 29px; max-width: 122px; padding: 0 7px; border-radius: 99px;
+  border: 1px solid var(--line); background: var(--panel-soft); color: var(--ink-2);
+  font-size: 11px; outline: none; cursor: pointer; transition: .15s;
+}
+.enhance-select:hover, .enhance-select:focus { border-color: var(--accent-border); color: var(--ink); background: var(--panel); }
+.tool-chip { display: inline-flex; align-items: center; gap: 5px; height: 29px; border: 1px solid var(--line); background: var(--panel); border-radius: 99px; padding: 0 11px; font-size: 11.5px; font-weight: 500; color: var(--ink-2); transition: .15s; }
+.tool-chip:hover { border-color: var(--accent-border); color: var(--accent-deep); background: var(--accent-soft); }
 .tool-chip:disabled { opacity: .6; }
+.ratio-chip { gap: 6px; }
+.ratio-box { display: inline-block; border: 1.5px solid currentColor; border-radius: 2px; opacity: .65; flex-shrink: 0; }
+.ratio-chip.active .ratio-box { opacity: 1; }
 .chip-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip-grid .chip { height: 29px; padding: 0 9px; font-size: 11.5px; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -546,16 +717,16 @@ onMounted(() => {
 .tiny-link.danger { color: var(--muted); }
 .tiny-link.danger:hover { color: var(--red); }
 .tiny-link:disabled { opacity: .4; }
-.compare-box { border: 1px solid var(--line); border-radius: 11px; padding: 10px 11px; background: #fcfbf9; }
+.compare-box { border: 1px solid var(--line); border-radius: 11px; padding: 10px 11px; background: var(--panel-soft); }
 .compare-toggle { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .compare-toggle small { font-weight: 400; font-size: 10.5px; color: var(--muted-2); margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.check-box { width: 17px; height: 17px; border: 1.5px solid #d4cec4; border-radius: 5px; display: grid; place-items: center; background: #fff; flex-shrink: 0; transition: .15s; }
-.check-box.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+.check-box { width: 17px; height: 17px; border: 1.5px solid var(--line-strong); border-radius: 5px; display: grid; place-items: center; background: var(--panel); flex-shrink: 0; transition: .15s; }
+.check-box.on { background: var(--ink); border-color: var(--ink); color: var(--panel); }
 .compare-list { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; }
 .compare-item { display: flex; align-items: center; gap: 5px; font-size: 11px; cursor: pointer; min-width: 0; }
 .compare-item input { display: none; }
-.fake-check { width: 14px; height: 14px; border: 1px solid #d3cdc3; border-radius: 4px; display: grid; place-items: center; color: transparent; background: #fff; flex-shrink: 0; }
-.compare-item input:checked + .fake-check { background: var(--ink); border-color: var(--ink); color: #fff; }
+.fake-check { width: 14px; height: 14px; border: 1px solid var(--line-strong); border-radius: 4px; display: grid; place-items: center; color: transparent; background: var(--panel); flex-shrink: 0; }
+.compare-item input:checked + .fake-check { background: var(--ink); border-color: var(--ink); color: var(--panel); }
 .compare-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .compare-item small { color: var(--muted-2); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: none; }
 .compare-note { grid-column: 1 / -1; font-size: 10.5px; color: var(--muted); margin-top: 3px; }
@@ -577,22 +748,35 @@ onMounted(() => {
 .plan-shot p { margin: 2px 0; line-height: 1.45; }
 .plan-shot small { color: var(--muted); font-size: 10px; }
 .gen-error { display: flex; gap: 7px; align-items: flex-start; font-size: 11.5px; color: #b33136; background: #fff1f1; border: 1px solid #ffd7d8; border-radius: 9px; padding: 8px 10px; line-height: 1.5; }
-.left-bottom { padding: 10px 14px 12px; border-top: 1px solid #f2efea; background: #fff; flex-shrink: 0; }
-.generate-btn { width: 100%; height: 43px; border-radius: 12px; background: linear-gradient(135deg, #24221f, #11100e); color: #fff; font-weight: 600; font-size: 13.5px; display: flex; align-items: center; justify-content: center; gap: 7px; box-shadow: 0 7px 18px rgba(20, 18, 15, .2); transition: .16s; }
-.generate-btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 9px 22px rgba(20,18,15,.24); }
+.left-bottom { padding: 10px 14px 12px; border-top: 1px solid var(--line-soft); background: var(--panel); flex-shrink: 0; }
+.generate-btn { width: 100%; height: 43px; border-radius: 12px; background: linear-gradient(135deg, #ff7a45, #ff5430); color: #fff; font-weight: 600; font-size: 13.5px; display: flex; align-items: center; justify-content: center; gap: 7px; box-shadow: 0 7px 20px rgba(255, 92, 48, .28); transition: all .16s ease; }
+.generate-btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.04); box-shadow: 0 10px 24px rgba(255, 92, 48, .36); }
+.generate-btn:active:not(:disabled) { transform: scale(.985); }
 .generate-btn:disabled { opacity: .72; }
+.gen-kbd { font-family: var(--sans); font-size: 10px; font-weight: 600; background: rgba(255,255,255,.18); border: 1px solid rgba(255,255,255,.24); border-radius: 5px; padding: 1px 5px; margin-left: 2px; }
 .gen-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 7px; font-size: 10px; color: var(--muted-2); gap: 8px; }
 .gen-foot span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.gen-foot i { width: 5px; height: 5px; border-radius: 50%; background: #26b45f; display: inline-block; }
+.gen-foot i { width: 5px; height: 5px; border-radius: 50%; background: var(--green); display: inline-block; }
 
 /* stage */
-.studio-stage { flex: 1; min-width: 0; background: #fff; border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-sm); overflow: hidden; display: flex; }
+.studio-stage { flex: 1; min-width: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-sm); overflow: hidden; display: flex; }
 .stage-scroll { flex: 1; overflow-y: auto; padding: 22px 22px 26px; }
 .stage-section { max-width: 1040px; margin: 0 auto; }
-.stage-blank { min-height: 68vh; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 30px 20px; }
-.blank-art { width: 68px; height: 68px; border-radius: 20px; background: linear-gradient(135deg, #fff1e6, #ffe1d0); color: var(--accent-deep); display: grid; place-items: center; margin-bottom: 14px; }
+.stage-blank { min-height: 68vh; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 26px 20px; }
+.blank-art { width: 64px; height: 64px; border-radius: 20px; background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-deep); display: grid; place-items: center; margin-bottom: 14px; }
 .stage-blank h2 { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -.02em; }
-.stage-blank > p { margin: 8px auto 18px; max-width: 480px; font-size: 12.5px; line-height: 1.75; color: var(--muted); }
+.stage-blank > p { margin: 8px auto 18px; max-width: 490px; font-size: 12.5px; line-height: 1.75; color: var(--muted); }
+.starter-wrap { width: min(640px, 100%); margin-bottom: 18px; text-align: left; }
+.starter-label { font-size: 11px; font-weight: 700; color: var(--muted-2); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 8px; text-align: center; }
+.starter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.starter-card {
+  display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--panel-soft); text-align: left;
+  transition: all .16s ease;
+}
+.starter-card:hover { border-color: var(--accent-border); background: var(--accent-soft); transform: translateY(-1px); }
+.starter-card strong { font-size: 12px; font-weight: 700; color: var(--ink); }
+.starter-card span { font-size: 11px; color: var(--muted); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .blank-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
 .stage-blank .video-tip { max-width: 560px; text-align: left; margin-top: 22px; }
 .stage-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 17px; }
@@ -629,9 +813,9 @@ onMounted(() => {
 
 .results-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .results-grid.one { grid-template-columns: minmax(0, 620px); }
-.result-card { border-radius: 14px; overflow: hidden; background: #fff; border: 1px solid var(--line); box-shadow: var(--shadow-sm); min-width: 0; transition: .2s; }
-.result-card:hover { box-shadow: var(--shadow); border-color: #e1dbd2; }
-.result-art { position: relative; background: #f2eee9; overflow: hidden; cursor: zoom-in; }
+.result-card { border-radius: 14px; overflow: hidden; background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow-sm); min-width: 0; transition: .2s; }
+.result-card:hover { box-shadow: var(--shadow); border-color: var(--line-strong); }
+.result-art { position: relative; background: var(--panel-soft); overflow: hidden; cursor: zoom-in; }
 .result-art img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; transition: transform .45s ease; }
 .result-card:hover .result-art img { transform: scale(1.02); }
 .art-badges { position: absolute; left: 10px; top: 10px; display: flex; gap: 5px; flex-wrap: wrap; }
@@ -679,21 +863,29 @@ onMounted(() => {
 .video-tip span { font-size: 11px; line-height: 1.55; }
 
 /* history */
-.history-panel { width: 268px; flex-shrink: 0; background: #fff; border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-sm); }
-.history-head { display: flex; align-items: center; justify-content: space-between; padding: 15px 14px 10px; }
+.history-panel { width: 268px; flex-shrink: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; box-shadow: var(--shadow-sm); }
+.history-head { display: flex; align-items: center; justify-content: space-between; padding: 13px 12px 10px 14px; }
 .history-head h3 { margin: 0; font-size: 14px; font-weight: 800; letter-spacing: -.01em; display: inline; }
 .history-head span { font-size: 10.5px; color: var(--muted-2); margin-left: 6px; }
-.history-filters { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 7px; border-bottom: 1px solid #f3f0eb; }
-.search-box { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 9px; background: #f8f6f3; border-radius: 9px; color: var(--muted-2); }
+.history-head-right { display: inline-flex; align-items: center; gap: 4px; }
+.mini-icon-btn { width: 28px; height: 28px; border-radius: 7px; }
+.history-rail { width: 42px; flex-shrink: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; align-items: center; padding: 10px 0; }
+.rail-expand { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 6px; border-radius: 10px; color: var(--ink-2); transition: .15s; }
+.rail-expand:hover { background: var(--panel-hover); color: var(--ink); }
+.rail-text { writing-mode: vertical-rl; font-size: 11.5px; font-weight: 600; letter-spacing: .12em; }
+.rail-count { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px; background: var(--panel-hover); color: var(--muted); }
+.history-filters { padding: 0 12px 10px; display: flex; flex-direction: column; gap: 7px; border-bottom: 1px solid var(--line-soft); }
+.search-box { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 9px; background: var(--panel-soft); border: 1px solid transparent; border-radius: 9px; color: var(--muted-2); transition: .15s; }
+.search-box:focus-within { border-color: var(--accent-border); background: var(--panel); }
 .search-box input { border: 0; background: transparent; outline: none; width: 100%; font-size: 11.5px; color: var(--ink); }
 .filter-row { display: flex; gap: 5px; }
-.mini-select { flex: 1; min-width: 0; height: 28px; border: 1px solid var(--line); border-radius: 8px; background: #fff; font-size: 10.5px; padding: 0 5px; color: var(--ink-2); outline: none; }
+.mini-select { flex: 1; min-width: 0; height: 28px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 10.5px; padding: 0 5px; color: var(--ink-2); outline: none; }
 .history-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
 .history-empty { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 36px 10px; color: var(--muted-2); font-size: 11.5px; }
 .history-card { display: flex; gap: 8px; padding: 7px; border-radius: 11px; border: 1px solid transparent; transition: .15s; }
-.history-card:hover { background: #faf8f5; }
-.history-card.selected { background: #fff8f4; border-color: #ffdccd; }
-.h-thumb { width: 54px; height: 54px; border-radius: 9px; overflow: hidden; position: relative; flex-shrink: 0; background: #efebe5; }
+.history-card:hover { background: var(--panel-soft); }
+.history-card.selected { background: var(--accent-soft); border-color: var(--accent-border); }
+.h-thumb { width: 54px; height: 54px; border-radius: 9px; overflow: hidden; position: relative; flex-shrink: 0; background: var(--panel-soft); }
 .h-thumb img, .h-thumb video { width: 100%; height: 100%; object-fit: cover; }
 .h-video { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.25); color: #fff; }
 .h-kind { position: absolute; left: 2px; bottom: 2px; font-size: 8px; font-weight: 600; color: #fff; background: rgba(0,0,0,.55); border-radius: 3px; padding: 0 3px; line-height: 13px; backdrop-filter: blur(4px); }
@@ -701,13 +893,13 @@ onMounted(() => {
 .h-prompt { font-size: 11.5px; color: var(--ink-2); line-height: 1.45; text-align: left; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 33px; }
 .h-prompt:hover { color: var(--ink); }
 .h-meta { font-size: 9.5px; color: var(--muted-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.h-actions { display: flex; align-items: center; gap: 3px; margin-top: 4px; opacity: .25; transition: .15s; }
+.h-actions { display: flex; align-items: center; gap: 3px; margin-top: 4px; opacity: .35; transition: .15s; }
 .history-card:hover .h-actions, .history-card.selected .h-actions { opacity: 1; }
 .h-actions button { display: inline-flex; align-items: center; gap: 2px; font-size: 9.5px; color: var(--muted); padding: 2px 4px; border-radius: 5px; transition: .15s; }
-.h-actions button:hover { background: #f1ede8; color: var(--ink); }
+.h-actions button:hover { background: var(--panel-hover); color: var(--ink); }
 .h-actions button.danger { margin-left: auto; }
-.h-actions button.danger:hover { color: var(--red); background: #fdeeee; }
-.history-foot { padding: 9px 12px; border-top: 1px solid #f3f0eb; font-size: 10px; color: var(--muted-2); display: flex; align-items: center; }
+.h-actions button.danger:hover { color: var(--red); background: rgba(229, 72, 77, .12); }
+.history-foot { padding: 9px 12px; border-top: 1px solid var(--line-soft); font-size: 10px; color: var(--muted-2); display: flex; align-items: center; }
 .history-foot span { display: inline-flex; align-items: center; gap: 5px; }
 .spin { animation: rot 1s linear infinite; }
 @keyframes rot { to { transform: rotate(360deg); } }
@@ -718,9 +910,10 @@ onMounted(() => {
   .studio { gap: 10px; padding: 10px; }
 }
 @media (max-width: 1080px) {
-  .history-panel { display: none; }
+  .history-panel, .history-rail { display: none; }
 }
 @media (max-width: 760px) {
+  .starter-grid { grid-template-columns: 1fr; }
   .studio { flex-direction: column; overflow-y: auto; height: 100%; }
   .studio-left { width: 100%; flex-shrink: 0; }
   .studio-stage { flex: 1; min-height: 520px; }
