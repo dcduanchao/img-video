@@ -1,6 +1,6 @@
 import { reactive, watch } from 'vue'
 import { uid, findChannel, runImageGeneration, runVideoGeneration, srcOf } from '../store.js'
-import { chatCompletion } from '../lib/api.js'
+import { executeSkill } from './skillRunner.js'
 
 const KEY = 'wanxiang.film.v1'
 let saved
@@ -18,14 +18,14 @@ watch(() => [film.projects, film.activeId], () => {
 }, { deep: true, flush: 'sync' })
 
 export function newProject() {
-  const p = { id: uid('film'), title: '未命名影视项目', style: '电影写实', aspect: '16:9', script: '', assets: [], shots: [], output: '', textChoice: '', imageChoice: '', videoChoice: '' }
+  const p = { id: uid('film'), title: '未命名影视项目', originalScript: '', videoSkill: 'auto', style: '电影写实', aspect: '16:9', script: '', assets: [], shots: [], output: '', textChoice: '', imageChoice: '', videoChoice: '' }
   film.projects.push(p); film.activeId = p.id
 }
 export function newAsset(kind = 'character') {
-  return { id: uid('fa'), kind, name: '', description: '', image: null }
+  return { id: uid('fa'), kind, name: '', description: '', time: '', finalPrompt: '', image: null }
 }
 export function newShot() {
-  return { id: uid('shot'), title: '', scene: '', action: '', camera: '', dialogue: '', seconds: 5, imagePrompt: '', videoPrompt: '', assetIds: [], image: null, video: null, continuity: false, status: '', error: '' }
+  return { id: uid('shot'), title: '', scene: '', action: '', camera: '', dialogue: '', seconds: 5, imagePrompt: '', videoPrompt: '', assetIds: [], sceneId: '', blockingStart: '', blockingEnd: '', atmosphere: '', sound: '', subshots: [], image: null, video: null, continuity: false, status: '', error: '' }
 }
 const str = v => typeof v === 'string' ? v.trim() : ''
 export function choice(value) {
@@ -34,48 +34,80 @@ export function choice(value) {
   if (!c.channelId || !c.model || !findChannel(c.channelId)) throw new Error('请选择有效模型')
   return c
 }
-async function ask(p, instruction, input) {
-  const c = choice(p.textChoice)
-  return chatCompletion(findChannel(c.channelId), c.model, [
-    { role: 'system', content: instruction },
-    { role: 'user', content: input }
-  ], { temperature: 0.3, maxTokens: 8192 })
+async function ask(p, id, input) {
+  return executeSkill(id, choice(p.textChoice), input)
 }
 function arrayResult(raw) {
   const t = str(raw).replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '')
   const v = JSON.parse(t)
-  if (!Array.isArray(v) || !v.length || v.length > 100 || v.some(x => !x || typeof x !== 'object' || Array.isArray(x))) throw new Error('模型应返回 1～100 个 JSON 对象')
+  if (!Array.isArray(v) || v.length > 100 || v.some(x => !x || typeof x !== 'object' || Array.isArray(x))) throw new Error('模型应返回 1～100 个 JSON 对象')
   return v
 }
 export async function writeScript(p) {
   if (!str(p.script)) throw new Error('请先输入故事梗概')
-  const result = str(await ask(p, '你是影视编剧。把用户故事改写为可拍摄剧本，包含场景、人物动作、对白；仅输出剧本正文。', p.script))
+  const result = str(await ask(p, 'script-rewriter', { script:p.script, style:p.style }))
   if (!result) throw new Error('模型返回空剧本')
+  p.originalScript = p.script
   p.script = result
 }
-export async function extractAssets(p) {
+const normalizeName = name => str(name).replace(/[（(].*?[）)]/g,'').replace(/\s+/g,'').toLowerCase()
+export async function extractAssets(p, target = null) {
   if (!str(p.script)) throw new Error('请先编写剧本')
-  const rows = arrayResult(await ask(p, '提取影视剧本中需要保持一致的角色、场景、道具。仅返回 JSON 数组，每项包含 kind（character、scene 或 prop）、name、description（具体视觉外观）。', p.script))
-  const next = rows.map(x => {
-    if (!['character','scene','prop'].includes(x.kind) || !str(x.name)) throw new Error('资产 JSON 格式错误')
-    return { ...newAsset(x.kind), name: str(x.name), description: str(x.description) }
-  })
-  for (const a of next) if (!p.assets.some(x => x.kind === a.kind && x.name === a.name)) p.assets.push(a)
+  const pending=[]
+  for (const kind of target ? [target] : ['character','scene','prop']) {
+    const rows = arrayResult(await ask(p,'extractor',{target:kind,script:p.script,existing:p.assets.filter(a=>a.kind===kind).map(({id,name,description,time})=>({id,name,description,time}))}))
+    for (const x of rows) {
+      if (x.kind!==kind || !str(x.name) || !str(x.description)) throw new Error('资产 JSON 格式错误：'+kind)
+      if (kind==='prop' && pending.filter(a=>a.kind==='prop').length>=3) break
+      pending.push({...newAsset(kind),name:str(x.name),description:str(x.description),time:str(x.time)})
+    }
+  }
+  for (const a of pending) if (!p.assets.some(x=>x.kind===a.kind && normalizeName(x.name)===normalizeName(a.name) && (a.kind!=='scene'||str(x.time)===a.time))) p.assets.push(a)
 }
 export async function splitShots(p) {
   if (!str(p.script)) throw new Error('请先编写剧本')
-  const context = JSON.stringify(p.assets.map(({ id, kind, name, description }) => ({ id, kind, name, description })))
-  const rows = arrayResult(await ask(p, '你是影视分镜导演。按叙事顺序拆分为独立可生成的短镜头。仅返回 JSON 数组，每项包含 title, scene, action, camera, dialogue, seconds（整数1至15）, imagePrompt, videoPrompt, assetIds（只能引用给定资产ID）, continuity（仅连续同机位动作才为true）。不得编造资产ID。', '视觉风格：'+p.style+'\n画幅：'+p.aspect+'\n资产：'+context+'\n剧本：'+p.script))
-  const next = rows.map(x => {
-    if (!str(x.videoPrompt) || !str(x.imagePrompt)) throw new Error('分镜缺少生成提示词')
-    const s = newShot()
-    for (const k of ['title','scene','action','camera','dialogue','imagePrompt','videoPrompt']) s[k] = str(x[k])
-    s.seconds = Math.max(1, Math.min(15, Math.round(Number(x.seconds) || 5)))
-    s.assetIds = Array.isArray(x.assetIds) ? [...new Set(x.assetIds.filter(id => p.assets.some(a => a.id === id)))] : []
-    s.continuity = x.continuity === true
+  const rows = arrayResult(await ask(p,'storyboard-breaker',{script:p.script,style:p.style,aspect:p.aspect,maxSeconds:15,assets:p.assets.map(({id,kind,name,description,time})=>({id,kind,name,description,time}))}))
+  if (!rows.length) throw new Error('分镜不能为空')
+  const next = rows.map((x,i)=>{
+    const s=newShot()
+    for(const k of ['title','scene','action','camera','dialogue','blockingStart','blockingEnd','atmosphere','sound']) s[k]=str(x[k])
+    s.seconds=Number(x.seconds)
+    if(!Number.isInteger(s.seconds)||s.seconds<4||s.seconds>15) throw new Error('分镜 '+(i+1)+' 时长不合法')
+    if(!Array.isArray(x.assetIds)||x.assetIds.some(id=>!p.assets.some(a=>a.id===id))) throw new Error('分镜 '+(i+1)+' 引用了未知资产')
+    s.assetIds=[...new Set(x.assetIds)]
+    s.sceneId=str(x.sceneId)
+    if(s.sceneId && !p.assets.some(a=>a.id===s.sceneId&&a.kind==='scene')) throw new Error('场景 ID 不合法')
+    if(s.sceneId&&!s.assetIds.includes(s.sceneId)) s.assetIds.push(s.sceneId)
+    if(!Array.isArray(x.subshots)||x.subshots.length<1||x.subshots.length>4) throw new Error('分镜 '+(i+1)+' 缺少合法子镜头')
+    let t=0
+    s.subshots=x.subshots.map(sub=>{
+      if(!sub||Number(sub.start)!==t||!Number.isFinite(Number(sub.end))||Number(sub.end)<=t||!str(sub.action)) throw new Error('子镜头时间轴或动作不合法')
+      const row={start:t,end:Number(sub.end),framing:str(sub.framing),camera:str(sub.camera),action:str(sub.action),dialogue:str(sub.dialogue)}
+      t=row.end;return row
+    })
+    if(t!==s.seconds) throw new Error('子镜头总时长不匹配')
+    const dialogue=s.subshots.map(sub=>sub.dialogue).filter(Boolean)
+    const han=dialogue.join('').match(/\p{Script=Han}/gu)?.length||0
+    if(han/4.5+Math.max(0,dialogue.length-1)*0.8+1.5>s.seconds+0.5) throw new Error('分镜 '+(i+1)+' 台词过长，请重新拆分')
+    s.continuity=i>0&&x.continuity===true&&!!s.sceneId&&rows[i-1].sceneId===s.sceneId
     return s
   })
-  p.shots = next; p.output = ''
+  p.shots=next;p.output=''
+}
+export async function generateAssetPrompt(p,a) {
+  a.finalPrompt=await ask(p,a.kind+'-prompt',{name:a.name,description:a.description,time:a.time,style:p.style,aspect:a.kind==='character'?'16:9':p.aspect})
+}
+function shotContext(p,s) {
+  const {title,scene,action,camera,dialogue,seconds,blockingStart,blockingEnd,atmosphere,sound,subshots}=s
+  return {title,scene,action,camera,dialogue,seconds,blockingStart,blockingEnd,atmosphere,sound,subshots,style:p.style,aspect:p.aspect,assets:bound(p,s).map(({name,kind,description,time})=>({name,kind,description,time}))}
+}
+export async function generateImagePrompt(p,s) {
+  s.imagePrompt=await ask(p,'shot-image-prompt',shotContext(p,s))
+}
+export async function generateVideoPrompt(p,s) {
+  const model=choice(p.videoChoice)
+  const id=p.videoSkill&&p.videoSkill!=='auto'?p.videoSkill:/minimax.*h3|h3.*minimax/i.test(model.model)?'video-prompt-minimax-h3':'video-prompt'
+  s.videoPrompt=await ask(p,id,{...shotContext(p,s),model:model.model,referenceMapping:[],hasFirstFrame:!!s.image||!!s.continuity})
 }
 const imageRef = item => item && (item.assetId || item.src) ? { assetId: item.assetId || '', src: item.src || '', name: 'reference.png' } : null
 function bound(p,s) { return p.assets.filter(a => s.assetIds.includes(a.id)) }
@@ -90,12 +122,13 @@ function imageResult(items) {
 export async function generateAsset(p,a) {
   const c = choice(p.imageChoice)
   if (!str(a.name) || !str(a.description)) throw new Error('请填写资产名称和描述')
-  a.image = imageResult(await runImageGeneration({ ...c, prompt: [a.name,a.description,p.style].join('\n'), ratio: p.aspect, source: 'film', gallery: true }))
+  if (!str(a.finalPrompt)) await generateAssetPrompt(p,a)
+  a.image = imageResult(await runImageGeneration({ ...c, prompt: a.finalPrompt, ratio: a.kind==='character'?'16:9':p.aspect, source: 'film', gallery: true }))
 }
 export async function generateShotImage(p,s) {
   const c = choice(p.imageChoice)
   const refs = bound(p,s).map(a => imageRef(a.image)).filter(Boolean)
-  if (!str(s.imagePrompt)) throw new Error('请填写生图提示词')
+  if (!str(s.imagePrompt)) await generateImagePrompt(p,s)
   s.image = imageResult(await runImageGeneration({ ...c, prompt: prompt(p,s,s.imagePrompt), ratio: p.aspect, refs, mode: refs.length ? 'edit' : 'text', source: 'film', gallery: true }))
 }
 async function lastFrame(video) {
@@ -109,7 +142,7 @@ async function lastFrame(video) {
 export async function generateShotVideo(p,s) {
   const c = choice(p.videoChoice)
   if (!Number.isInteger(s.seconds) || s.seconds < 1 || s.seconds > 15) throw new Error('镜头时长必须为 1～15 秒的整数')
-  if (!str(s.videoPrompt)) throw new Error('请填写视频提示词')
+  if (!str(s.videoPrompt)) await generateVideoPrompt(p,s)
   s.status = 'running'; s.error = ''
   try {
     const previous = p.shots[p.shots.indexOf(s)-1]
