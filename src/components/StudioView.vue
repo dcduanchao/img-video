@@ -6,10 +6,13 @@ import {
   Lightbulb, AlertCircle, Search, Copy, ArrowUpRight, Shuffle, PanelRightClose, PanelRightOpen, Eraser,
 } from 'lucide-vue-next'
 import {
-  state, imageGroups, videoGroups, textGroups, resolveChoice, srcOf, runImageGeneration, runVideoGeneration,
+  state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, srcOf, runImageGeneration, runVideoGeneration,
   enhancePromptText, planVideo, addHistoryToGallery, removeHistory, clearHistory, openLightbox,
   downloadCurrent, toast, addHistoryToCanvas, RATIOS, nowIso, registerAsset, toggleHistoryPanel, persistAll,
 } from '../store.js'
+import {
+  COMFY_CHANNEL_ID, COMFY_ASPECT_OPTIONS, COMFY_SIZE_GROUPS, COMFY_SIZE_FLAT, COMFY_SAMPLERS, COMFY_SCHEDULERS, extractComfyStudioParams,
+} from '../lib/comfyui.js'
 import ModelPicker from './ModelPicker.vue'
 import ReferenceUploader from './ReferenceUploader.vue'
 
@@ -37,8 +40,49 @@ const videoChoice = computed({
   get: () => resolveChoice(videoGroups.value, { channelId: studio.vChannelId, model: studio.vModel }, state.settings.defaultVideo),
   set: (v) => { studio.vChannelId = v.channelId; studio.vModel = v.model },
 })
-const imageChannel = computed(() => state.settings.channels.find((c) => c.id === imageChoice.value.channelId))
+const imageChannel = computed(() => findChannel(imageChoice.value.channelId))
 const maxRefs = computed(() => Math.min(20, Number(imageChannel.value?.refLimit || state.settings.autoRefLimit || 5)))
+
+const isComfy = computed(() => imageChoice.value.channelId === COMFY_CHANNEL_ID)
+const activeComfyWorkflow = computed(() => {
+  if (!isComfy.value) return null
+  return state.settings.comfyui?.workflows?.find((w) => w.enabled !== false && (w.name === imageChoice.value.model || w.id === imageChoice.value.model)) || null
+})
+const comfyParams = reactive(extractComfyStudioParams(null))
+
+function syncComfyParams() {
+  Object.assign(comfyParams, extractComfyStudioParams(activeComfyWorkflow.value))
+}
+watch(() => [activeComfyWorkflow.value?.id, activeComfyWorkflow.value?.jsonText], syncComfyParams, { immediate: true })
+
+const comfySamplerOptions = computed(() => {
+  const cur = comfyParams.samplerName
+  return cur && !COMFY_SAMPLERS.includes(cur) ? [cur, ...COMFY_SAMPLERS] : COMFY_SAMPLERS
+})
+const comfySchedulerOptions = computed(() => {
+  const cur = comfyParams.scheduler
+  return cur && !COMFY_SCHEDULERS.includes(cur) ? [cur, ...COMFY_SCHEDULERS] : COMFY_SCHEDULERS
+})
+function randomizeComfySeed() {
+  comfyParams.seed = Math.floor(Math.random() * 900719925474000)
+}
+const comfySizeKey = computed({
+  get: () => {
+    const exact = COMFY_SIZE_FLAT.find((o) => o.megapixels === Number(comfyParams.megapixels) && (o.aspectRatio === comfyParams.aspectRatio || o.ratioId === comfyParams.aspectRatio))
+    if (exact) return exact.key
+    const byRatio = COMFY_SIZE_FLAT.find((o) => o.aspectRatio === comfyParams.aspectRatio || o.ratioId === comfyParams.aspectRatio)
+    return byRatio ? byRatio.key : COMFY_SIZE_FLAT[0].key
+  },
+  set: (key) => {
+    const opt = COMFY_SIZE_FLAT.find((o) => o.key === key)
+    if (!opt) return
+    comfyParams.aspectRatio = opt.aspectRatio
+    comfyParams.megapixels = opt.megapixels
+    comfyParams.width = opt.width
+    comfyParams.height = opt.height
+  },
+})
+const activeComfySizeOpt = computed(() => COMFY_SIZE_FLAT.find((o) => o.key === comfySizeKey.value) || COMFY_SIZE_FLAT[0])
 
 const enhanceModelKey = computed({
   get: () => {
@@ -226,10 +270,14 @@ async function generate() {
       const failed = settled.length - items.length
       toast(`多模型对比完成：${items.length} 张${failed ? `，${failed} 个模型失败` : ''}`, failed ? 'info' : 'success')
     } else {
+      const ratioForRun = isComfy.value && comfyParams.hasAspectRatio
+        ? (COMFY_ASPECT_OPTIONS.find((x) => x.value === comfyParams.aspectRatio)?.id || studio.ratio)
+        : studio.ratio
       const items = await runImageGeneration({
-        prompt: studio.prompt, ratio: studio.ratio, quality: studio.quality, count: Number(studio.count || 1), detail: studio.detail,
+        prompt: studio.prompt, ratio: ratioForRun, quality: studio.quality, count: Number(studio.count || 1), detail: studio.detail,
         channelId: imageChoice.value.channelId, model: imageChoice.value.model,
         refs: prevTab === 'edit' ? [...studio.refs] : [], mode: prevTab === 'edit' ? 'edit' : 'text', source: 'studio',
+        comfyOverrides: isComfy.value ? { ...comfyParams } : null,
       })
       resultIds.value = items.map((i) => i.id)
     }
@@ -354,42 +402,139 @@ onMounted(() => {
             </div>
           </div>
 
-          <div class="field-block">
-            <div class="field-label"><span>尺寸比例</span><small>{{ studio.ratio }}</small></div>
-            <div class="chip-grid">
-              <button v-for="r in RATIOS.slice(0, 6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
-                <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
-              </button>
+          <!-- ComfyUI 专属参数面板 -->
+          <template v-if="isComfy">
+            <div v-if="comfyParams.hasNegativePrompt" class="field-block">
+              <div class="field-label">
+                <span>负向提示词</span>
+                <button v-if="comfyParams.negativePrompt" class="clear-mini" @click="comfyParams.negativePrompt = ''"><Eraser :size="11" /> 清空</button>
+              </div>
+              <textarea v-model="comfyParams.negativePrompt" class="textarea comfy-neg" rows="2" placeholder="不想出现在画面里的元素（可选）…"></textarea>
             </div>
-            <div class="chip-grid" style="margin-top: 7px">
-              <button v-for="r in RATIOS.slice(6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
-                <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
-              </button>
-            </div>
-          </div>
 
-          <div class="two-col">
-            <div class="field-block">
-              <div class="field-label"><span>清晰度</span></div>
-              <div class="chip-row">
-                <button v-for="q in [{id:'auto',l:'自动'},{id:'1k',l:'1K'},{id:'2k',l:'2K'},{id:'4k',l:'4K'}]" :key="q.id" class="chip chip-soft" :class="{ active: studio.quality === q.id }" @click="studio.quality = q.id">{{ q.l }}</button>
+            <div v-if="comfyParams.hasAspectRatio" class="field-block">
+              <div class="field-label">
+                <span>尺寸与比例（ComfyUI）</span>
+                <small>{{ activeComfySizeOpt.width }}×{{ activeComfySizeOpt.height }} · {{ activeComfySizeOpt.megapixels }}MP</small>
+              </div>
+              <select v-model="comfySizeKey" class="select comfy-size-select">
+                <optgroup v-for="g in COMFY_SIZE_GROUPS" :key="g.mp" :label="g.title">
+                  <option v-for="opt in g.options" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+                </optgroup>
+              </select>
+            </div>
+
+            <div v-else-if="comfyParams.hasWH" class="field-block">
+              <div class="field-label"><span>画布尺寸（px）</span><small>{{ comfyParams.width }} × {{ comfyParams.height }}</small></div>
+              <select v-model="comfySizeKey" class="select comfy-size-select" style="margin-bottom: 7px">
+                <optgroup v-for="g in COMFY_SIZE_GROUPS" :key="g.mp" :label="g.title">
+                  <option v-for="opt in g.options" :key="opt.key" :value="opt.key">{{ opt.label }}</option>
+                </optgroup>
+              </select>
+              <div class="two-col">
+                <label class="comfy-num-field"><span>宽度</span><input v-model.number="comfyParams.width" type="number" step="8" min="256" max="4096" class="input" /></label>
+                <label class="comfy-num-field"><span>高度</span><input v-model.number="comfyParams.height" type="number" step="8" min="256" max="4096" class="input" /></label>
               </div>
             </div>
+
             <div class="field-block">
-              <div class="field-label"><span>生成数量</span></div>
+              <div class="field-label"><span>生成数量（Batch）</span></div>
               <div class="chip-row">
                 <button v-for="n in 4" :key="n" class="chip chip-soft" :class="{ active: Number(studio.count) === n }" @click="studio.count = n">{{ n }} 张</button>
               </div>
             </div>
-          </div>
 
-          <div class="field-block">
-            <div class="field-label"><span>细节与质感</span><small>透传参数由模型支持情况决定</small></div>
-            <div class="chip-row">
-              <button v-for="d in [{id:'auto',l:'自动'},{id:'standard',l:'标准'},{id:'high',l:'高清'}]" :key="d.id" class="chip chip-soft" :class="{ active: studio.detail === d.id }" @click="studio.detail = d.id">{{ d.l }}</button>
-              <span class="model-kind">{{ imageChannel?.name || '未配置渠道' }}</span>
+            <div v-if="comfyParams.hasSampler || comfyParams.hasSeed" class="comfy-params-card">
+              <div class="comfy-params-head">
+                <span>采样器参数</span>
+                <div class="comfy-head-links">
+                  <button class="tiny-link" @click="syncComfyParams(); toast('已恢复工作流默认参数', 'info', 1300)">恢复默认</button>
+                  <button class="tiny-link" @click="state.view = 'settings'; state.ui.settingsTab = 'comfyui'">编辑工作流</button>
+                </div>
+              </div>
+
+              <div v-if="comfyParams.hasSampler" class="comfy-num-grid">
+                <label class="comfy-num-field">
+                  <span>步数 Steps</span>
+                  <input v-model.number="comfyParams.steps" type="number" min="1" max="150" class="input" />
+                </label>
+                <label class="comfy-num-field">
+                  <span>CFG</span>
+                  <input v-model.number="comfyParams.cfg" type="number" step="0.5" min="0" max="30" class="input" />
+                </label>
+                <label v-if="comfyParams.hasDenoise" class="comfy-num-field">
+                  <span>降噪 Denoise</span>
+                  <input v-model.number="comfyParams.denoise" type="number" step="0.05" min="0.05" max="1" class="input" />
+                </label>
+              </div>
+
+              <div v-if="comfyParams.hasSampler" class="two-col" style="margin-top: 8px">
+                <label class="comfy-num-field">
+                  <span>采样器</span>
+                  <select v-model="comfyParams.samplerName" class="select comfy-select">
+                    <option v-for="s in comfySamplerOptions" :key="s" :value="s">{{ s }}</option>
+                  </select>
+                </label>
+                <label class="comfy-num-field">
+                  <span>调度器</span>
+                  <select v-model="comfyParams.scheduler" class="select comfy-select">
+                    <option v-for="s in comfySchedulerOptions" :key="s" :value="s">{{ s }}</option>
+                  </select>
+                </label>
+              </div>
+
+              <div v-if="comfyParams.hasSeed" class="comfy-seed-row">
+                <div class="chip-row">
+                  <button class="chip chip-soft" :class="{ active: comfyParams.seedMode === 'random' }" @click="comfyParams.seedMode = 'random'">随机种子</button>
+                  <button class="chip chip-soft" :class="{ active: comfyParams.seedMode === 'fixed' }" @click="comfyParams.seedMode = 'fixed'">固定种子</button>
+                </div>
+                <div v-if="comfyParams.seedMode === 'fixed'" class="seed-input-wrap">
+                  <input v-model.number="comfyParams.seed" type="number" class="input mono" placeholder="输入种子数值" />
+                  <button class="icon-btn mini-icon-btn" title="随机一个种子" @click="randomizeComfySeed"><Shuffle :size="13" /></button>
+                </div>
+              </div>
             </div>
-          </div>
+          </template>
+
+          <!-- 常规模型参数面板 -->
+          <template v-else>
+            <div class="field-block">
+              <div class="field-label"><span>尺寸比例</span><small>{{ studio.ratio }}</small></div>
+              <div class="chip-grid">
+                <button v-for="r in RATIOS.slice(0, 6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
+                  <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
+                </button>
+              </div>
+              <div class="chip-grid" style="margin-top: 7px">
+                <button v-for="r in RATIOS.slice(6)" :key="r.id" class="chip chip-soft ratio-chip" :class="{ active: studio.ratio === r.id }" @click="studio.ratio = r.id">
+                  <span class="ratio-box" :style="ratioBoxStyle(r.id)"></span>{{ r.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field-block">
+                <div class="field-label"><span>清晰度</span></div>
+                <div class="chip-row">
+                  <button v-for="q in [{id:'auto',l:'自动'},{id:'1k',l:'1K'},{id:'2k',l:'2K'},{id:'4k',l:'4K'}]" :key="q.id" class="chip chip-soft" :class="{ active: studio.quality === q.id }" @click="studio.quality = q.id">{{ q.l }}</button>
+                </div>
+              </div>
+              <div class="field-block">
+                <div class="field-label"><span>生成数量</span></div>
+                <div class="chip-row">
+                  <button v-for="n in 4" :key="n" class="chip chip-soft" :class="{ active: Number(studio.count) === n }" @click="studio.count = n">{{ n }} 张</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-block">
+              <div class="field-label"><span>细节与质感</span><small>透传参数由模型支持情况决定</small></div>
+              <div class="chip-row">
+                <button v-for="d in [{id:'auto',l:'自动'},{id:'standard',l:'标准'},{id:'high',l:'高清'}]" :key="d.id" class="chip chip-soft" :class="{ active: studio.detail === d.id }" @click="studio.detail = d.id">{{ d.l }}</button>
+                <span class="model-kind">{{ imageChannel?.name || '未配置渠道' }}</span>
+              </div>
+            </div>
+          </template>
 
           <div class="field-block">
             <div class="field-label"><span>渠道 / 模型</span><button class="tiny-link" @click="state.view = 'settings'">管理渠道</button></div>
@@ -705,6 +850,18 @@ onMounted(() => {
 .ratio-chip { gap: 6px; }
 .ratio-box { display: inline-block; border: 1.5px solid currentColor; border-radius: 2px; opacity: .65; flex-shrink: 0; }
 .ratio-chip.active .ratio-box { opacity: 1; }
+.comfy-neg { min-height: 54px; font-size: 12px; padding: 8px 10px; background: var(--panel-soft); }
+.comfy-size-select { height: 36px; padding: 0 10px; font-size: 12.5px; font-weight: 500; border-radius: 10px; }
+.comfy-params-card { border: 1px solid var(--line); border-radius: 12px; padding: 10px 11px; background: var(--panel-soft); }
+.comfy-params-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12px; font-weight: 700; color: var(--ink-2); }
+.comfy-head-links { display: flex; align-items: center; gap: 8px; }
+.comfy-num-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.comfy-num-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.comfy-num-field span { font-size: 10.5px; color: var(--muted); font-weight: 600; }
+.comfy-num-field .input, .comfy-select { height: 32px; padding: 0 8px; font-size: 12px; border-radius: 8px; }
+.comfy-seed-row { display: flex; flex-direction: column; gap: 7px; margin-top: 9px; padding-top: 8px; border-top: 1px solid var(--line); }
+.seed-input-wrap { display: flex; align-items: center; gap: 5px; }
+.seed-input-wrap .input { height: 30px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; }
 .chip-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip-grid .chip { height: 29px; padding: 0 9px; font-size: 11.5px; }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

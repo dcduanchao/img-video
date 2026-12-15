@@ -7,6 +7,9 @@ import {
 import {
   ALL_ENHANCE_SYSTEM_PRESETS, ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
 } from './lib/promptPresets.js'
+import {
+  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, requestComfyImages,
+} from './lib/comfyui.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -44,8 +47,24 @@ const defaultSystemPrompts = () => ENHANCE_SYSTEM_PRESETS.map((p) => ({
   id: p.id, name: p.name, hint: p.hint || '', prompt: p.prompt, builtin: true,
 }))
 
+const defaultComfyui = () => ({
+  enabled: true,
+  apiUrl: 'http://127.0.0.1:8188',
+  workflows: [
+    {
+      id: 'wf_qwen_21_t2i',
+      name: 'Qwen Image 2.1 文生图',
+      enabled: true,
+      randomizeSeed: true,
+      jsonText: JSON.stringify(SAMPLE_QWEN_WORKFLOW, null, 2),
+      mapping: autoDetectMapping(SAMPLE_QWEN_WORKFLOW),
+    },
+  ],
+})
+
 const defaultSettings = () => ({
   channels: JSON.parse(JSON.stringify(DEFAULT_CHANNELS)),
+  comfyui: defaultComfyui(),
   defaultImage: { channelId: 'local-channel', model: 'gpt-image-2' },
   defaultVideo: { channelId: '', model: '' },
   promptEnhance: {
@@ -74,7 +93,28 @@ function sanitizeSettings(raw) {
   }
   s.channels = (Array.isArray(s.channels) ? s.channels : []).map(cleanChannel).filter(Boolean)
   if (!s.channels.length) s.channels = JSON.parse(JSON.stringify(DEFAULT_CHANNELS))
-  const imageChannels = s.channels.filter((c) => c.enabled !== false && c.models.length)
+  const rawComfy = s.comfyui && typeof s.comfyui === 'object' ? s.comfyui : defaultComfyui()
+  s.comfyui = {
+    enabled: rawComfy.enabled !== false,
+    apiUrl: typeof rawComfy.apiUrl === 'string' && rawComfy.apiUrl.trim() ? rawComfy.apiUrl.trim() : 'http://127.0.0.1:8188',
+    workflows: Array.isArray(rawComfy.workflows)
+      ? rawComfy.workflows
+        .filter((w) => w && typeof w === 'object' && typeof w.jsonText === 'string')
+        .map((w) => ({
+          id: String(w.id || uid('wf')),
+          name: String(w.name || '未命名工作流').trim() || '未命名工作流',
+          enabled: w.enabled !== false,
+          randomizeSeed: w.randomizeSeed !== false,
+          jsonText: w.jsonText,
+          mapping: w.mapping && typeof w.mapping === 'object' ? w.mapping : {},
+        }))
+      : defaultComfyui().workflows,
+  }
+  const comfyEnabledModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false).map((w) => w.name) : []
+  const imageChannels = [
+    ...s.channels.filter((c) => c.enabled !== false && c.models.length),
+    ...(comfyEnabledModels.length ? [{ id: COMFY_CHANNEL_ID, models: comfyEnabledModels }] : []),
+  ]
   const videoChannels = s.channels.filter((c) => c.enabled !== false && c.videoModels.length)
   const valid = (choice, list, field) => choice && list.some((c) => c.id === choice.channelId && c[field].includes(choice.model))
   if (!valid(s.defaultImage, imageChannels, 'models')) {
@@ -196,9 +236,17 @@ export const state = reactive({
 
 /* ------------------------------ 计算属性 ------------------------------ */
 
-export const imageGroups = computed(() => state.settings.channels
-  .filter((c) => c.enabled !== false && Array.isArray(c.models) && c.models.length)
-  .map((c) => ({ id: c.id, name: c.name, models: [...c.models] })))
+export const imageGroups = computed(() => {
+  const groups = state.settings.channels
+    .filter((c) => c.enabled !== false && Array.isArray(c.models) && c.models.length)
+    .map((c) => ({ id: c.id, name: c.name, models: [...c.models] }))
+  const comfy = state.settings.comfyui
+  if (comfy?.enabled && Array.isArray(comfy.workflows)) {
+    const models = comfy.workflows.filter((w) => w.enabled !== false && w.name).map((w) => w.name)
+    if (models.length) groups.push({ id: COMFY_CHANNEL_ID, name: 'ComfyUI 本地', models })
+  }
+  return groups
+})
 
 export const videoGroups = computed(() => state.settings.channels
   .filter((c) => c.enabled !== false && Array.isArray(c.videoModels) && c.videoModels.length)
@@ -221,7 +269,21 @@ export function resolveChoice(groups, value, fallback) {
   return { channelId: g?.id || '', model: g && g.models.includes(model) ? model : (g?.models[0] || '') }
 }
 
-export function findChannel(id) { return state.settings.channels.find((c) => c.id === id) }
+export function findChannel(id) {
+  if (id === COMFY_CHANNEL_ID) {
+    const c = state.settings.comfyui || defaultComfyui()
+    return {
+      id: COMFY_CHANNEL_ID,
+      name: 'ComfyUI 本地',
+      apiUrl: c.apiUrl || 'http://127.0.0.1:8188',
+      apiKey: '',
+      protocol: 'comfyui',
+      refLimit: 1,
+      enabled: c.enabled !== false,
+    }
+  }
+  return state.settings.channels.find((c) => c.id === id)
+}
 
 export function srcOf(item) {
   if (!item) return ''
@@ -444,7 +506,7 @@ export function updateGalleryTags(item, tags) { item.tags = tags; save(LS.galler
 
 /* ------------------------------ 图像生成 ------------------------------ */
 
-export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '' }) {
+export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入画面描述')
   if (clean.length > 4000) throw new Error('提示词超过 4000 字符，请精简描述')
@@ -459,10 +521,26 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
   state.tasks.unshift({ id: taskId, kind: 'image', status: 'running', prompt: clean, model, channelName: channel.name, startedAt: Date.now(), count })
   try {
     const payloadRefs = await Promise.all(refs.map(refToPayload))
-    if (!apiKey && !/127\.0\.0\.1|localhost/.test(channel.apiUrl)) throw new Error(`请先在设置中填写渠道「${channel.name}」的 API Key`)
-    const reqs = []
-    for (let i = 0; i < count; i++) reqs.push(requestImages(channel, model, clean, { ratio, quality, count: 1, detail }, payloadRefs).then((arr) => arr[0]))
-    const results = await Promise.all(reqs)
+    let results = []
+    if (channelId === COMFY_CHANNEL_ID) {
+      const comfy = state.settings.comfyui
+      const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
+      if (!wf) throw new Error(`未找到已启用的 ComfyUI 工作流「${model}」`)
+      const hasBatchMap = Boolean(wf.mapping?.batchSizePath || String(wf.jsonText || '').includes('{{batch_size}}'))
+      if (hasBatchMap || count === 1) {
+        results = await requestComfyImages(comfy, wf, clean, { ratio, quality, count, detail, comfyOverrides }, payloadRefs)
+      } else {
+        for (let i = 0; i < count; i++) {
+          const part = await requestComfyImages(comfy, wf, clean, { ratio, quality, count: 1, detail, comfyOverrides }, payloadRefs)
+          results.push(...part)
+        }
+      }
+    } else {
+      if (!apiKey && !/127\.0\.0\.1|localhost/.test(channel.apiUrl)) throw new Error(`请先在设置中填写渠道「${channel.name}」的 API Key`)
+      const reqs = []
+      for (let i = 0; i < count; i++) reqs.push(requestImages(channel, model, clean, { ratio, quality, count: 1, detail }, payloadRefs).then((arr) => arr[0]))
+      results = await Promise.all(reqs)
+    }
     const items = []
     for (const res of results) {
       let assetId = '', src = '', width = 0, height = 0

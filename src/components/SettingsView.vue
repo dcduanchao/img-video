@@ -4,7 +4,7 @@ import {
   Settings2, Plus, Pencil, Trash2, Check, Star, KeyRound, Globe, Eye, EyeOff, Copy, Download,
   RotateCcw, Server, Activity, AlertTriangle, X, CheckCircle2, Loader2, PlugZap, Bot, Database,
   Sparkles, ChevronRight, Layers, Film, Image as ImageIcon, Wand2, ShieldCheck, Clock3, CircleDot,
-  RefreshCw, ListFilter, MessageSquareText, Search,
+  RefreshCw, ListFilter, MessageSquareText, Search, Workflow, Upload,
 } from 'lucide-vue-next'
 import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, toast, persistAll, clearAllData, uid } from '../store.js'
 import { proxied, authHeaders } from '../lib/api.js'
@@ -14,6 +14,10 @@ import {
   MAX_SYSTEM_PROMPT_LENGTH,
 } from '../lib/promptPresets.js'
 import { CHANNEL_PRESETS } from '../lib/presets.js'
+import {
+  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, parseWorkflowJson, extractWorkflowFields,
+  autoDetectMapping, testComfyConnection,
+} from '../lib/comfyui.js'
 import ModelPicker from './ModelPicker.vue'
 
 const tabs = [
@@ -21,6 +25,7 @@ const tabs = [
   { id: 'defaults', name: '默认模型', icon: Star },
   { id: 'enhance', name: '提示词增强', icon: Bot },
   { id: 'sysprompts', name: '系统提示词', icon: MessageSquareText },
+  { id: 'comfyui', name: 'ComfyUI 工作流', icon: Workflow },
   { id: 'data', name: '数据与诊断', icon: Database },
 ]
 const tab = computed({
@@ -267,6 +272,195 @@ function deleteSysPrompt(item) {
   }
   persistAll()
   toast(`已删除「${item.name}」`, 'info', 1400)
+}
+
+/* ---------------------- ComfyUI 配置与固定工作流 ---------------------- */
+const comfyConfig = computed(() => {
+  if (!state.settings.comfyui) {
+    state.settings.comfyui = { enabled: true, apiUrl: 'http://127.0.0.1:8188', workflows: [] }
+  }
+  return state.settings.comfyui
+})
+const comfyTest = reactive({ testing: false, ok: false, message: '' })
+const comfyFileInput = ref(null)
+const comfyModal = reactive({
+  open: false,
+  mode: 'add',
+  draft: null,
+  parseError: '',
+  fields: [],
+})
+
+async function doTestComfy() {
+  comfyTest.testing = true
+  comfyTest.message = ''
+  try {
+    const res = await testComfyConnection(comfyConfig.value.apiUrl)
+    comfyTest.ok = true
+    const parts = ['连接成功']
+    if (res.version) parts.push(`ComfyUI ${res.version}`)
+    if (res.device) parts.push(res.device)
+    comfyTest.message = parts.join(' · ')
+    toast('本地 ComfyUI 连接成功')
+  } catch (e) {
+    comfyTest.ok = false
+    comfyTest.message = `连接失败：${String(e.message || e)}`
+  } finally {
+    comfyTest.testing = false
+  }
+}
+
+function refreshComfyModalFields(autoMap = false) {
+  const d = comfyModal.draft
+  if (!d) return
+  if (!d.jsonText?.trim()) {
+    comfyModal.parseError = ''
+    comfyModal.fields = []
+    return
+  }
+  try {
+    const obj = parseWorkflowJson(d.jsonText)
+    comfyModal.parseError = ''
+    comfyModal.fields = extractWorkflowFields(obj)
+    if (autoMap) d.mapping = autoDetectMapping(obj)
+  } catch (e) {
+    comfyModal.parseError = String(e.message || e)
+    comfyModal.fields = []
+  }
+}
+
+function openAddComfyWorkflow(initialName = '', initialJson = '') {
+  comfyModal.mode = 'add'
+  comfyModal.draft = {
+    id: uid('wf'),
+    name: initialName,
+    enabled: true,
+    randomizeSeed: true,
+    jsonText: initialJson,
+    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '' },
+  }
+  refreshComfyModalFields(true)
+  comfyModal.open = true
+}
+
+function openEditComfyWorkflow(wf) {
+  comfyModal.mode = 'edit'
+  comfyModal.draft = {
+    id: wf.id,
+    name: wf.name,
+    enabled: wf.enabled !== false,
+    randomizeSeed: wf.randomizeSeed !== false,
+    jsonText: wf.jsonText || '',
+    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '', ...(wf.mapping || {}) },
+  }
+  refreshComfyModalFields(false)
+  comfyModal.open = true
+}
+
+function loadSampleQwenWorkflow() {
+  openAddComfyWorkflow('Qwen Image 2.1 文生图', JSON.stringify(SAMPLE_QWEN_WORKFLOW, null, 2))
+}
+
+function triggerImportComfyJson() {
+  comfyFileInput.value?.click()
+}
+
+async function onComfyFileSelected(e) {
+  const file = e.target?.files?.[0]
+  if (e.target) e.target.value = ''
+  if (!file) return
+  try {
+    const text = await file.text()
+    const baseName = file.name.replace(/\.json$/i, '').replace(/\s*\(\d+\)\s*$/, '').trim() || '新建工作流'
+    if (comfyModal.open && comfyModal.draft) {
+      if (!comfyModal.draft.name.trim()) comfyModal.draft.name = baseName
+      comfyModal.draft.jsonText = text
+      refreshComfyModalFields(true)
+      toast('已导入工作流 JSON 并自动识别节点字段', 'info', 1800)
+    } else {
+      openAddComfyWorkflow(baseName, text)
+    }
+  } catch (err) {
+    toast(`读取文件失败：${String(err.message || err)}`, 'error')
+  }
+}
+
+function saveComfyWorkflow() {
+  const d = comfyModal.draft
+  if (!d) return
+  const name = d.name.trim()
+  if (!name) { toast('请填写工作流名称', 'error'); return }
+  try {
+    parseWorkflowJson(d.jsonText)
+  } catch (e) {
+    comfyModal.parseError = String(e.message || e)
+    toast(comfyModal.parseError, 'error', 3600)
+    return
+  }
+  const list = comfyConfig.value.workflows
+  const payload = {
+    id: d.id,
+    name,
+    enabled: d.enabled !== false,
+    randomizeSeed: d.randomizeSeed !== false,
+    jsonText: d.jsonText.trim(),
+    mapping: { ...d.mapping },
+  }
+  const idx = list.findIndex((x) => x.id === d.id)
+  if (idx >= 0) list[idx] = payload
+  else list.push(payload)
+  comfyModal.open = false
+  persistAll()
+  toast(idx >= 0 ? '工作流已更新' : '工作流已添加到 ComfyUI 本地分组')
+}
+
+function duplicateComfyWorkflow(wf) {
+  comfyConfig.value.workflows.push({
+    ...JSON.parse(JSON.stringify(wf)),
+    id: uid('wf'),
+    name: `${wf.name}（副本）`,
+  })
+  persistAll()
+  toast('已复制工作流', 'info', 1400)
+}
+
+function deleteComfyWorkflow(wf) {
+  const list = comfyConfig.value.workflows
+  const idx = list.findIndex((x) => x.id === wf.id)
+  if (idx >= 0) list.splice(idx, 1)
+  if (state.settings.defaultImage.channelId === COMFY_CHANNEL_ID && state.settings.defaultImage.model === wf.name) {
+    const g = imageGroups.value[0]
+    state.settings.defaultImage = g ? { channelId: g.id, model: g.models[0] } : { channelId: '', model: '' }
+  }
+  persistAll()
+  toast(`已删除工作流「${wf.name}」`, 'info', 1400)
+}
+
+function setComfyAsDefault(wf) {
+  comfyConfig.value.enabled = true
+  wf.enabled = true
+  state.settings.defaultImage = { channelId: COMFY_CHANNEL_ID, model: wf.name }
+  state.studio.imageChannelId = COMFY_CHANNEL_ID
+  state.studio.imageModel = wf.name
+  persistAll()
+  toast(`已将「${wf.name}」设为默认生图模型`)
+}
+
+function comfyNodeCount(wf) {
+  try { return Object.keys(JSON.parse(wf.jsonText || '{}')).length } catch { return 0 }
+}
+
+function comfyMapSummary(wf) {
+  const m = wf.mapping || {}
+  const tags = []
+  const short = (p) => (p ? `#${p.split('.')[0]}` : '')
+  if (m.promptPath) tags.push(`提示词 ${short(m.promptPath)}`)
+  if (m.seedPath) tags.push(`种子 ${short(m.seedPath)}`)
+  if (m.aspectRatioPath) tags.push(`比例 ${short(m.aspectRatioPath)}`)
+  else if (m.widthPath || m.heightPath) tags.push(`宽高 ${short(m.widthPath || m.heightPath)}`)
+  if (m.batchSizePath) tags.push(`张数 ${short(m.batchSizePath)}`)
+  if (m.imagePath) tags.push(`参考图 ${short(m.imagePath)}`)
+  return tags
 }
 
 async function testChannel() {
@@ -622,6 +816,85 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
           </div>
         </template>
 
+        <!-- ComfyUI 工作流 -->
+        <template v-else-if="tab === 'comfyui'">
+          <div class="sec-head">
+            <div>
+              <h2>ComfyUI 本地工作流</h2>
+              <p>配置本地 ComfyUI 服务并管理固定 API 工作流（Export API Format）；启用后可直接出现在工作台模型选择器「ComfyUI 本地」分组中。</p>
+            </div>
+            <div class="comfy-head-actions">
+              <button class="btn" @click="triggerImportComfyJson"><Upload :size="14" /> 导入 JSON</button>
+              <button class="btn btn-dark" @click="openAddComfyWorkflow()"><Plus :size="15" /> 添加工作流</button>
+            </div>
+          </div>
+
+          <div class="comfy-server-card">
+            <div class="comfy-server-top">
+              <div class="form-row" style="flex: 1; margin: 0">
+                <label>ComfyUI 服务地址</label>
+                <input v-model="comfyConfig.apiUrl" class="input mono" placeholder="http://127.0.0.1:8188" @change="persistAll()" />
+              </div>
+              <div class="comfy-server-ctrl">
+                <label class="toggle-row" style="margin-top: 20px">
+                  <input v-model="comfyConfig.enabled" type="checkbox" @change="persistAll()" />
+                  <span class="toggle-ui"></span>
+                  <span>{{ comfyConfig.enabled ? '已启用（显示在模型列表）' : '已停用' }}</span>
+                </label>
+                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.testing" @click="doTestComfy">
+                  <Loader2 v-if="comfyTest.testing" :size="14" class="spin" />
+                  <Globe v-else :size="14" />
+                  测试连接
+                </button>
+              </div>
+            </div>
+            <div v-if="comfyTest.message" class="test-result" :class="{ ok: comfyTest.ok }" style="margin: 10px 0 0">{{ comfyTest.message }}</div>
+          </div>
+
+          <div class="comfy-list-head">
+            <h3>固定工作流 <span class="badge">{{ comfyConfig.workflows.length }}</span></h3>
+            <button class="tiny-link" @click="loadSampleQwenWorkflow">+ 载入示例：Qwen Image 2.1 文生图</button>
+          </div>
+
+          <div class="sp-grid">
+            <article v-for="wf in comfyConfig.workflows" :key="wf.id" class="sp-card" :class="{ active: wf.enabled !== false && comfyConfig.enabled }">
+              <div class="sp-card-head">
+                <div class="sp-card-title">
+                  <h3>{{ wf.name }}</h3>
+                  <div class="sp-badges">
+                    <span class="badge">{{ comfyNodeCount(wf) }} 节点</span>
+                    <span v-if="state.settings.defaultImage.channelId === COMFY_CHANNEL_ID && state.settings.defaultImage.model === wf.name" class="badge badge-accent"><Star :size="10" fill="currentColor" /> 默认生图</span>
+                    <span v-if="wf.enabled === false" class="badge badge-red">已停用</span>
+                  </div>
+                </div>
+                <label class="toggle-row sp-toggle" title="启用或停用此工作流">
+                  <input v-model="wf.enabled" type="checkbox" @change="persistAll()" />
+                  <span class="toggle-ui"></span>
+                </label>
+              </div>
+              <div class="comfy-tags">
+                <span v-for="tag in comfyMapSummary(wf)" :key="tag" class="model-chip">{{ tag }}</span>
+                <span v-if="!comfyMapSummary(wf).length" class="muted small">未绑定字段映射（将按占位符替换）</span>
+              </div>
+              <div class="sp-foot">
+                <span class="sp-len">{{ wf.randomizeSeed !== false ? '随机种子' : '固定种子' }}</span>
+                <div class="sp-actions">
+                  <button class="mini-action" @click="setComfyAsDefault(wf)">设默认生图</button>
+                  <button class="mini-action" @click="openEditComfyWorkflow(wf)"><Pencil :size="11" /> 编辑</button>
+                  <button class="mini-action" @click="duplicateComfyWorkflow(wf)"><Copy :size="11" /></button>
+                  <button class="mini-action danger" @click="deleteComfyWorkflow(wf)"><Trash2 :size="11" /></button>
+                </div>
+              </div>
+            </article>
+            <button class="channel-add-card sp-add-card" @click="triggerImportComfyJson">
+              <Upload :size="22" />
+              <span>导入 ComfyUI API 工作流 (.json)</span>
+              <small>在 ComfyUI 开启 Dev Mode 后点击 Export (API Format) 导出</small>
+            </button>
+          </div>
+          <input ref="comfyFileInput" type="file" accept=".json,application/json" hidden @change="onComfyFileSelected" />
+        </template>
+
         <!-- 数据与诊断 -->
         <template v-else>
           <div class="sec-head"><div><h2>数据与诊断</h2><p>历史、素材库、画布与配置都保存在当前浏览器；失败请求会记录在本页诊断缓冲中。</p></div></div>
@@ -785,6 +1058,114 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div>
               <button class="btn" @click="sysModal.open = false">取消</button>
               <button class="btn btn-dark" @click="saveSysPrompt"><Check :size="14" /> 保存</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 添加/编辑 ComfyUI 工作流弹窗 -->
+    <Transition name="fade">
+      <div v-if="comfyModal.open" class="modal-scrim" @click.self="comfyModal.open = false">
+        <div class="channel-modal comfy-modal" role="dialog" aria-label="编辑 ComfyUI 工作流">
+          <div class="modal-head">
+            <div>
+              <h3>{{ comfyModal.mode === 'edit' ? '编辑 ComfyUI 工作流' : '添加 ComfyUI 工作流' }}</h3>
+              <p>粘贴或导入 ComfyUI <strong>Export (API Format)</strong> JSON，自动识别可替换字段；生图时会自动注入提示词、比例、张数、随机种子与参考图。</p>
+            </div>
+            <button class="icon-btn" @click="comfyModal.open = false"><X :size="18" /></button>
+          </div>
+          <div class="modal-body">
+            <div class="form-grid two">
+              <div class="form-row"><label>工作流名称 <span class="muted">· 将作为模型名显示在工作台</span></label><input v-model="comfyModal.draft.name" class="input" placeholder="例如：Qwen Image 2.1 文生图" /></div>
+              <div class="form-row">
+                <label>运行选项</label>
+                <div class="comfy-opt-row">
+                  <label class="toggle-row"><input v-model="comfyModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>启用</span></label>
+                  <label class="toggle-row"><input v-model="comfyModal.draft.randomizeSeed" type="checkbox" /><span class="toggle-ui"></span><span>自动随机种子</span></label>
+                </div>
+              </div>
+            </div>
+
+            <div class="comfy-json-bar">
+              <label>工作流 JSON（API Format）</label>
+              <div class="comfy-json-btns">
+                <button class="btn btn-sm" @click="triggerImportComfyJson"><Upload :size="12" /> 导入 .json 文件</button>
+                <button class="btn btn-sm" @click="refreshComfyModalFields(true)"><Wand2 :size="12" /> 自动识别字段</button>
+              </div>
+            </div>
+            <textarea
+              v-model="comfyModal.draft.jsonText"
+              class="textarea mono"
+              rows="7"
+              placeholder='粘贴 ComfyUI Export (API Format) 导出的 JSON，例如：{ "485": { "class_type": "TextEncodeQwenImage21", "inputs": { "prompt": "" } } }'
+              @input="refreshComfyModalFields(false)"
+            ></textarea>
+            <div v-if="comfyModal.parseError" class="test-result" style="margin-top: 8px">{{ comfyModal.parseError }}</div>
+
+            <div v-if="comfyModal.fields.length" class="comfy-map-box">
+              <div class="comfy-map-head">
+                <strong>字段替换映射</strong>
+                <span>已解析 {{ comfyModal.fields.length }} 个可编辑节点字段（也支持在 JSON 中使用 <code>&#123;&#123;prompt&#125;&#125;</code> 等占位符）</span>
+              </div>
+              <div class="form-grid two">
+                <div class="form-row">
+                  <label>正向提示词（prompt）</label>
+                  <select v-model="comfyModal.draft.mapping.promptPath" class="select">
+                    <option value="">不自动替换</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>随机种子（seed）</label>
+                  <select v-model="comfyModal.draft.mapping.seedPath" class="select">
+                    <option value="">不自动替换</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>尺寸比例（aspect_ratio）</label>
+                  <select v-model="comfyModal.draft.mapping.aspectRatioPath" class="select">
+                    <option value="">不自动替换</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>生成张数（batch_size）</label>
+                  <select v-model="comfyModal.draft.mapping.batchSizePath" class="select">
+                    <option value="">不自动替换（多张时循环请求）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>宽度（width，固定数值节点时选）</label>
+                  <select v-model="comfyModal.draft.mapping.widthPath" class="select">
+                    <option value="">不自动替换</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>高度（height，固定数值节点时选）</label>
+                  <select v-model="comfyModal.draft.mapping.heightPath" class="select">
+                    <option value="">不自动替换</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>参考图（LoadImage，图生图）</label>
+                  <select v-model="comfyModal.draft.mapping.imagePath" class="select">
+                    <option value="">无参考图节点</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="muted small">请求通过本地服务转发到 {{ comfyConfig.apiUrl }}</span>
+            <div>
+              <button class="btn" @click="comfyModal.open = false">取消</button>
+              <button class="btn btn-dark" @click="saveComfyWorkflow"><Check :size="14" /> 保存工作流</button>
             </div>
           </div>
         </div>
@@ -1007,6 +1388,24 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 .sp-actions { display: flex; align-items: center; gap: 5px; }
 .sp-actions .mini-action { display: inline-flex; align-items: center; gap: 3px; }
 .sp-add-card { min-height: 190px; }
+.comfy-head-actions { display: flex; gap: 7px; flex-shrink: 0; }
+.comfy-server-card { background: var(--panel); border: 1px solid var(--line); border-radius: 15px; padding: 15px 16px; box-shadow: var(--shadow-sm); margin-bottom: 18px; }
+.comfy-server-top { display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
+.comfy-server-ctrl { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.comfy-list-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 11px; }
+.comfy-list-head h3 { margin: 0; font-size: 14.5px; font-weight: 800; display: flex; align-items: center; gap: 7px; }
+.comfy-tags { display: flex; flex-wrap: wrap; gap: 5px; min-height: 26px; align-items: center; }
+.comfy-modal { width: min(760px, 100%); }
+.comfy-opt-row { display: flex; align-items: center; gap: 16px; }
+.comfy-json-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 6px; }
+.comfy-json-bar label { font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.comfy-json-btns { display: flex; gap: 6px; }
+.comfy-map-box { margin: 12px 0 6px; padding: 12px 13px 2px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-soft); }
+.comfy-map-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.comfy-map-head strong { font-size: 12.5px; color: var(--ink); }
+.comfy-map-head span { font-size: 11px; color: var(--muted); }
+.comfy-map-head code { font-family: monospace; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font-size: 10.5px; }
+
 .sp-modal { width: min(640px, 100%); }
 
 .modal-scrim { position: fixed; inset: 0; z-index: 420; background: var(--scrim); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 22px; }
