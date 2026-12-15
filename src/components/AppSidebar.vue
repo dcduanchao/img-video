@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import {
   Plus, Sparkles, Clapperboard, Workflow, Images, LibraryBig, Wand2, ShoppingBag, Shirt,
-  Presentation, Flame, Settings, Gauge, Video, LayoutGrid, ChevronRight,
+  Presentation, Flame, Settings, Gauge, Video, LayoutGrid, ChevronRight, Film,
 } from 'lucide-vue-next'
 import { state, srcOf, openLightbox, createCanvas, setActiveCanvas } from '../store.js'
 
@@ -73,6 +73,9 @@ const active = (name) => state.view === name
         </button>
         <button :class="{ active: active('studio') && state.studioTab === 'video' }" title="视频生成" @click="goStudio('video')">
           <Clapperboard :size="16" /><span v-if="!collapsed">视频生成</span><ChevronRight v-if="!collapsed" :size="14" class="chev" />
+        </button>
+        <button :class="{ active: active('drama') }" title="短剧工坊" @click="go('drama')">
+          <Film :size="16" /><span v-if="!collapsed">短剧工坊</span><span v-if="!collapsed" class="count-pill">{{ state.dramas.length }}</span>
         </button>
         <button :class="{ active: active('canvas') }" title="无限画布" @click="go('canvas')">
           <Workflow :size="16" /><span v-if="!collapsed">无限画布</span><span v-if="!collapsed" class="count-pill">{{ state.canvases.length }}</span>

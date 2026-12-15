@@ -10,11 +10,14 @@ import {
 import {
   COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, requestComfyImages,
 } from './lib/comfyui.js'
+import { fetchLocalSkills } from './lib/dramaSkills.js'
+import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
   canvases: 'wanxiang.canvases.v4', activeCanvas: 'wanxiang.activeCanvas.v4',
   templatesRecent: 'wanxiang.templatesRecent.v3', usage: 'wanxiang.usage.v3', skills: 'wanxiang.skills.v3',
+  dramas: 'wanxiang.dramas.v1', activeDrama: 'wanxiang.activeDrama.v1',
   studio: 'wanxiang.studioDraft.v4',
   theme: 'wanxiang.theme.v1',
   sidebarCollapsed: 'wanxiang.sidebarCollapsed.v1',
@@ -221,6 +224,11 @@ export const state = reactive({
   diagnostics: [],
   tasks: [],
   skills: load(LS.skills, []),
+  localSkills: [],
+  dramas: load(LS.dramas, []),
+  activeDramaId: load(LS.activeDrama, ''),
+  activeEpisodeId: '',
+  skillEditorId: '',
   studio: normalizeStudioDraft(load(LS.studio, null), initialSettings),
   ui: {
     templateDrawer: false, templateSource: 'all', settingsTab: 'channels',
@@ -309,7 +317,10 @@ export function persistAll(immediate = false) {
   save(LS.usage, state.usage)
   save(LS.studio, state.studio)
   save(LS.skills, state.skills)
+  save(LS.dramas, state.dramas)
+  save(LS.activeDrama, state.activeDramaId)
 }
+export function persistDramas() { persist('dramas', () => state.dramas, 300) }
 export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
 export function persistHistory() { persist('history', () => state.history, 250) }
 export function persistGallery() { persist('gallery', () => state.gallery, 250) }
@@ -320,6 +331,8 @@ watch(() => state.settings, () => persist('settings', () => state.settings, 300)
 watch(() => state.gallery, () => persistGallery(), { deep: true })
 watch(() => state.history, () => persistHistory(), { deep: true })
 watch(() => state.canvases, () => persistCanvases(), { deep: true })
+watch(() => state.dramas, () => persistDramas(), { deep: true })
+watch(() => state.activeDramaId, (v) => save(LS.activeDrama, v))
 watch(() => state.templatesRecent, () => save(LS.templatesRecent, state.templatesRecent), { deep: true })
 
 /* ------------------------------ 启动与资产 ------------------------------ */
@@ -353,8 +366,82 @@ export async function initStore() {
     const j = await r.json()
     state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg }
   } catch { state.server = { ok: false, ffmpeg: false } }
+  await refreshLocalSkills()
   if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
   state.ready = true
+}
+
+export async function refreshLocalSkills() {
+  try {
+    state.localSkills = await fetchLocalSkills()
+  } catch (e) {
+    console.warn('load local skills failed', e)
+  }
+  return state.localSkills
+}
+
+export function createDramaEpisode(drama, title = '') {
+  const num = (drama.episodes?.length || 0) + 1
+  const ep = {
+    id: uid('ep'),
+    index: num,
+    title: title || `第 ${num} 集`,
+    step: 'source',
+    sourceText: '',
+    rewrittenScript: '',
+    rewriteSkillId: 'drama-minimax-h3',
+    extractSkillId: 'drama-asset-extractor',
+    storyboardSkillId: 'drama-storyboard-breaker',
+    videoPromptSkillId: 'drama-video-prompt',
+    textModel: { ...(state.settings.promptEnhance || { channelId: '', model: '' }) },
+    imageModel: { ...(state.settings.defaultImage || { channelId: '', model: '' }) },
+    videoModel: { ...(state.settings.defaultVideo || { channelId: '', model: '' }) },
+    shots: [],
+    exportedUrl: '',
+    exportedDuration: 0,
+    updatedAt: nowIso(),
+  }
+  if (!Array.isArray(drama.episodes)) drama.episodes = []
+  drama.episodes.push(ep)
+  drama.updatedAt = nowIso()
+  persistDramas()
+  return ep
+}
+
+export function createDramaProject({ title = '未命名短剧', styleId = 'cinematic', aspect = '9:16', maxShotSeconds = 10 } = {}) {
+  const preset = DRAMA_STYLE_PRESETS.find((p) => p.id === styleId) || DRAMA_STYLE_PRESETS[0]
+  const drama = {
+    id: uid('drama'),
+    title: String(title || '未命名短剧').trim() || '未命名短剧',
+    styleId: preset.id,
+    stylePrompt: preset.prompt,
+    aspect,
+    maxShotSeconds: Number(maxShotSeconds) || 10,
+    assets: [],
+    episodes: [],
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  }
+  createDramaEpisode(drama, '第 1 集')
+  state.dramas.unshift(drama)
+  state.activeDramaId = drama.id
+  persistDramas()
+  return drama
+}
+
+export function deleteDramaProject(id) {
+  const idx = state.dramas.findIndex((d) => d.id === id)
+  if (idx >= 0) state.dramas.splice(idx, 1)
+  if (state.activeDramaId === id) {
+    state.activeDramaId = state.dramas[0]?.id || ''
+    state.activeEpisodeId = ''
+  }
+  persistDramas()
+}
+
+export function openSkillInWorkshop(skillId) {
+  state.skillEditorId = skillId || ''
+  state.view = 'skills'
 }
 
 export async function registerAsset(blob, meta = {}) {
@@ -768,6 +855,9 @@ export function clearAllData() {
   state.templatesRecent = []
   state.usage = { images: 0, videos: 0, byDay: {} }
   state.skills = []
+  state.dramas = []
+  state.activeDramaId = ''
+  state.activeEpisodeId = ''
   state.diagnostics = []
   state.tasks = []
   state.assets = {}
