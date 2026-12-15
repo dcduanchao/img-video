@@ -4,6 +4,9 @@ import {
   RATIOS, requestImages, requestVideo, dataUrlToBlob, blobToDataUrl,
   chatCompletion, localVideoPlan, downloadRemote,
 } from './lib/api.js'
+import {
+  ALL_ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
+} from './lib/promptPresets.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -38,7 +41,12 @@ const defaultSettings = () => ({
   channels: JSON.parse(JSON.stringify(DEFAULT_CHANNELS)),
   defaultImage: { channelId: 'local-channel', model: 'gpt-image-2' },
   defaultVideo: { channelId: '', model: '' },
-  promptEnhance: { channelId: '', model: '' },
+  promptEnhance: {
+    channelId: '', model: '',
+    systemPrompt: DEFAULT_ENHANCE_SYSTEM_PROMPT,
+    systemPromptEnabled: false,
+    systemPromptPreset: DEFAULT_ENHANCE_SYSTEM_PRESET_ID,
+  },
   autoRefLimit: 6,
 })
 
@@ -69,10 +77,18 @@ function sanitizeSettings(raw) {
   // 旧版本的提示词增强模型是自由文本：迁移到所属渠道的文本模型目录里。
   const pe = s.promptEnhance && typeof s.promptEnhance === 'object' ? s.promptEnhance : { channelId: '', model: '' }
   const peChannel = s.channels.find((c) => c.id === pe.channelId)
+  const presetIds = new Set(ALL_ENHANCE_SYSTEM_PRESETS.map((p) => p.id))
+  const systemPromptPreset = presetIds.has(pe.systemPromptPreset) ? pe.systemPromptPreset : DEFAULT_ENHANCE_SYSTEM_PRESET_ID
+  const systemPrompt = typeof pe.systemPrompt === 'string' && pe.systemPrompt.trim()
+    ? pe.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LENGTH)
+    : DEFAULT_ENHANCE_SYSTEM_PROMPT
+  const systemPromptEnabled = pe.systemPromptEnabled === true
+  let peChannelId = '', peModel = ''
   if (peChannel && pe.model && !isDemoModel(pe.model)) {
     if (!peChannel.textModels.includes(pe.model)) peChannel.textModels.push(pe.model)
-    s.promptEnhance = { channelId: peChannel.id, model: pe.model }
-  } else s.promptEnhance = { channelId: '', model: '' }
+    peChannelId = peChannel.id; peModel = pe.model
+  }
+  s.promptEnhance = { channelId: peChannelId, model: peModel, systemPrompt, systemPromptEnabled, systemPromptPreset }
   s.autoRefLimit = Number.isFinite(Number(s.autoRefLimit)) ? Math.max(1, Math.min(20, Number(s.autoRefLimit))) : 6
   return s
 }
@@ -435,11 +451,15 @@ export async function enhancePromptText(prompt) {
   const cfg = state.settings.promptEnhance
   const channel = cfg?.channelId ? findChannel(cfg.channelId) : null
   if (channel && cfg.model) {
+    const customSystem = cfg.systemPromptEnabled && typeof cfg.systemPrompt === 'string' && cfg.systemPrompt.trim()
+      ? cfg.systemPrompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
+      : ''
+    const systemPrompt = customSystem || DEFAULT_ENHANCE_SYSTEM_PROMPT
     const text = await chatCompletion(channel, cfg.model, [
-      { role: 'system', content: '你是顶级视觉导演和提示词工程师。把用户的简短想法扩写成一段具体、可直接交给图像生成模型的中文提示词，包含主体、构图、光线、材质、镜头与风格。只输出提示词正文，不要解释。' },
+      { role: 'system', content: systemPrompt },
       { role: 'user', content: clean },
     ])
-    return { prompt: text.trim().slice(0, 4000), source: '对话模型' }
+    return { prompt: text.trim().slice(0, 4000), source: '对话模型', systemPromptSource: customSystem ? 'custom' : 'default' }
   }
   const local = `${clean}，主体清晰突出，电影感构图，柔和而富有层次的光线，细腻材质与真实细节，高级视觉质感，高分辨率，画面干净克制。`
   return { prompt: local.slice(0, 4000), source: '本地润色' }

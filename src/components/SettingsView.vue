@@ -9,6 +9,10 @@ import {
 import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, toast, persistAll, clearAllData, uid } from '../store.js'
 import { proxied, authHeaders } from '../lib/api.js'
 import { classifyModelIds, extractModelIds } from '../lib/modelClassifier.js'
+import {
+  ALL_ENHANCE_SYSTEM_PRESETS, ENHANCE_SYSTEM_PRESETS, CUSTOM_SYSTEM_PRESET,
+  MAX_SYSTEM_PROMPT_LENGTH,
+} from '../lib/promptPresets.js'
 import { CHANNEL_PRESETS } from '../lib/presets.js'
 import ModelPicker from './ModelPicker.vue'
 
@@ -77,9 +81,11 @@ function saveChannel() {
   else state.settings.channels.push(payload)
   // 提示词增强若选中了被移除的文本模型，自动修复选择
   if (state.settings.promptEnhance.channelId === payload.id && !payload.textModels.includes(state.settings.promptEnhance.model)) {
-    state.settings.promptEnhance = payload.textModels.length
-      ? { channelId: payload.id, model: payload.textModels[0] }
-      : { channelId: '', model: '' }
+    state.settings.promptEnhance = {
+      ...state.settings.promptEnhance,
+      channelId: payload.textModels.length ? payload.id : '',
+      model: payload.textModels.length ? payload.textModels[0] : '',
+    }
   }
   // 修复默认模型
   if (payload.models.length) {
@@ -115,7 +121,7 @@ function confirmRemove() {
   if (state.settings.defaultVideo.channelId === c.id) {
     const g = videoGroups.value[0]; state.settings.defaultVideo = g ? { channelId: g.id, model: g.models[0] } : { channelId: '', model: '' }
   }
-  if (state.settings.promptEnhance.channelId === c.id) state.settings.promptEnhance = { channelId: '', model: '' }
+  if (state.settings.promptEnhance.channelId === c.id) state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: '', model: '' }
   deleteTarget.value = null
   persistAll()
   toast('渠道已删除')
@@ -132,7 +138,7 @@ const defaultVideoChoice = computed({
 const enhanceEnabled = computed(() => textGroups.value.some((g) => g.id === state.settings.promptEnhance.channelId && g.models.includes(state.settings.promptEnhance.model)))
 const enhanceChoice = computed({
   get: () => ({ channelId: state.settings.promptEnhance.channelId || '', model: state.settings.promptEnhance.model || '' }),
-  set: (v) => { state.settings.promptEnhance = { channelId: v.channelId, model: v.model }; persistAll(); toast('提示词增强模型已保存') },
+  set: (v) => { state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: v.channelId, model: v.model }; persistAll(); toast('提示词增强模型已保存') },
 })
 const enhanceChannel = computed(() => findChannel(enhanceChoice.value.channelId))
 const enhanceChannelKinds = computed(() => {
@@ -147,9 +153,44 @@ const enhanceChannelKinds = computed(() => {
 function enableEnhance() {
   const first = textGroups.value[0]
   if (!first) { toast('请先在渠道配置里为渠道拉取或填写文本 / 增强模型', 'info'); return }
-  state.settings.promptEnhance = { channelId: first.id, model: first.models[0] }
+  state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: first.id, model: first.models[0] }
   persistAll()
   toast('已启用对话模型增强，可在上方切换渠道与文本模型')
+}
+
+/* ---------------------- 系统提示词预设 ---------------------- */
+const sysPromptEnabled = computed({
+  get: () => state.settings.promptEnhance.systemPromptEnabled === true,
+  set: (v) => {
+    state.settings.promptEnhance.systemPromptEnabled = !!v
+    persistAll()
+    toast(v ? '已开启系统提示词预设，请求模型时会携带' : '已关闭系统提示词预设，改用内置默认提示词', 'info', 1600)
+  },
+})
+const sysPresetInfo = computed(() => ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === state.settings.promptEnhance.systemPromptPreset)
+  || ENHANCE_SYSTEM_PRESETS[0])
+function applySystemPreset(id) {
+  const preset = ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === id)
+  if (!preset) return
+  const pe = state.settings.promptEnhance
+  pe.systemPromptPreset = id
+  if (id !== CUSTOM_SYSTEM_PRESET.id) pe.systemPrompt = preset.prompt
+  persistAll()
+  toast(`系统提示词预设：${preset.name}`, 'info', 1400)
+}
+function onSystemPromptInput(e) {
+  const pe = state.settings.promptEnhance
+  pe.systemPrompt = e.target.value
+  pe.systemPromptPreset = CUSTOM_SYSTEM_PRESET.id
+}
+function resetSystemPrompt() {
+  const pe = state.settings.promptEnhance
+  const presetId = pe.systemPromptPreset === CUSTOM_SYSTEM_PRESET.id ? ENHANCE_SYSTEM_PRESETS[0].id : pe.systemPromptPreset
+  const preset = ALL_ENHANCE_SYSTEM_PRESETS.find((p) => p.id === presetId) || ENHANCE_SYSTEM_PRESETS[0]
+  pe.systemPromptPreset = preset.id
+  pe.systemPrompt = preset.prompt
+  persistAll()
+  toast(`已恢复预设默认：${preset.name}`, 'info', 1500)
 }
 
 async function testChannel() {
@@ -234,7 +275,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
         </button>
         <div class="set-help">
           <strong>三步开始创作</strong>
-          <ol><li>添加一个模型服务并填写 API Key</li><li>选择默认图像模型或视频模型</li><li>回到工作台保存并开始生成</li></ol>
+          <ol><li>添加模型服务并填写 API Key，可从 /v1/models 拉取并筛选</li><li>分别指定图像、视频与文本（增强）模型</li><li>回到工作台保存并开始生成</li></ol>
         </div>
         <div class="set-server">
           <div><Server :size="14" /> 本地服务</div>
@@ -248,7 +289,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
         <!-- 渠道 -->
         <template v-if="tab === 'channels'">
           <div class="sec-head">
-            <div><h2>模型渠道</h2><p>图像模型与视频模型分开管理，同一渠道可同时提供两类模型。</p></div>
+            <div><h2>模型渠道</h2><p>图像、视频与文本（提示词增强）模型分开管理，同一渠道可同时提供多类模型；每类任务使用各自指定的模型。</p></div>
             <button class="btn btn-dark" @click="openAdd"><Plus :size="15" /> 添加渠道</button>
           </div>
           <div class="channel-grid">
@@ -291,7 +332,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <div class="ch-actions">
                   <button v-if="(c.models || []).length" class="mini-action" title="设为默认生图渠道" @click="state.settings.defaultImage = { channelId: c.id, model: c.models[0] }; persistAll(); toast('已设为默认生图渠道')">设默认生图</button>
                   <button v-if="(c.videoModels || []).length" class="mini-action" title="设为默认视频渠道" @click="state.settings.defaultVideo = { channelId: c.id, model: c.videoModels[0] }; persistAll(); toast('已设为默认视频渠道')">设默认视频</button>
-                  <button v-if="(c.textModels || []).length" class="mini-action" title="设为提示词增强渠道（使用其第一个文本模型）" @click="state.settings.promptEnhance = { channelId: c.id, model: c.textModels[0] }; persistAll(); toast('已设为默认提示词增强渠道')">设默认增强</button>
+                  <button v-if="(c.textModels || []).length" class="mini-action" title="设为提示词增强渠道（使用其第一个文本模型）" @click="state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: c.id, model: c.textModels[0] }; persistAll(); toast('已设为默认提示词增强渠道')">设默认增强</button>
                   <button v-if="!c.builtin" class="mini-action danger" title="删除渠道" @click="removeChannel(c)"><Trash2 :size="12" /></button>
                 </div>
               </div>
@@ -345,7 +386,6 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                   <p v-if="enhanceChannelKinds.length > 1">同一渠道可同时服务多类任务：生图、视频与提示词增强各自使用对应模型目录里的模型，互不影响。</p>
                   <p v-else>在渠道配置里为它添加图像 / 视频模型后，也可以继续用同一渠道做生图或视频。</p>
                 </div>
-                <div class="enhance-actions"><button class="btn btn-dark" @click="toast('提示词增强配置已保存')"><Check :size="14" /> 保存配置</button><button class="btn" @click="state.settings.promptEnhance = { channelId: '', model: '' }; persistAll(); toast('已停用对话模型增强，使用本地规则润色', 'info')"><RotateCcw :size="14" /> 停用并恢复本地润色</button></div>
               </template>
               <div v-else class="enhance-empty">
                 <p>当前未启用对话模型增强，工作台「智能增强」会使用本地规则润色。</p>
@@ -356,6 +396,33 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <small v-if="!textGroups.length">还没有渠道包含文本模型：在「渠道配置」添加或编辑渠道时，点击「从 /v1/models 拉取并筛选」，或在「文本 / 增强模型」里手动填写。</small>
                 <small v-else>已发现 {{ textGroups.length }} 个可用渠道、{{ textGroups.reduce((n, g) => n + g.models.length, 0) }} 个文本模型，点击上方按钮选择。</small>
               </div>
+
+              <!-- 系统提示词预设 -->
+              <div class="sys-prompt-card" :class="{ enabled: sysPromptEnabled }">
+                <div class="sys-head">
+                  <div class="sys-title">
+                    <MessageSquareText :size="15" />
+                    <strong>系统提示词预设</strong>
+                    <span class="badge" :class="sysPromptEnabled ? 'badge-green' : ''"><i class="sys-dot"></i>{{ sysPromptEnabled ? '已开启' : '未开启' }}</span>
+                  </div>
+                  <label class="switch-inline sys-switch"><input v-model="sysPromptEnabled" type="checkbox" /><span class="switch"></span>{{ sysPromptEnabled ? '请求模型时携带该系统提示词' : '使用内置默认系统提示词' }}</label>
+                </div>
+                <p class="sys-desc">开启后，智能增强请求会把下面的文字作为 <code>system</code> 消息发给对话模型（<code>messages[0].role = "system"</code>）；未开启或内容为空时使用内置默认提示词。</p>
+                <div class="sys-preset-row">
+                  <label>预设</label>
+                  <select class="select" :value="state.settings.promptEnhance.systemPromptPreset" @change="applySystemPreset($event.target.value)">
+                    <option v-for="p in ALL_ENHANCE_SYSTEM_PRESETS" :key="p.id" :value="p.id">{{ p.name }}</option>
+                  </select>
+                  <span class="sys-preset-hint">{{ sysPresetInfo.hint }}</span>
+                </div>
+                <textarea class="textarea mono sys-textarea" :value="state.settings.promptEnhance.systemPrompt" :maxlength="MAX_SYSTEM_PROMPT_LENGTH" rows="6" placeholder="填写作为 system 消息发送给对话模型的系统提示词…" @input="onSystemPromptInput" @change="persistAll()"></textarea>
+                <div class="sys-foot">
+                  <span>{{ (state.settings.promptEnhance.systemPrompt || '').length }} / {{ MAX_SYSTEM_PROMPT_LENGTH }} 字符 · 内容与开关状态保存在本机</span>
+                  <button class="tiny-link" @click="resetSystemPrompt">恢复该预设默认</button>
+                </div>
+              </div>
+
+              <div v-if="enhanceEnabled" class="enhance-actions"><button class="btn btn-dark" @click="toast('提示词增强配置已保存')"><Check :size="14" /> 保存配置</button><button class="btn" @click="state.settings.promptEnhance = { ...state.settings.promptEnhance, channelId: '', model: '' }; persistAll(); toast('已停用对话模型增强，使用本地规则润色', 'info')"><RotateCcw :size="14" /> 停用并恢复本地润色</button></div>
             </div>
             <div class="enhance-right">
               <div class="preview-label">增强效果预览</div>
@@ -367,6 +434,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <p class="pv-result">雨夜东京街头，撑着透明雨伞的独行者走过湿润的斑马线，珊瑚色与青色霓虹倒映在积水里，低机位广角构图，浅景深，电影级冷暖对比光线，赛博朋克动画电影质感，高细节，35mm 胶片颗粒。</p>
               </div>
               <div class="status-line"><span :class="{ on: enhanceEnabled }"><i></i>{{ enhanceEnabled ? `已启用对话模型增强 · ${enhanceChoice.model}` : '当前使用本地规则润色' }}</span></div>
+              <div class="sys-status-line"><MessageSquareText :size="12" /><span>系统提示词：</span><strong :class="{ on: sysPromptEnabled }">{{ sysPromptEnabled ? `${sysPresetInfo.name} · 已开启` : '内置默认 · 未开启' }}</strong></div>
             </div>
           </div>
         </template>
@@ -576,6 +644,33 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 .enhance-empty p { margin: 0 0 10px; font-size: 11.5px; color: var(--muted); line-height: 1.65; }
 .enhance-empty-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
 .enhance-empty small { display: block; font-size: 10px; line-height: 1.6; color: var(--muted-2); }
+.sys-prompt-card { margin-top: 14px; border: 1px solid #e9e2f5; background: #faf8ff; border-radius: 12px; padding: 12px; transition: .2s; }
+.sys-prompt-card.enabled { border-color: #bfe5d0; background: #f7fdf9; }
+.sys-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.sys-title { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.sys-title strong { font-size: 12.5px; }
+.sys-title .badge { display: inline-flex; align-items: center; gap: 4px; font-size: 9.5px; padding: 2px 7px; }
+.sys-dot { width: 5px; height: 5px; border-radius: 50%; background: #aaa; display: inline-block; }
+.sys-prompt-card.enabled .sys-dot { background: #1eaf59; }
+.sys-prompt-card.enabled .badge { background: #e9f8ef; color: #197f4a; }
+.sys-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; color: var(--ink-2); cursor: pointer; }
+.sys-switch input { display: none; }
+.sys-switch .switch { width: 28px; height: 16px; border-radius: 99px; background: #ddd7cd; position: relative; transition: .18s; flex-shrink: 0; }
+.sys-switch .switch::after { content: ''; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: .18s; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
+.sys-switch input:checked + .switch { background: #171614; }
+.sys-switch input:checked + .switch::after { left: 14px; }
+.sys-desc { margin: 0 0 9px; font-size: 10.5px; color: var(--muted); line-height: 1.6; }
+.sys-desc code { font-family: Consolas, monospace; background: #f1ede8; padding: 1px 4px; border-radius: 4px; font-size: 10px; }
+.sys-preset-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+.sys-preset-row label { font-size: 10.5px; font-weight: 600; color: var(--ink-2); flex-shrink: 0; }
+.sys-preset-row .select { height: 32px; font-size: 11.5px; width: 170px; padding: 0 7px; border-radius: 8px; flex-shrink: 0; }
+.sys-preset-hint { font-size: 10px; color: var(--muted-2); line-height: 1.5; flex: 1; min-width: 150px; }
+.sys-textarea { width: 100%; font-size: 11.5px; line-height: 1.65; resize: vertical; background: #fff; border-radius: 9px; min-height: 112px; }
+.sys-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-top: 6px; font-size: 10px; color: var(--muted-2); flex-wrap: wrap; }
+.sys-foot .tiny-link { font-size: 10px; color: var(--accent-deep); font-weight: 500; }
+.sys-status-line { display: flex; align-items: center; gap: 5px; margin-top: 5px; font-size: 10.5px; color: var(--muted); flex-wrap: wrap; }
+.sys-status-line strong { font-weight: 600; color: var(--muted); }
+.sys-status-line strong.on { color: #19824a; }
 .enhance-right { background: #fbfaf8; border: 1px solid #f0ece6; border-radius: 13px; padding: 14px; display: flex; flex-direction: column; }
 .preview-label { font-size: 10.5px; font-weight: 700; color: var(--muted-2); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 9px; }
 .preview-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 13px; flex: 1; }
