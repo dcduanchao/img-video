@@ -7,6 +7,7 @@ import { state, toggleTheme, toggleSidebar } from '../store.js'
 
 const items = [
   { id: 'studio', label: '影像创作', icon: Sparkles },
+  { id: 'drama', label: '影视创作', icon: Workflow },
   { id: 'gallery', label: '素材库', icon: Images },
   { id: 'canvas', label: '无限画布', icon: Workflow },
   { id: 'ecommerce', label: '电商模式', icon: ShoppingBag, badge: 'Beta' },
