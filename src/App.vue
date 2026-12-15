@@ -19,7 +19,10 @@ import ToastHost from './components/ToastHost.vue'
 import ShortcutHelp from './components/ShortcutHelp.vue'
 import CommandPalette from './components/CommandPalette.vue'
 
+import DramaView from './drama/DramaView.vue'
+
 const views = {
+  drama: DramaView,
   studio: StudioView, gallery: GalleryView, canvas: CanvasView, ecommerce: EcommerceView, outfit: OutfitView,
   settings: SettingsView, ppt: PptView, suite: SuiteView, skills: SkillsView, usage: UsageView,
 }
