@@ -323,11 +323,33 @@ async function resolveClip(clip, tmpDir, index) {
   return out
 }
 
+async function handleFilmLastFrame(req, res) {
+  let tmpDir
+  try {
+    const { url } = await readJson(req)
+    if (typeof url !== 'string' || !/^\/storage\/[a-zA-Z0-9_./-]+$/.test(url)) return sendJson(res, 400, { error: '仅支持本地视频' })
+    const input = safeStoragePath(url.slice('/storage/'.length))
+    if (!input || !fs.existsSync(input) || !fs.statSync(input).isFile() || !/\.(mp4|webm|mov|mkv)$/i.test(input)) return sendJson(res, 400, { error: '视频文件无效' })
+    tmpDir = path.join(STORAGE, 'tmp', crypto.randomUUID())
+    fs.mkdirSync(tmpDir, { recursive: true })
+    const frames = path.join(tmpDir, 'frame-%05d.jpg')
+    const result = await run('ffmpeg', ['-y', '-sseof', '-1', '-i', input, '-an', '-vf', 'fps=24', frames], 60000)
+    const files = fs.readdirSync(tmpDir).filter(f => /^frame-\d+\.jpg$/.test(f)).sort()
+    if (result.code !== 0 || !files.length) throw new Error('无法提取视频尾帧')
+    const name = crypto.randomUUID() + '.jpg'
+    fs.mkdirSync(path.join(STORAGE, 'film'), { recursive: true })
+    fs.copyFileSync(path.join(tmpDir, files[files.length-1]), path.join(STORAGE, 'film', name))
+    sendJson(res, 200, { url: '/storage/film/' + name })
+  } catch (e) { sendJson(res, 500, { error: String(e.message || e) }) }
+  finally { if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true }) }
+}
+
 async function handleCompose(req, res) {
   const started = Date.now()
   let tmpDir
   try {
     const payload = await readJson(req)
+    const [width, height] = payload.aspect === '9:16' ? [720,1280] : payload.aspect === '1:1' ? [720,720] : [1280,720]
     const clips = Array.isArray(payload.clips) ? payload.clips : []
     if (clips.length < 1) return sendJson(res, 400, { error: '至少需要 1 个片段' })
     if (clips.length > 30) return sendJson(res, 400, { error: '一次最多拼接 30 个片段' })
@@ -345,7 +367,7 @@ async function handleCompose(req, res) {
       const args = ['-y', '-i', files[i]]
       if (silent) args.push('-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=44100')
       args.push(
-        '-filter_complex', '[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v];' + (silent ? '[1:a]' : '[0:a]') + 'aresample=44100[a]',
+        '-filter_complex', `[0:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v];` + (silent ? '[1:a]' : '[0:a]') + 'aresample=44100[a]',
         '-map', '[v]', '-map', '[a]', '-shortest',
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out,
       )
@@ -383,6 +405,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/proxy' && req.method === 'POST') return handleProxy(req, res)
     if (p === '/api/download' && req.method === 'GET') return handleDownload(req, res, urlObj)
     if (p === '/api/upload' && req.method === 'POST') return handleUpload(req, res)
+    if (p === '/api/film/last-frame' && req.method === 'POST') return handleFilmLastFrame(req, res)
     if (p === '/api/compose' && req.method === 'POST') return handleCompose(req, res)
     if (p === '/api/outfit-asset' && req.method === 'GET') return handleOutfitAsset(req, res, urlObj)
     if (p.startsWith('/storage/') && req.method === 'GET') {
