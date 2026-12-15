@@ -108,6 +108,7 @@ async function lastFrame(video) {
 }
 export async function generateShotVideo(p,s) {
   const c = choice(p.videoChoice)
+  if (!Number.isInteger(s.seconds) || s.seconds < 1 || s.seconds > 15) throw new Error('镜头时长必须为 1～15 秒的整数')
   if (!str(s.videoPrompt)) throw new Error('请填写视频提示词')
   s.status = 'running'; s.error = ''
   try {
@@ -124,6 +125,7 @@ export async function generateShotVideo(p,s) {
   } catch(e) { s.status = 'failed'; s.error = String(e.message || e); throw e }
 }
 export async function compose(p) {
+  if (p.shots.length > 30) throw new Error('当前拼接接口最多支持 30 个镜头')
   if (!p.shots.length || p.shots.some(s => !s.video?.src)) throw new Error('请先生成全部镜头')
   const r = await fetch('/api/compose', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({clips:p.shots.map(s=>s.video.src),aspect:p.aspect}) })
   const j = await r.json()
