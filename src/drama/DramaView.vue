@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { textGroups, imageGroups, videoGroups, srcOf, importImageFiles } from '../store.js'
+import { state, createCanvas, addAssetObjectToCanvas, textGroups, imageGroups, videoGroups, srcOf, importImageFiles } from '../store.js'
 import { film, newProject, newAsset, newShot, writeScript, extractAssets, splitShots, generateAsset, generateShotImage, generateShotVideo, compose } from './filmStore.js'
 const p = computed(() => film.projects.find(x => x.id === film.activeId))
 const tab = ref('script')
@@ -38,6 +38,17 @@ function split() {
 function upload(target,e) {
   const files = Array.from(e.target.files || []); e.target.value=''
   run('导入参考图…',async()=>{const [item] = await importImageFiles(files,{max:1}); if(item) target.image=item })
+}
+function exportCanvas() {
+  const project = p.value
+  createCanvas(project.title + ' · 分镜快照')
+  for (const [i,s] of project.shots.entries()) {
+    const x = 100 + i * 340
+    addAssetObjectToCanvas({type:'text',title:'镜头 '+(i+1)+' · '+s.title,text:[s.scene,s.action,s.camera,s.dialogue,s.videoPrompt].filter(Boolean).join('\n'),x,y:100,meta:{filmShotId:s.id}})
+    if (s.image) addAssetObjectToCanvas({...s.image,type:'image',title:'分镜图 '+(i+1),x,y:380,meta:{filmShotId:s.id}})
+    if (s.video) addAssetObjectToCanvas({...s.video,type:'video',title:'视频 '+(i+1),x,y:660,meta:{filmShotId:s.id}})
+  }
+  state.view = 'canvas'
 }
 function batch(kind) {
   const project = p.value
@@ -84,7 +95,7 @@ function batch(kind) {
           </article></div>
         </div>
         <div v-if="tab==='shots'">
-          <div class="actions"><button @click="p.shots.push(newShot());p.output=''">＋ 添加镜头</button><button @click="split">AI 拆分</button><button @click="batch('image')">批量补齐分镜图</button><button class="primary" @click="batch('video')">批量补齐视频</button></div>
+          <div class="actions"><button @click="p.shots.push(newShot());p.output=''">＋ 添加镜头</button><button @click="split">AI 拆分</button><button :disabled="!p.shots.length" @click="exportCanvas">导出分镜到画布</button><button @click="batch('image')">批量补齐分镜图</button><button class="primary" @click="batch('video')">批量补齐视频</button></div>
           <article v-for="(s,i) in p.shots" :key="s.id" class="panel shot">
             <div class="actions"><strong>镜头 {{i+1}}</strong><span>{{s.status}}</span><button :disabled="i===0" @click="move(i,-1)">↑</button><button :disabled="i===p.shots.length-1" @click="move(i,1)">↓</button><button @click="removeShot(s)">移除</button></div>
             <div class="settings"><label>镜头名称<input v-model="s.title"></label><label>场景<input v-model="s.scene"></label><label>景别 / 运镜<input v-model="s.camera"></label><label>秒数<input type="number" min="1" max="15" v-model.number="s.seconds"></label></div>
