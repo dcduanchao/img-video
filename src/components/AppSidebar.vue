@@ -74,6 +74,9 @@ const active = (name) => state.view === name
         <button :class="{ active: active('studio') && state.studioTab === 'video' }" title="视频生成" @click="goStudio('video')">
           <Clapperboard :size="16" /><span v-if="!collapsed">视频生成</span><ChevronRight v-if="!collapsed" :size="14" class="chev" />
         </button>
+        <button :class="{ active: active('drama') }" title="影视创作" @click="go('drama')">
+          <Clapperboard :size="16" /><span v-if="!collapsed">影视创作</span>
+        </button>
         <button :class="{ active: active('canvas') }" title="无限画布" @click="go('canvas')">
           <Workflow :size="16" /><span v-if="!collapsed">无限画布</span><span v-if="!collapsed" class="count-pill">{{ state.canvases.length }}</span>
         </button>
