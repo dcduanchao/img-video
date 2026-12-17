@@ -6,6 +6,7 @@ import Topbar from './components/Topbar.vue'
 import StudioView from './components/StudioView.vue'
 import GalleryView from './components/GalleryView.vue'
 import CanvasView from './components/CanvasView.vue'
+import CanvasBoard2View from './components/CanvasBoard2View.vue'
 import EcommerceView from './components/EcommerceView.vue'
 import OutfitView from './components/OutfitView.vue'
 import SettingsView from './components/SettingsView.vue'
@@ -21,7 +22,7 @@ import ShortcutHelp from './components/ShortcutHelp.vue'
 import CommandPalette from './components/CommandPalette.vue'
 
 const views = {
-  studio: StudioView, gallery: GalleryView, canvas: CanvasView, drama: DramaView, ecommerce: EcommerceView, outfit: OutfitView,
+  studio: StudioView, gallery: GalleryView, canvas: CanvasView, canvas2: CanvasBoard2View, drama: DramaView, ecommerce: EcommerceView, outfit: OutfitView,
   settings: SettingsView, ppt: PptView, suite: SuiteView, skills: SkillsView, usage: UsageView,
 }
 const currentView = computed(() => views[state.view] || StudioView)

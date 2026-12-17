@@ -387,6 +387,44 @@ function normalizeNewShot(raw, idx) {
   }
 }
 
+function isSameScene(prevShot, currShot) {
+  if (!prevShot || !currShot) return false
+  const a = String(prevShot.sceneName || '').trim()
+  const b = String(currShot.sceneName || '').trim()
+  if (a && b) return a === b
+  return !a && !b
+}
+
+function applyAutoChainModes(ep) {
+  if (!ep || !Array.isArray(ep.shots)) return
+  const enabled = ep.autoChainSameScene !== false
+  for (let i = 0; i < ep.shots.length; i++) {
+    const s = ep.shots[i]
+    if (i === 0) {
+      if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
+      continue
+    }
+    if (!enabled) {
+      if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
+      continue
+    }
+    if (isSameScene(ep.shots[i - 1], s)) {
+      if (!s.keyframeAssetId && !s.keyframeSrc) s.driveMode = 'prev_frame'
+    } else if (s.driveMode === 'prev_frame') {
+      s.driveMode = 'reference'
+    }
+  }
+}
+
+function toggleAutoChain(e) {
+  const ep = activeEpisode.value
+  if (!ep) return
+  ep.autoChainSameScene = !!e.target.checked
+  applyAutoChainModes(ep)
+  persistDramas()
+  toast(ep.autoChainSameScene ? '已开启同场景自动尾帧接戏（切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
+}
+
 async function doBreakStoryboards() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
@@ -409,6 +447,8 @@ async function doBreakStoryboards() {
     })
     if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
     ep.shots = list.map(normalizeNewShot)
+    if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+    applyAutoChainModes(ep)
     persistDramas()
     toast(`已拆解出 ${ep.shots.length} 个分镜`, 'success')
   } catch (err) {
@@ -428,6 +468,8 @@ function quickParseShotTags() {
     return
   }
   ep.shots = parsed.map(normalizeNewShot)
+  if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+  applyAutoChainModes(ep)
   persistDramas()
   toast(`已直接解析 ${ep.shots.length} 个 [Shot] 分镜`, 'success')
 }
@@ -545,6 +587,13 @@ async function generateShotVideo(shot, idx) {
     let mode = refs.length ? 'reference' : 'text'
     let nextDepth = 0
 
+    if (shot.driveMode === 'prev_frame' && prevShot) {
+      if (!prevShot.lastFrameUrl && prevShot.videoUrl && state.server.ffmpeg) {
+        shot.progressText = '正在抽取上一镜尾帧…'
+        try { prevShot.lastFrameUrl = await extractVideoFrame(prevShot.videoUrl, 'last') } catch {}
+      }
+    }
+
     if (shot.driveMode === 'prev_frame' && prevShot?.lastFrameUrl) {
       if ((prevShot.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH) {
         // 防劣化：连续尾帧超过 2 代自动降级为参考图模式
@@ -632,6 +681,62 @@ async function batchGenerateVideos() {
   }
 }
 function stopBatchVideos() { stopBatchFlag.value = true }
+
+/** 计算某分镜提交生成时会实际带入的全部图片（用于卡片缩略图预览与点击放大） */
+function getShotInputPreviews(shot, idx) {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!shot || !drama) return []
+  const list = []
+  const prev = idx > 0 && ep ? ep.shots[idx - 1] : null
+
+  if (shot.driveMode === 'prev_frame' && prev?.lastFrameUrl) {
+    const degraded = (prev.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH
+    list.push({
+      key: `prev_${prev.id}`,
+      src: prev.lastFrameUrl,
+      badge: degraded ? `接#${idx}尾帧(参考)` : `接#${idx}尾帧(首帧)`,
+      title: `上一镜（#${idx}）抽取的尾帧`,
+      tone: 'chain',
+    })
+  } else if (shot.driveMode === 'keyframe' && (shot.keyframeAssetId || shot.keyframeSrc)) {
+    list.push({
+      key: `kf_${shot.id}`,
+      src: srcOf({ assetId: shot.keyframeAssetId, src: shot.keyframeSrc }),
+      badge: '本镜首帧',
+      title: shot.keyframePrompt || '本镜首帧图',
+      tone: 'kf',
+    })
+  }
+
+  const { linkedAssets } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+  linkedAssets.forEach((a, i) => {
+    const url = srcOf(a)
+    if (!url) return
+    list.push({
+      key: `asset_${a.id}`,
+      src: url,
+      badge: `图${i + 1} ${a.name}`,
+      title: `${a.name}（<Picture ${i + 1}>）`,
+      tone: 'asset',
+    })
+  })
+  return list
+}
+
+async function manualExtractLastFrame(shot, idx) {
+  if (!shot?.videoUrl) return
+  shotBusyMap.value = { ...shotBusyMap.value, [`ext_${shot.id}`]: true }
+  try {
+    shot.lastFrameUrl = await extractVideoFrame(shot.videoUrl, 'last')
+    persistDramas()
+    toast(`已抽取镜头 #${idx + 1} 尾帧`, 'success', 1400)
+  } catch (err) {
+    toast('抽尾帧失败：' + (err.message || err), 'error', 3600)
+  } finally {
+    const next = { ...shotBusyMap.value }; delete next[`ext_${shot.id}`]; shotBusyMap.value = next
+  }
+}
 
 /* ------------------------------ 05 拼接导出 ------------------------------ */
 
@@ -1025,6 +1130,10 @@ function sendExportToCanvas() {
                   {{ breaking ? '拆镜中…' : 'AI 拆解分镜' }}
                 </button>
                 <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
+                <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">
+                  <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" @change="toggleAutoChain" />
+                  <span>同场景自动尾帧接戏</span>
+                </label>
                 <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="!activeEpisode.shots.length" @click="batchGenerateVideos">
                   <Play :size="13" /> 批量顺序生视频
                 </button>
@@ -1087,20 +1196,67 @@ function sendExportToCanvas() {
                         <textarea v-model="s.videoPrompt" rows="3" class="sc-textarea"></textarea>
                       </div>
 
+                      <div class="sc-refs-box">
+                        <span class="sc-refs-label">本镜引用图（{{ getShotInputPreviews(s, idx).length }}）</span>
+                        <div v-if="getShotInputPreviews(s, idx).length" class="sc-refs-strip">
+                          <button
+                            v-for="img in getShotInputPreviews(s, idx)"
+                            :key="img.key"
+                            type="button"
+                            class="sc-ref-thumb"
+                            :class="img.tone"
+                            :title="`${img.title}（点击放大确认）`"
+                            @click="openLightbox({ kind: 'image', src: img.src, prompt: img.title })"
+                          >
+                            <img :src="img.src" :alt="img.badge" />
+                            <span>{{ img.badge }}</span>
+                          </button>
+                        </div>
+                        <span v-else class="sc-refs-empty">
+                          {{ s.driveMode === 'prev_frame' && idx > 0 ? '待上一镜生成并抽尾帧后显示；' : '' }}在提示词中写 <code>@角色名</code> 可自动关联资产定妆图
+                        </span>
+                      </div>
+
                       <div v-if="s.error" class="sc-err"><AlertCircle :size="13" /> {{ s.error }}</div>
                       <div v-if="s.progressText" class="sc-prog"><Loader2 :size="12" class="spin" /> {{ s.progressText }}</div>
                     </div>
 
                     <div class="sc-right">
-                      <div v-if="s.keyframeAssetId || s.keyframeSrc" class="sc-kf-preview" @click="openLightbox({ kind: 'image', src: srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc }), prompt: s.keyframePrompt })">
-                        <img :src="srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc })" alt="首帧图" />
-                        <span>首帧图</span>
-                      </div>
                       <div class="sc-video-box">
                         <video v-if="s.videoUrl" :src="s.videoUrl" controls playsinline preload="metadata"></video>
                         <div v-else class="sc-video-empty">
                           <Video :size="22" />
                           <span>待生成视频</span>
+                        </div>
+                      </div>
+                      <div v-if="(s.keyframeAssetId || s.keyframeSrc) || s.lastFrameUrl" class="sc-frames-row">
+                        <div
+                          v-if="s.keyframeAssetId || s.keyframeSrc"
+                          class="sc-frame-card"
+                          title="点击放大查看首帧图"
+                          @click="openLightbox({ kind: 'image', src: srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc }), prompt: `镜头 #${idx + 1} 首帧图：${s.keyframePrompt || ''}` })"
+                        >
+                          <img :src="srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc })" alt="首帧图" />
+                          <span>首帧图</span>
+                        </div>
+                        <div
+                          v-if="s.lastFrameUrl"
+                          class="sc-frame-card last"
+                          title="点击放大确认抽取的尾帧（供下一镜接戏）"
+                          @click="openLightbox({ kind: 'image', src: s.lastFrameUrl, prompt: `镜头 #${idx + 1} 抽取尾帧` })"
+                        >
+                          <img :src="s.lastFrameUrl" alt="抽取尾帧" />
+                          <span><Link2 :size="9" /> 尾帧</span>
+                          <button
+                            type="button"
+                            class="sc-frame-re"
+                            title="重新抽取尾帧"
+                            :disabled="shotBusyMap[`ext_${s.id}`]"
+                            @click.stop="manualExtractLastFrame(s, idx)"
+                          >
+                            <Loader2 v-if="shotBusyMap[`ext_${s.id}`]" :size="10" class="spin" />
+                            <RefreshCw v-else :size="10" />
+                          </button>
                         </div>
                       </div>
                       <div class="sc-vid-actions">
@@ -1109,7 +1265,17 @@ function sendExportToCanvas() {
                           <Play v-else :size="12" />
                           {{ s.videoUrl ? '重新生成视频' : '生成本镜视频' }}
                         </button>
-                        <span v-if="s.lastFrameUrl" class="chain-ok" title="已抽取尾帧，可供下一镜接戏"><Link2 :size="11" /> 尾帧就绪</span>
+                        <button
+                          v-if="s.videoUrl && !s.lastFrameUrl"
+                          type="button"
+                          class="btn btn-xs"
+                          :disabled="shotBusyMap[`ext_${s.id}`]"
+                          title="使用 FFmpeg 抽取本镜最后一帧"
+                          @click="manualExtractLastFrame(s, idx)"
+                        >
+                          <Loader2 v-if="shotBusyMap[`ext_${s.id}`]" :size="11" class="spin" />
+                          抽尾帧
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1331,14 +1497,32 @@ function sendExportToCanvas() {
 .sc-prog { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--accent); }
 
 .sc-right { display: flex; flex-direction: column; gap: 8px; }
-.sc-kf-preview { position: relative; height: 90px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); cursor: pointer; }
-.sc-kf-preview img { width: 100%; height: 100%; object-fit: cover; }
-.sc-kf-preview span { position: absolute; left: 6px; bottom: 6px; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .65); color: #fff; }
+.sc-refs-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 9px; border: 1px dashed var(--line); background: var(--panel); }
+.sc-refs-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+.sc-refs-empty { font-size: 11px; color: var(--muted); }
+.sc-refs-empty code { background: var(--panel-soft); padding: 0 4px; border-radius: 4px; }
+.sc-refs-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+.sc-ref-thumb { position: relative; width: 68px; height: 68px; padding: 0; border-radius: 8px; overflow: hidden; border: 1.5px solid var(--line); background: var(--panel-soft); cursor: pointer; flex-shrink: 0; transition: transform .12s, border-color .12s; }
+.sc-ref-thumb:hover { transform: translateY(-1px); border-color: var(--accent, #ff6a3d); }
+.sc-ref-thumb.chain { border-color: #16a34a; }
+.sc-ref-thumb.kf { border-color: #2563eb; }
+.sc-ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sc-ref-thumb span { position: absolute; left: 0; right: 0; bottom: 0; font-size: 9.5px; line-height: 1.3; padding: 2px 3px; background: rgba(0, 0, 0, .68); color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+
+.sc-frames-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 6px; }
+.sc-frame-card { position: relative; height: 74px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-soft); cursor: pointer; }
+.sc-frame-card.last { border-color: rgba(22, 163, 74, .55); }
+.sc-frame-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sc-frame-card > span { position: absolute; left: 5px; bottom: 5px; display: inline-flex; align-items: center; gap: 3px; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .68); color: #fff; }
+.sc-frame-re { position: absolute; top: 4px; right: 4px; width: 20px; height: 20px; border-radius: 999px; border: none; background: rgba(0, 0, 0, .6); color: #fff; display: grid; place-items: center; cursor: pointer; }
+.sc-frame-re:hover { background: var(--accent, #ff6a3d); }
 .sc-video-box { aspect-ratio: 16 / 10; border-radius: 9px; overflow: hidden; background: #0d0f14; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; }
 .sc-video-box video { width: 100%; height: 100%; object-fit: contain; }
 .sc-video-empty { display: flex; flex-direction: column; align-items: center; gap: 5px; color: #71717a; font-size: 12px; }
 .sc-vid-actions { display: flex; align-items: center; gap: 6px; }
 .chain-ok { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: #16a34a; white-space: nowrap; }
+.chain-toggle { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-size: 12px; color: var(--ink); cursor: pointer; user-select: none; }
+.chain-toggle input { accent-color: #16a34a; cursor: pointer; }
 
 /* 05 导出 */
 .ff-pill { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; background: rgba(239, 68, 68, .12); color: #dc2626; }

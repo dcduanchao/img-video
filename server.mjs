@@ -11,6 +11,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import os from 'node:os'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.PORT || 8787)
@@ -20,6 +21,30 @@ const DIST = path.join(ROOT, 'dist')
 const OUTFIT_CACHE = path.join(STORAGE, 'outfit')
 for (const dir of ['uploads', 'videos', 'tmp', 'outfit']) fs.mkdirSync(path.join(STORAGE, dir), { recursive: true })
 fs.mkdirSync(SKILLS_DIR, { recursive: true })
+
+function resolveMediaBin(name, envKey) {
+  const fromEnv = String(process.env[envKey] || '').trim()
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const candidates = [
+    path.join(os.homedir(), 'ffmpeg', 'bin', name + ext),
+    path.join(ROOT, 'bin', name + ext),
+    ...(process.platform === 'win32'
+      ? [
+          `C:\\ffmpeg\\bin\\${name}.exe`,
+          path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', `${name}.exe`),
+        ]
+      : ['/usr/local/bin/' + name, '/opt/homebrew/bin/' + name]),
+  ]
+  const inPath = spawnSync(name, ['-version'], { encoding: 'utf8', timeout: 4000 })
+  if (inPath.status === 0) return name
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c
+  }
+  return name
+}
+const FFMPEG_BIN = resolveMediaBin('ffmpeg', 'FFMPEG_BIN')
+const FFPROBE_BIN = resolveMediaBin('ffprobe', 'FFPROBE_BIN')
 
 /* ---------------------------------------------------------------------------
  * 服饰穿戴图库（anhao/ai-pose-gallery-zh，固定提交）
@@ -300,7 +325,7 @@ function run(cmd, args, timeoutMs = 600000) {
 }
 
 function hasAudio(file) {
-  const r = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file], { encoding: 'utf8' })
+  const r = spawnSync(FFPROBE_BIN, ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file], { encoding: 'utf8' })
   return r.status === 0 && r.stdout.trim().length > 0
 }
 
@@ -379,6 +404,30 @@ function listLocalSkills() {
   const order = { rewrite: 1, extract: 2, asset_prompt: 3, storyboard: 4, video_prompt: 5, custom: 9 }
   list.sort((a, b) => (order[a.stage] || 8) - (order[b.stage] || 8) || a.id.localeCompare(b.id))
   return list
+}
+
+const DRAMAS_FILE = path.join(STORAGE, 'dramas.json')
+
+function handleDramasGet(req, res) {
+  try {
+    if (!fs.existsSync(DRAMAS_FILE)) return sendJson(res, 200, { dramas: [] })
+    const raw = fs.readFileSync(DRAMAS_FILE, 'utf8')
+    const data = JSON.parse(raw)
+    sendJson(res, 200, { dramas: Array.isArray(data?.dramas) ? data.dramas : (Array.isArray(data) ? data : []) })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleDramasPut(req, res) {
+  try {
+    const payload = await readJson(req)
+    const dramas = Array.isArray(payload?.dramas) ? payload.dramas : []
+    fs.writeFileSync(DRAMAS_FILE, JSON.stringify({ dramas, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
+    sendJson(res, 200, { ok: true, count: dramas.length })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
 }
 
 async function handleSkillsList(req, res) {
@@ -472,7 +521,7 @@ async function handleExtractFrame(req, res) {
     const url = String(payload.url || '').trim()
     const at = payload.at === 'first' ? 'first' : 'last'
     if (!url) return sendJson(res, 400, { error: '缺少视频地址' })
-    const probe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
+    const probe = spawnSync(FFMPEG_BIN, ['-version'], { encoding: 'utf8' })
     if (probe.status !== 0) return sendJson(res, 500, { error: '本机未找到 ffmpeg，无法抽取视频帧' })
     tmpDir = path.join(STORAGE, 'tmp', crypto.randomUUID())
     fs.mkdirSync(tmpDir, { recursive: true })
@@ -483,9 +532,9 @@ async function handleExtractFrame(req, res) {
     const args = at === 'first'
       ? ['-y', '-i', input, '-vframes', '1', '-q:v', '2', outFile]
       : ['-y', '-sseof', '-0.2', '-i', input, '-update', '1', '-vframes', '1', '-q:v', '2', outFile]
-    let r = await run('ffmpeg', args, 60000)
+    let r = await run(FFMPEG_BIN, args, 60000)
     if (r.code !== 0 || !fs.existsSync(outFile)) {
-      r = await run('ffmpeg', ['-y', '-i', input, '-vframes', '1', '-q:v', '2', outFile], 60000)
+      r = await run(FFMPEG_BIN, ['-y', '-i', input, '-vframes', '1', '-q:v', '2', outFile], 60000)
     }
     if (r.code !== 0 || !fs.existsSync(outFile)) {
       throw new Error('抽帧失败：' + r.stderr.split('\n').slice(-3).join(' ').trim())
@@ -514,7 +563,7 @@ async function handleCompose(req, res) {
     const [outW, outH] = aspectMap[String(payload.aspect || '16:9')] || [1280, 720]
     if (clips.length < 1) return sendJson(res, 400, { error: '至少需要 1 个片段' })
     if (clips.length > 60) return sendJson(res, 400, { error: '一次最多拼接 60 个片段' })
-    const probe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
+    const probe = spawnSync(FFMPEG_BIN, ['-version'], { encoding: 'utf8' })
     if (probe.status !== 0) return sendJson(res, 500, { error: '本机未找到 ffmpeg，请安装后重试（brew install ffmpeg / winget install ffmpeg）' })
     tmpDir = path.join(STORAGE, 'tmp', crypto.randomUUID())
     fs.mkdirSync(tmpDir, { recursive: true })
@@ -532,7 +581,7 @@ async function handleCompose(req, res) {
         '-map', '[v]', '-map', '[a]', '-shortest',
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-movflags', '+faststart', out,
       )
-      const r = await run('ffmpeg', args, 300000)
+      const r = await run(FFMPEG_BIN, args, 300000)
       if (r.code !== 0) throw new Error(`第 ${i + 1} 段转码失败：${r.stderr.split('\n').slice(-3).join(' ').trim()}`)
       normalized.push(out)
     }
@@ -541,10 +590,10 @@ async function handleCompose(req, res) {
     const id = crypto.randomUUID()
     const outName = `${id}.mp4`
     const outFile = path.join(STORAGE, 'videos', outName)
-    const concat = await run('ffmpeg', ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', outFile], 300000)
+    const concat = await run(FFMPEG_BIN, ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', '-movflags', '+faststart', outFile], 300000)
     if (concat.code !== 0) throw new Error('拼接编码失败：' + concat.stderr.split('\n').slice(-3).join(' ').trim())
     let duration = 0
-    const pr = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', outFile], { encoding: 'utf8' })
+    const pr = spawnSync(FFPROBE_BIN, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', outFile], { encoding: 'utf8' })
     if (pr.status === 0) duration = Number(pr.stdout.trim()) || 0
     sendJson(res, 200, { url: `/storage/videos/${outName}`, duration, clips: clips.length, width: outW, height: outH, elapsedMs: Date.now() - started })
   } catch (err) {
@@ -560,8 +609,8 @@ const server = http.createServer(async (req, res) => {
     const p = urlObj.pathname
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS' }); res.end(); return }
     if (p === '/api/health') {
-      const probe = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' })
-      return sendJson(res, 200, { ok: true, ffmpeg: probe.status === 0, version: '1.0.0', time: Date.now() })
+      const probe = spawnSync(FFMPEG_BIN, ['-version'], { encoding: 'utf8' })
+      return sendJson(res, 200, { ok: true, ffmpeg: probe.status === 0, ffmpegBin: probe.status === 0 ? FFMPEG_BIN : '', version: '1.0.0', time: Date.now() })
     }
     if (p === '/api/proxy' && req.method === 'POST') return handleProxy(req, res)
     if (p === '/api/download' && req.method === 'GET') return handleDownload(req, res, urlObj)
@@ -569,6 +618,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/compose' && req.method === 'POST') return handleCompose(req, res)
     if (p === '/api/extract-frame' && req.method === 'POST') return handleExtractFrame(req, res)
     if (p === '/api/skills' && req.method === 'GET') return handleSkillsList(req, res)
+    if (p === '/api/dramas' && req.method === 'GET') return handleDramasGet(req, res)
+    if (p === '/api/dramas' && req.method === 'PUT') return handleDramasPut(req, res)
     if (p === '/api/skills/import' && req.method === 'POST') return handleSkillImport(req, res)
     if (p.startsWith('/api/skills/')) {
       const skillId = decodeURIComponent(p.slice('/api/skills/'.length))

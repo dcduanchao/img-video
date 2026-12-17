@@ -8,7 +8,8 @@ import {
   ALL_ENHANCE_SYSTEM_PRESETS, ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
 } from './lib/promptPresets.js'
 import {
-  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, requestComfyImages,
+  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, detectWorkflowKind,
+  requestComfyImages, requestComfyVideo,
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
@@ -17,7 +18,7 @@ const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
   canvases: 'wanxiang.canvases.v4', activeCanvas: 'wanxiang.activeCanvas.v4',
   templatesRecent: 'wanxiang.templatesRecent.v3', usage: 'wanxiang.usage.v3', skills: 'wanxiang.skills.v3',
-  dramas: 'wanxiang.dramas.v1', activeDrama: 'wanxiang.activeDrama.v1',
+  dramas: 'wanxiang.dramas.v1', activeDrama: 'wanxiang.activeDrama.v1', activeEpisode: 'wanxiang.activeEpisode.v1',
   studio: 'wanxiang.studioDraft.v4',
   theme: 'wanxiang.theme.v1',
   sidebarCollapsed: 'wanxiang.sidebarCollapsed.v1',
@@ -31,6 +32,25 @@ function load(key, fallback) {
 }
 function save(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)) } catch (e) { console.warn('[persist]', e) }
+}
+/** 修复历史 persist() 漏查 LS[key] 导致误写裸 key（如 'dramas' / 'canvases'）的问题，并自动恢复数据。 */
+function recoverRawArray(lsKey, rawKey) {
+  const primary = load(lsKey, null)
+  const raw = localStorage.getItem(rawKey)
+  if (!raw) return Array.isArray(primary) ? primary : []
+  let legacy = null
+  try { legacy = JSON.parse(raw) } catch {}
+  if (!Array.isArray(legacy) || !legacy.length) return Array.isArray(primary) ? primary : []
+  const primaryList = Array.isArray(primary) ? primary : []
+  const primaryLen = JSON.stringify(primaryList).length
+  const legacyLen = raw.length
+  if (!primaryList.length || legacyLen > primaryLen) {
+    save(lsKey, legacy)
+    try { localStorage.removeItem(rawKey) } catch {}
+    return legacy
+  }
+  try { localStorage.removeItem(rawKey) } catch {}
+  return primaryList
 }
 export const uid = (prefix = 'id') => `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 const nowIso = () => new Date().toISOString()
@@ -106,6 +126,7 @@ function sanitizeSettings(raw) {
         .map((w) => ({
           id: String(w.id || uid('wf')),
           name: String(w.name || '未命名工作流').trim() || '未命名工作流',
+          kind: w.kind === 'video' ? 'video' : (w.kind === 'image' ? 'image' : ''),
           enabled: w.enabled !== false,
           randomizeSeed: w.randomizeSeed !== false,
           jsonText: w.jsonText,
@@ -113,12 +134,16 @@ function sanitizeSettings(raw) {
         }))
       : defaultComfyui().workflows,
   }
-  const comfyEnabledModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false).map((w) => w.name) : []
+  const comfyEnabledImgModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && !isComfyVideoWorkflow(w)).map((w) => w.name) : []
+  const comfyEnabledVidModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && isComfyVideoWorkflow(w)).map((w) => w.name) : []
   const imageChannels = [
     ...s.channels.filter((c) => c.enabled !== false && c.models.length),
-    ...(comfyEnabledModels.length ? [{ id: COMFY_CHANNEL_ID, models: comfyEnabledModels }] : []),
+    ...(comfyEnabledImgModels.length ? [{ id: COMFY_CHANNEL_ID, models: comfyEnabledImgModels }] : []),
   ]
-  const videoChannels = s.channels.filter((c) => c.enabled !== false && c.videoModels.length)
+  const videoChannels = [
+    ...s.channels.filter((c) => c.enabled !== false && c.videoModels.length),
+    ...(comfyEnabledVidModels.length ? [{ id: COMFY_CHANNEL_ID, videoModels: comfyEnabledVidModels }] : []),
+  ]
   const valid = (choice, list, field) => choice && list.some((c) => c.id === choice.channelId && c[field].includes(choice.model))
   if (!valid(s.defaultImage, imageChannels, 'models')) {
     s.defaultImage = imageChannels[0] ? { channelId: imageChannels[0].id, model: imageChannels[0].models[0] } : { channelId: '', model: '' }
@@ -225,9 +250,9 @@ export const state = reactive({
   tasks: [],
   skills: load(LS.skills, []),
   localSkills: [],
-  dramas: load(LS.dramas, []),
+  dramas: recoverRawArray(LS.dramas, 'dramas'),
   activeDramaId: load(LS.activeDrama, ''),
-  activeEpisodeId: '',
+  activeEpisodeId: load(LS.activeEpisode, ''),
   skillEditorId: '',
   studio: normalizeStudioDraft(load(LS.studio, null), initialSettings),
   ui: {
@@ -244,21 +269,42 @@ export const state = reactive({
 
 /* ------------------------------ 计算属性 ------------------------------ */
 
+export function isComfyVideoWorkflow(wf) {
+  if (!wf) return false
+  if (wf.kind === 'video') return true
+  if (wf.kind === 'image') return false
+  if (wf.mapping?.kind === 'video') return true
+  if (wf.mapping?.kind === 'image') return false
+  try {
+    return detectWorkflowKind(JSON.parse(wf.jsonText || '{}')) === 'video'
+  } catch {
+    return false
+  }
+}
+
 export const imageGroups = computed(() => {
   const groups = state.settings.channels
     .filter((c) => c.enabled !== false && Array.isArray(c.models) && c.models.length)
     .map((c) => ({ id: c.id, name: c.name, models: [...c.models] }))
   const comfy = state.settings.comfyui
   if (comfy?.enabled && Array.isArray(comfy.workflows)) {
-    const models = comfy.workflows.filter((w) => w.enabled !== false && w.name).map((w) => w.name)
+    const models = comfy.workflows.filter((w) => w.enabled !== false && w.name && !isComfyVideoWorkflow(w)).map((w) => w.name)
     if (models.length) groups.push({ id: COMFY_CHANNEL_ID, name: 'ComfyUI 本地', models })
   }
   return groups
 })
 
-export const videoGroups = computed(() => state.settings.channels
-  .filter((c) => c.enabled !== false && Array.isArray(c.videoModels) && c.videoModels.length)
-  .map((c) => ({ id: c.id, name: c.name, models: [...c.videoModels] })))
+export const videoGroups = computed(() => {
+  const groups = state.settings.channels
+    .filter((c) => c.enabled !== false && Array.isArray(c.videoModels) && c.videoModels.length)
+    .map((c) => ({ id: c.id, name: c.name, models: [...c.videoModels] }))
+  const comfy = state.settings.comfyui
+  if (comfy?.enabled && Array.isArray(comfy.workflows)) {
+    const models = comfy.workflows.filter((w) => w.enabled !== false && w.name && isComfyVideoWorkflow(w)).map((w) => w.name)
+    if (models.length) groups.push({ id: COMFY_CHANNEL_ID, name: 'ComfyUI 本地', models })
+  }
+  return groups
+})
 
 export const textGroups = computed(() => state.settings.channels
   .filter((c) => c.enabled !== false && Array.isArray(c.textModels) && c.textModels.length)
@@ -286,7 +332,7 @@ export function findChannel(id) {
       apiUrl: c.apiUrl || 'http://127.0.0.1:8188',
       apiKey: '',
       protocol: 'comfyui',
-      refLimit: 1,
+      refLimit: 9,
       enabled: c.enabled !== false,
     }
   }
@@ -305,7 +351,20 @@ export function srcOf(item) {
 const timers = {}
 function persist(key, value, delay = 250) {
   clearTimeout(timers[key])
-  timers[key] = setTimeout(() => save(key, typeof value === 'function' ? value() : value), delay)
+  const storageKey = LS[key] || key
+  timers[key] = setTimeout(() => save(storageKey, typeof value === 'function' ? value() : value), delay)
+}
+let dramaDiskTimer = null
+function syncDramasToDisk() {
+  clearTimeout(dramaDiskTimer)
+  dramaDiskTimer = setTimeout(() => {
+    if (!state.server.ok) return
+    fetch('/api/dramas', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dramas: state.dramas }),
+    }).catch(() => {})
+  }, 600)
 }
 export function persistAll(immediate = false) {
   save(LS.settings, state.settings)
@@ -319,8 +378,12 @@ export function persistAll(immediate = false) {
   save(LS.skills, state.skills)
   save(LS.dramas, state.dramas)
   save(LS.activeDrama, state.activeDramaId)
+  save(LS.activeEpisode, state.activeEpisodeId)
 }
-export function persistDramas() { persist('dramas', () => state.dramas, 300) }
+export function persistDramas() {
+  save(LS.dramas, state.dramas)
+  syncDramasToDisk()
+}
 export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
 export function persistHistory() { persist('history', () => state.history, 250) }
 export function persistGallery() { persist('gallery', () => state.gallery, 250) }
@@ -333,6 +396,7 @@ watch(() => state.history, () => persistHistory(), { deep: true })
 watch(() => state.canvases, () => persistCanvases(), { deep: true })
 watch(() => state.dramas, () => persistDramas(), { deep: true })
 watch(() => state.activeDramaId, (v) => save(LS.activeDrama, v))
+watch(() => state.activeEpisodeId, (v) => save(LS.activeEpisode, v))
 watch(() => state.templatesRecent, () => save(LS.templatesRecent, state.templatesRecent), { deep: true })
 
 /* ------------------------------ 启动与资产 ------------------------------ */
@@ -367,7 +431,28 @@ export async function initStore() {
     state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg }
   } catch { state.server = { ok: false, ffmpeg: false } }
   await refreshLocalSkills()
+  // 从磁盘备份恢复/同步短剧数据（防止浏览器缓存清理或超限丢失）
+  if (state.server.ok) {
+    try {
+      const dr = await fetch('/api/dramas')
+      if (dr.ok) {
+        const dj = await dr.json()
+        const diskDramas = Array.isArray(dj?.dramas) ? dj.dramas : []
+        if (!state.dramas.length && diskDramas.length) {
+          state.dramas = diskDramas
+          save(LS.dramas, state.dramas)
+        } else if (state.dramas.length && !diskDramas.length) {
+          syncDramasToDisk()
+        }
+      }
+    } catch {}
+  }
   if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', () => {
+      try { persistAll(true) } catch {}
+    })
+  }
   state.ready = true
 }
 
@@ -396,6 +481,7 @@ export function createDramaEpisode(drama, title = '') {
     textModel: { ...(state.settings.promptEnhance || { channelId: '', model: '' }) },
     imageModel: { ...(state.settings.defaultImage || { channelId: '', model: '' }) },
     videoModel: { ...(state.settings.defaultVideo || { channelId: '', model: '' }) },
+    autoChainSameScene: true,
     shots: [],
     exportedUrl: '',
     exportedDuration: 0,
@@ -721,7 +807,15 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
     if (lastFrame) refs.last = await refToPayload(lastFrame)
     if (references.length) refs.references = await Promise.all(references.map(refToPayload))
     onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
-    const res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
+    let res
+    if (channelId === COMFY_CHANNEL_ID) {
+      const comfy = state.settings.comfyui
+      const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
+      if (!wf) throw new Error(`未找到已启用的 ComfyUI 视频工作流「${model}」`)
+      res = await requestComfyVideo(comfy, wf, clean, { seconds, resolution, aspect }, refs)
+    } else {
+      res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
+    }
     const url = await persistRemoteVideo(res.url)
     const duration = res.duration || seconds
     const item = pushHistory({

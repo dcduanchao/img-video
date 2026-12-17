@@ -6,7 +6,7 @@ import {
   Sparkles, ChevronRight, Layers, Film, Image as ImageIcon, Wand2, ShieldCheck, Clock3, CircleDot,
   RefreshCw, ListFilter, MessageSquareText, Search, Workflow, Upload,
 } from 'lucide-vue-next'
-import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, toast, persistAll, clearAllData, uid } from '../store.js'
+import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, isComfyVideoWorkflow, toast, persistAll, clearAllData, uid } from '../store.js'
 import { proxied, authHeaders } from '../lib/api.js'
 import { classifyModelIds, extractModelIds } from '../lib/modelClassifier.js'
 import {
@@ -16,7 +16,8 @@ import {
 import { CHANNEL_PRESETS } from '../lib/presets.js'
 import {
   COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, parseWorkflowJson, extractWorkflowFields,
-  autoDetectMapping, testComfyConnection,
+  autoDetectMapping, testComfyConnection, freeComfyMemory, rebootComfy,
+  fetchComfyWorkflows, fetchComfyUserdataWorkflow,
 } from '../lib/comfyui.js'
 import ModelPicker from './ModelPicker.vue'
 
@@ -281,8 +282,122 @@ const comfyConfig = computed(() => {
   }
   return state.settings.comfyui
 })
-const comfyTest = reactive({ testing: false, ok: false, message: '' })
+const comfyTest = reactive({ testing: false, freeing: false, rebooting: false, ok: false, message: '' })
+
+async function doFreeComfy() {
+  if (comfyTest.freeing) return
+  comfyTest.freeing = true
+  try {
+    await freeComfyMemory(comfyConfig.value.apiUrl)
+    comfyTest.ok = true
+    comfyTest.message = '已卸载 ComfyUI 模型并释放显存'
+    toast('已释放 ComfyUI 显存', 'success')
+  } catch (e) {
+    comfyTest.ok = false
+    comfyTest.message = String(e.message || e)
+    toast(comfyTest.message, 'error', 4000)
+  } finally {
+    comfyTest.freeing = false
+  }
+}
+
+async function doRebootComfy() {
+  if (comfyTest.rebooting) return
+  if (!confirm('确定要重启本地 ComfyUI 吗？当前正在执行的任务会被中断。')) return
+  comfyTest.rebooting = true
+  comfyTest.ok = false
+  comfyTest.message = '正在发送重启指令…'
+  try {
+    const res = await rebootComfy(comfyConfig.value.apiUrl, (msg) => { comfyTest.message = msg })
+    comfyTest.ok = true
+    const parts = ['ComfyUI 已重启并恢复在线']
+    if (res.version) parts.push(`ComfyUI ${res.version}`)
+    if (res.device) parts.push(res.device)
+    comfyTest.message = parts.join(' · ')
+    toast('ComfyUI 重启完成', 'success')
+  } catch (e) {
+    comfyTest.ok = false
+    comfyTest.message = String(e.message || e)
+    toast(comfyTest.message, 'error', 4800)
+  } finally {
+    comfyTest.rebooting = false
+  }
+}
 const comfyFileInput = ref(null)
+const comfyPull = reactive({
+  open: false,
+  loading: false,
+  error: '',
+  historyWorkflows: [],
+  savedFiles: [],
+  importingFile: '',
+})
+
+async function openPullComfyWorkflows() {
+  comfyPull.open = true
+  comfyPull.loading = true
+  comfyPull.error = ''
+  try {
+    const res = await fetchComfyWorkflows(comfyConfig.value.apiUrl)
+    comfyPull.historyWorkflows = res.historyWorkflows
+    comfyPull.savedFiles = res.savedFiles
+  } catch (e) {
+    comfyPull.error = String(e.message || e)
+  } finally {
+    comfyPull.loading = false
+  }
+}
+
+function importPulledWorkflowDirect(item, silent = false) {
+  const list = comfyConfig.value.workflows
+  let name = item.name || 'ComfyUI 工作流'
+  const exists = list.find((w) => w.name === name)
+  if (exists) {
+    exists.jsonText = item.jsonText
+    exists.mapping = { ...item.mapping }
+    exists.enabled = true
+  } else {
+    list.push({
+      id: uid('wf'),
+      name,
+      enabled: true,
+      randomizeSeed: true,
+      jsonText: item.jsonText,
+      mapping: { ...item.mapping },
+    })
+  }
+  comfyConfig.value.enabled = true
+  persistAll()
+  if (!silent) toast(exists ? `已更新工作流「${name}」` : `已导入工作流「${name}」`, 'success')
+}
+
+function importAllPulledWorkflows() {
+  if (!comfyPull.historyWorkflows.length) return
+  for (const item of comfyPull.historyWorkflows) importPulledWorkflowDirect(item, true)
+  comfyPull.open = false
+  toast(`已一键导入 ${comfyPull.historyWorkflows.length} 个 ComfyUI 工作流`, 'success')
+}
+
+function previewPulledWorkflow(item) {
+  comfyPull.open = false
+  openAddComfyWorkflow(item.name, item.jsonText)
+}
+
+async function importSavedComfyFile(relPath) {
+  comfyPull.importingFile = relPath
+  try {
+    const res = await fetchComfyUserdataWorkflow(comfyConfig.value.apiUrl, relPath)
+    if (res.isUiFormat) {
+      toast('该文件是 ComfyUI 画布格式（非 API 格式）：请在 ComfyUI 中点一次运行，再刷新上方「最近运行」即可一键拉取！', 'info', 4800)
+      return
+    }
+    importPulledWorkflowDirect({ name: res.name, jsonText: res.jsonText, mapping: res.mapping || {} })
+  } catch (e) {
+    toast(String(e.message || e), 'error', 3600)
+  } finally {
+    comfyPull.importingFile = ''
+  }
+}
 const comfyModal = reactive({
   open: false,
   mode: 'add',
@@ -322,7 +437,13 @@ function refreshComfyModalFields(autoMap = false) {
     const obj = parseWorkflowJson(d.jsonText)
     comfyModal.parseError = ''
     comfyModal.fields = extractWorkflowFields(obj)
-    if (autoMap) d.mapping = autoDetectMapping(obj)
+    const detected = autoDetectMapping(obj)
+    if (autoMap || !d.mapping?.promptPath) {
+      d.mapping = detected
+    } else {
+      d.mapping.imagePaths = detected.imagePaths
+      d.mapping.dynamicImageSlot = detected.dynamicImageSlot
+    }
   } catch (e) {
     comfyModal.parseError = String(e.message || e)
     comfyModal.fields = []
@@ -334,10 +455,11 @@ function openAddComfyWorkflow(initialName = '', initialJson = '') {
   comfyModal.draft = {
     id: uid('wf'),
     name: initialName,
+    kind: '',
     enabled: true,
     randomizeSeed: true,
     jsonText: initialJson,
-    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '' },
+    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '', durationPath: '', framesPath: '', firstFramePath: '', lastFramePath: '' },
   }
   refreshComfyModalFields(true)
   comfyModal.open = true
@@ -348,10 +470,11 @@ function openEditComfyWorkflow(wf) {
   comfyModal.draft = {
     id: wf.id,
     name: wf.name,
+    kind: wf.kind || '',
     enabled: wf.enabled !== false,
     randomizeSeed: wf.randomizeSeed !== false,
     jsonText: wf.jsonText || '',
-    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '', ...(wf.mapping || {}) },
+    mapping: { promptPath: '', negativePromptPath: '', seedPath: '', batchSizePath: '', aspectRatioPath: '', widthPath: '', heightPath: '', imagePath: '', durationPath: '', framesPath: '', firstFramePath: '', lastFramePath: '', ...(wf.mapping || {}) },
   }
   refreshComfyModalFields(false)
   comfyModal.open = true
@@ -401,6 +524,7 @@ function saveComfyWorkflow() {
   const payload = {
     id: d.id,
     name,
+    kind: d.kind || '',
     enabled: d.enabled !== false,
     randomizeSeed: d.randomizeSeed !== false,
     jsonText: d.jsonText.trim(),
@@ -450,16 +574,48 @@ function comfyNodeCount(wf) {
   try { return Object.keys(JSON.parse(wf.jsonText || '{}')).length } catch { return 0 }
 }
 
+function enableManualDynamicSlot() {
+  const d = comfyModal.draft
+  if (!d) return
+  let firstNodeId = ''
+  try {
+    const obj = parseWorkflowJson(d.jsonText)
+    const entries = Object.entries(obj)
+    const found = entries.find(([, n]) => /conditioning|referencetovideo|edit|r2v/i.test(n?.class_type || '')) || entries[0]
+    firstNodeId = found ? found[0] : ''
+  } catch {}
+  d.mapping.dynamicImageSlot = { nodeId: firstNodeId, title: '', prefix: 'images.image_', base: 1, existingCount: 1 }
+}
+
+const comfyModalNodeList = computed(() => {
+  if (!comfyModal.draft?.jsonText) return []
+  try {
+    const obj = parseWorkflowJson(comfyModal.draft.jsonText)
+    return Object.entries(obj).map(([id, n]) => ({
+      id,
+      label: `#${id} ${n?._meta?.title || n?.class_type || '节点'}`,
+    }))
+  } catch {
+    return []
+  }
+})
+
 function comfyMapSummary(wf) {
   const m = wf.mapping || {}
   const tags = []
-  const short = (p) => (p ? `#${p.split('.')[0]}` : '')
-  if (m.promptPath) tags.push(`提示词 ${short(m.promptPath)}`)
-  if (m.seedPath) tags.push(`种子 ${short(m.seedPath)}`)
-  if (m.aspectRatioPath) tags.push(`比例 ${short(m.aspectRatioPath)}`)
-  else if (m.widthPath || m.heightPath) tags.push(`宽高 ${short(m.widthPath || m.heightPath)}`)
-  if (m.batchSizePath) tags.push(`张数 ${short(m.batchSizePath)}`)
-  if (m.imagePath) tags.push(`参考图 ${short(m.imagePath)}`)
+  const short = (p) => (p && p !== '__off__' ? `#${p.split('.')[0]}` : '')
+  if (short(m.promptPath)) tags.push(`提示词 ${short(m.promptPath)}`)
+  if (short(m.seedPath)) tags.push(`种子 ${short(m.seedPath)}`)
+  if (short(m.durationPath)) tags.push(`时长 ${short(m.durationPath)}`)
+  else if (short(m.framesPath)) tags.push(`帧数 ${short(m.framesPath)}`)
+  if (short(m.aspectRatioPath)) tags.push(`比例 ${short(m.aspectRatioPath)}`)
+  else if (short(m.widthPath || m.heightPath)) tags.push(`宽高 ${short(m.widthPath || m.heightPath)}`)
+  if (short(m.batchSizePath)) tags.push(`张数 ${short(m.batchSizePath)}`)
+  if (short(m.firstFramePath)) tags.push(`首帧 ${short(m.firstFramePath)}`)
+  if (short(m.lastFramePath)) tags.push(`尾帧 ${short(m.lastFramePath)}`)
+  if (m.dynamicImageSlot?.nodeId) tags.push(`动态多图 #${m.dynamicImageSlot.nodeId} (1~9张)`)
+  else if (Array.isArray(m.imagePaths) && m.imagePaths.length > 1) tags.push(`多图 (${m.imagePaths.length}张)`)
+  else if (short(m.imagePath)) tags.push(`参考图 ${short(m.imagePath)}`)
   return tags
 }
 
@@ -824,6 +980,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <p>配置本地 ComfyUI 服务并管理固定 API 工作流（Export API Format）；启用后可直接出现在工作台模型选择器「ComfyUI 本地」分组中。</p>
             </div>
             <div class="comfy-head-actions">
+              <button class="btn" @click="openPullComfyWorkflows"><RefreshCw :size="14" /> 拉取 ComfyUI 工作流</button>
               <button class="btn" @click="triggerImportComfyJson"><Upload :size="14" /> 导入 JSON</button>
               <button class="btn btn-dark" @click="openAddComfyWorkflow()"><Plus :size="15" /> 添加工作流</button>
             </div>
@@ -841,10 +998,20 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                   <span class="toggle-ui"></span>
                   <span>{{ comfyConfig.enabled ? '已启用（显示在模型列表）' : '已停用' }}</span>
                 </label>
-                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.testing" @click="doTestComfy">
+                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.testing || comfyTest.rebooting" @click="doTestComfy">
                   <Loader2 v-if="comfyTest.testing" :size="14" class="spin" />
                   <Globe v-else :size="14" />
                   测试连接
+                </button>
+                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.freeing || comfyTest.rebooting" title="卸载已加载模型并清理显存缓存" @click="doFreeComfy">
+                  <Loader2 v-if="comfyTest.freeing" :size="14" class="spin" />
+                  <Sparkles v-else :size="14" />
+                  释放显存
+                </button>
+                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.rebooting" title="通过 ComfyUI-Manager 重启本地 ComfyUI 服务" @click="doRebootComfy">
+                  <Loader2 v-if="comfyTest.rebooting" :size="14" class="spin" />
+                  <RotateCcw v-else :size="14" />
+                  {{ comfyTest.rebooting ? '重启中…' : '重启 ComfyUI' }}
                 </button>
               </div>
             </div>
@@ -862,6 +1029,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <div class="sp-card-title">
                   <h3>{{ wf.name }}</h3>
                   <div class="sp-badges">
+                    <span class="badge" :class="isComfyVideoWorkflow(wf) ? 'badge-accent' : ''">{{ isComfyVideoWorkflow(wf) ? '视频' : '图片' }}</span>
                     <span class="badge">{{ comfyNodeCount(wf) }} 节点</span>
                     <span v-if="state.settings.defaultImage.channelId === COMFY_CHANNEL_ID && state.settings.defaultImage.model === wf.name" class="badge badge-accent"><Star :size="10" fill="currentColor" /> 默认生图</span>
                     <span v-if="wf.enabled === false" class="badge badge-red">已停用</span>
@@ -1064,6 +1232,88 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
       </div>
     </Transition>
 
+    <!-- 从 ComfyUI 直接拉取工作流弹窗 -->
+    <Transition name="fade">
+      <div v-if="comfyPull.open" class="modal-scrim" @click.self="comfyPull.open = false">
+        <div class="channel-modal comfy-modal" role="dialog" aria-label="从本地 ComfyUI 拉取工作流">
+          <div class="modal-head">
+            <div>
+              <h3>从本地 ComfyUI 拉取工作流</h3>
+              <p>直接读取 <code>{{ comfyConfig.apiUrl }}</code> 最近运行过的标准 API 工作流，自动识别提示词与单图/多图槽位，一键导入。</p>
+            </div>
+            <button class="icon-btn" @click="comfyPull.open = false"><X :size="18" /></button>
+          </div>
+          <div class="modal-body" style="max-height: 62vh; overflow-y: auto">
+            <div v-if="comfyPull.loading" class="test-result" style="display: flex; align-items: center; gap: 8px">
+              <Loader2 :size="15" class="spin" /> 正在从 {{ comfyConfig.apiUrl }} 拉取工作流列表…
+            </div>
+            <div v-else-if="comfyPull.error" class="test-result">{{ comfyPull.error }}</div>
+            <template v-else>
+              <div class="comfy-list-head" style="margin-top: 0">
+                <h3>最近运行的工作流（API 格式 · 可直接导入）<span class="badge">{{ comfyPull.historyWorkflows.length }}</span></h3>
+                <button class="tiny-link" @click="openPullComfyWorkflows">刷新列表</button>
+              </div>
+              <div v-if="!comfyPull.historyWorkflows.length" class="test-result">
+                ComfyUI 历史记录为空：请先在 ComfyUI 网页里运行一次你想接入的工作流，再点「刷新列表」即可直接拉取。
+              </div>
+              <div v-else style="display: flex; flex-direction: column; gap: 9px; margin-bottom: 16px">
+                <div v-for="item in comfyPull.historyWorkflows" :key="item.promptId" class="sp-card" style="padding: 12px">
+                  <div class="sp-card-head" style="margin-bottom: 6px">
+                    <div class="sp-card-title">
+                      <h3>{{ item.name }}</h3>
+                      <div class="sp-badges">
+                        <span class="badge" :class="item.mapping?.kind === 'video' ? 'badge-accent' : ''">{{ item.mapping?.kind === 'video' ? '视频' : '图片' }}</span>
+                        <span class="badge">{{ item.nodeCount }} 节点</span>
+                        <span v-if="item.mapping?.dynamicImageSlot" class="badge badge-accent">动态多图 #{{ item.mapping.dynamicImageSlot.nodeId }} (1~9张)</span>
+                        <span v-else-if="item.mapping?.imagePaths?.length > 1" class="badge">多图 ({{ item.mapping.imagePaths.length }}张)</span>
+                        <span v-else-if="item.mapping?.imagePath" class="badge">单图</span>
+                      </div>
+                    </div>
+                    <div style="display: flex; gap: 6px; flex-shrink: 0">
+                      <button class="btn btn-sm" @click="previewPulledWorkflow(item)">编辑导入</button>
+                      <button class="btn btn-dark btn-sm" @click="importPulledWorkflowDirect(item)"><Check :size="13" /> 一键导入</button>
+                    </div>
+                  </div>
+                  <div v-if="item.samplePrompt" class="muted small" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    上次提示词：{{ item.samplePrompt }}
+                  </div>
+                </div>
+              </div>
+
+              <template v-if="comfyPull.savedFiles.length">
+                <div class="comfy-list-head">
+                  <h3>ComfyUI 已保存文件（user/default/workflows）<span class="badge">{{ comfyPull.savedFiles.length }}</span></h3>
+                </div>
+                <div style="display: flex; flex-wrap: wrap; gap: 7px">
+                  <button
+                    v-for="f in comfyPull.savedFiles"
+                    :key="f"
+                    class="btn btn-sm"
+                    :disabled="comfyPull.importingFile === f"
+                    @click="importSavedComfyFile(f)"
+                  >
+                    <Loader2 v-if="comfyPull.importingFile === f" :size="12" class="spin" />
+                    <Download v-else :size="12" />
+                    {{ f }}
+                  </button>
+                </div>
+                <p class="muted small" style="margin-top: 8px">注：ComfyUI 默认保存的是画布格式 JSON，如提示非 API 格式，在 ComfyUI 里点一次运行后刷新上方「最近运行」即可一键拉取。</p>
+              </template>
+            </template>
+          </div>
+          <div class="modal-foot">
+            <span class="muted small">同名工作流导入时会自动更新配置，不会重复</span>
+            <div>
+              <button class="btn" @click="comfyPull.open = false">关闭</button>
+              <button v-if="comfyPull.historyWorkflows.length" class="btn btn-dark" @click="importAllPulledWorkflows">
+                <Check :size="14" /> 一键导入全部 ({{ comfyPull.historyWorkflows.length }})
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
     <!-- 添加/编辑 ComfyUI 工作流弹窗 -->
     <Transition name="fade">
       <div v-if="comfyModal.open" class="modal-scrim" @click.self="comfyModal.open = false">
@@ -1087,7 +1337,15 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               </div>
             </div>
 
-            <div class="comfy-json-bar">
+              <div class="form-row">
+                <label>工作流用途</label>
+                <select v-model="comfyModal.draft.kind" class="select">
+                  <option value="">自动识别（当前：{{ comfyModal.draft.mapping?.kind === 'video' ? '视频生成' : '图像生成' }}）</option>
+                  <option value="image">图像生成（显示在图片模型列表）</option>
+                  <option value="video">视频生成（显示在视频模型列表）</option>
+                </select>
+              </div>
+              <div class="comfy-json-bar">
               <label>工作流 JSON（API Format）</label>
               <div class="comfy-json-btns">
                 <button class="btn btn-sm" @click="triggerImportComfyJson"><Upload :size="12" /> 导入 .json 文件</button>
@@ -1154,10 +1412,74 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 <div class="form-row">
                   <label>参考图（LoadImage，图生图）</label>
                   <select v-model="comfyModal.draft.mapping.imagePath" class="select">
-                    <option value="">无参考图节点</option>
+                    <option value="">自动识别</option>
+                    <option value="__off__">禁用（不自动替换）</option>
                     <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
                   </select>
                 </div>
+                <div class="form-row">
+                  <label>负向提示词（negative_prompt）</label>
+                  <select v-model="comfyModal.draft.mapping.negativePromptPath" class="select">
+                    <option value="">自动识别 / 无</option>
+                    <option value="__off__">禁用（不自动替换）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>视频时长（秒 / duration）</label>
+                  <select v-model="comfyModal.draft.mapping.durationPath" class="select">
+                    <option value="">自动识别 / 无</option>
+                    <option value="__off__">禁用（不自动替换）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>视频帧数（length / frames）</label>
+                  <select v-model="comfyModal.draft.mapping.framesPath" class="select">
+                    <option value="">自动识别 / 无</option>
+                    <option value="__off__">禁用（不自动替换）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>首帧图（first_frame，视频）</label>
+                  <select v-model="comfyModal.draft.mapping.firstFramePath" class="select">
+                    <option value="">自动识别 / 无</option>
+                    <option value="__off__">禁用（不自动替换）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>尾帧图（last_frame，视频）</label>
+                  <select v-model="comfyModal.draft.mapping.lastFramePath" class="select">
+                    <option value="">自动识别 / 无</option>
+                    <option value="__off__">禁用（不自动替换）</option>
+                    <option v-for="f in comfyModal.fields" :key="f.path" :value="f.path">{{ f.label }}</option>
+                  </select>
+                </div>
+              </div>
+              <div v-if="comfyModal.draft.mapping.dynamicImageSlot" class="test-result" style="margin-top: 8px; background: rgba(34, 197, 94, .08); border-color: rgba(34, 197, 94, .3); color: #166534; display: flex; flex-direction: column; gap: 8px">
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                  <span>动态多图自动扩缩已启用（传 1~9 张参考图时自动增删 <code>LoadImage</code> 与连线）：</span>
+                  <button type="button" class="tiny-link" @click="comfyModal.draft.mapping.dynamicImageSlot = false">关闭动态扩缩</button>
+                </div>
+                <div style="display: grid; grid-template-columns: 1.4fr 1.2fr 0.7fr; gap: 8px">
+                  <select v-model="comfyModal.draft.mapping.dynamicImageSlot.nodeId" class="select" title="接收多图的节点">
+                    <option v-for="nd in comfyModalNodeList" :key="nd.id" :value="nd.id">{{ nd.label }}</option>
+                  </select>
+                  <input v-model="comfyModal.draft.mapping.dynamicImageSlot.prefix" class="input mono" placeholder="前缀如 images.image_" title="输入槽位前缀" />
+                  <select v-model.number="comfyModal.draft.mapping.dynamicImageSlot.base" class="select" title="起始编号">
+                    <option :value="1">从 1 开始</option>
+                    <option :value="0">从 0 开始</option>
+                  </select>
+                </div>
+              </div>
+              <div v-else-if="comfyModal.draft.mapping.imagePaths?.length > 1" class="test-result" style="margin-top: 8px; background: rgba(59, 130, 246, .08); border-color: rgba(59, 130, 246, .28); color: #1d4ed8; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap">
+                <span>已自动识别多图工作流：共 {{ comfyModal.draft.mapping.imagePaths.length }} 个 LoadImage 节点（{{ comfyModal.draft.mapping.imagePaths.map((p) => '#' + p.split('.')[0]).join('、') }}），将按顺序自动注入多张参考图。</span>
+                <button type="button" class="tiny-link" @click="enableManualDynamicSlot">改为动态扩缩</button>
+              </div>
+              <div v-else style="margin-top: 8px; display: flex; justify-content: flex-end">
+                <button type="button" class="tiny-link" @click="enableManualDynamicSlot">+ 若工作流只有 1 张图但节点支持多图，点此手动开启自动扩缩</button>
               </div>
             </div>
           </div>

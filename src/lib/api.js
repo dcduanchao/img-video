@@ -325,15 +325,34 @@ export async function requestVideo(channel, model, prompt, opts = {}, refs = {})
 
 /* ------------------------------ 提示词增强 ------------------------------ */
 
-export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 1600 } = {}) {
+export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false } = {}) {
   const api = base(channel)
-  const r = await proxied(`${api}/chat/completions`, {
-    method: 'POST', headers: { ...authHeaders(channel), 'Content-Type': 'application/json' },
-    body: { model, messages, temperature, max_tokens: maxTokens },
+  const headers = { ...authHeaders(channel), 'Content-Type': 'application/json' }
+  const makeBody = (limit) => {
+    const b = { model, messages, temperature }
+    if (limit && limit > 0) b.max_tokens = limit
+    return b
+  }
+  let r = await proxied(`${api}/chat/completions`, {
+    method: 'POST', headers, body: makeBody(omitMaxTokens ? 0 : maxTokens),
   })
+  // 若上游中转站因 max_tokens 超出模型上限报 400，自动去掉 max_tokens 重试一次
+  if (!r.ok && r.status === 400 && !omitMaxTokens && /max_tokens|max_completion_tokens|context|range|too large/i.test(errorText(r))) {
+    r = await proxied(`${api}/chat/completions`, {
+      method: 'POST', headers, body: makeBody(0),
+    })
+  }
   if (!r.ok) throw new Error(errorText(r))
-  const text = r.json?.choices?.[0]?.message?.content
-  if (!text) throw new Error('对话模型未返回内容')
+  const choice = r.json?.choices?.[0]
+  const text = choice?.message?.content
+  const finishReason = choice?.finish_reason || ''
+  const reasoningTokens = Number(r.json?.usage?.completion_tokens_details?.reasoning_tokens || 0)
+  if (!text) {
+    if (finishReason === 'length' && reasoningTokens > 0) {
+      throw new Error(`模型思考过程已耗尽全部输出额度（reasoning_tokens=${reasoningTokens}），未输出正文。请换用非思考模型或缩短输入文本。`)
+    }
+    throw new Error('对话模型未返回内容')
+  }
   return typeof text === 'string' ? text : JSON.stringify(text)
 }
 

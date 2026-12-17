@@ -28,6 +28,9 @@ export function parseLlmJson(raw) {
   if (firstArr >= 0 && lastArr > firstArr) {
     try { return JSON.parse(candidate.slice(firstArr, lastArr + 1)) } catch {}
   }
+  if (/^```json/i.test(text) && !text.trim().endsWith('```')) {
+    throw new Error('模型输出被截断（JSON 未闭合），常见原因是思考模型消耗了过多 reasoning tokens。请重试，或换用非思考模型 / 缩短单集剧本。')
+  }
   throw new Error('模型输出不是合法 JSON，请重试或检查当前 Skill 指令')
 }
 
@@ -107,7 +110,7 @@ export async function runDramaRewrite({ channel, model, sourceText, skillBody, s
   const text = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请按规范改写以下原始内容：\n\n${clean}` },
-  ], { temperature: 0.7, maxTokens: 4096 })
+  ], { temperature: 0.7, maxTokens: 12288 })
   return String(text || '').trim()
 }
 
@@ -128,7 +131,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
   const raw = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${clean}` },
-  ], { temperature: 0.3, maxTokens: 4096 })
+  ], { temperature: 0.3, maxTokens: 12288 })
 
   const parsed = parseLlmJson(raw)
   const normalize = (arr, type) => (Array.isArray(arr) ? arr : [])
@@ -166,7 +169,7 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
   const raw = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请将以下剧本拆解为连续可拍摄的分镜 JSON：\n\n${clean}` },
-  ], { temperature: 0.4, maxTokens: 4096 })
+  ], { temperature: 0.4, maxTokens: 16384 })
 
   const parsed = parseLlmJson(raw)
   const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.shots) ? parsed.shots : [])
@@ -215,7 +218,7 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
   const out = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: user },
-  ], { temperature: 0.5, maxTokens: 1200 })
+  ], { temperature: 0.5, maxTokens: 4096 })
   return String(out || '').trim()
 }
 
@@ -242,7 +245,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   let prompt = String(shot.videoPrompt || shot.description || '').trim()
   const modelLower = String(videoModel || '').toLowerCase()
   const isGrok = /grok/.test(modelLower)
-  const isMinimax = /minimax|hailuo|h3/.test(modelLower)
+  const isMinimax = /minimax|hailuo|h3|tela|ref2va|fl2va/.test(modelLower)
 
   if (linkedAssets.length && (isGrok || isMinimax)) {
     linkedAssets.forEach((a, i) => {

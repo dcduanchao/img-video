@@ -80,6 +80,9 @@ const active = (name) => state.view === name
         <button :class="{ active: active('canvas') }" title="无限画布" @click="go('canvas')">
           <Workflow :size="16" /><span v-if="!collapsed">无限画布</span><span v-if="!collapsed" class="count-pill">{{ state.canvases.length }}</span>
         </button>
+        <button :class="{ active: active('canvas2') }" title="无限画布 2（自由设计板 · LeaferJS）" @click="go('canvas2')">
+          <LayoutGrid :size="16" /><span v-if="!collapsed">无限画布 2</span><span v-if="!collapsed" class="mini-badge">自由</span>
+        </button>
         <button :class="{ active: active('gallery') }" title="素材库" @click="go('gallery')">
           <Images :size="16" /><span v-if="!collapsed">素材库</span><span v-if="!collapsed" class="count-pill">{{ state.gallery.length }}</span>
         </button>

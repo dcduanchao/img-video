@@ -1,7 +1,7 @@
 <script setup>
 import {
   Menu, LibraryBig, Keyboard, Sparkles, Images, Workflow, ShoppingBag, Shirt, Presentation, Flame,
-  Search, Sun, Moon, PanelLeftClose, PanelLeftOpen, Settings, Film,
+  Search, Sun, Moon, PanelLeftClose, PanelLeftOpen, Settings, Film, LayoutGrid,
 } from 'lucide-vue-next'
 import { state, toggleTheme, toggleSidebar } from '../store.js'
 
@@ -10,6 +10,7 @@ const items = [
   { id: 'drama', label: '短剧工坊', icon: Film, badge: 'New' },
   { id: 'gallery', label: '素材库', icon: Images },
   { id: 'canvas', label: '无限画布', icon: Workflow },
+  { id: 'canvas2', label: '无限画布 2', icon: LayoutGrid, badge: 'New' },
   { id: 'ecommerce', label: '电商模式', icon: ShoppingBag, badge: 'Beta' },
   { id: 'outfit', label: '服饰穿戴', icon: Shirt },
   { id: 'ppt', label: '图片转 PPT', icon: Presentation },
