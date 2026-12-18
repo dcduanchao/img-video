@@ -12,15 +12,18 @@ import SettingsView from './components/SettingsView.vue'
 import PptView from './components/PptView.vue'
 import SuiteView from './components/SuiteView.vue'
 import SkillsView from './components/SkillsView.vue'
+import DramaView from './components/DramaView.vue'
 import UsageView from './components/UsageView.vue'
 import TemplateDrawer from './components/TemplateDrawer.vue'
+import OutfitGalleryPicker from './components/OutfitGalleryPicker.vue'
 import Lightbox from './components/Lightbox.vue'
 import ToastHost from './components/ToastHost.vue'
 import ShortcutHelp from './components/ShortcutHelp.vue'
 import CommandPalette from './components/CommandPalette.vue'
+import LoginGate from './components/LoginGate.vue'
 
 const views = {
-  studio: StudioView, gallery: GalleryView, canvas: CanvasView, ecommerce: EcommerceView, outfit: OutfitView,
+  studio: StudioView, gallery: GalleryView, canvas: CanvasView, drama: DramaView, ecommerce: EcommerceView, outfit: OutfitView,
   settings: SettingsView, ppt: PptView, suite: SuiteView, skills: SkillsView, usage: UsageView,
 }
 const currentView = computed(() => views[state.view] || StudioView)
@@ -51,7 +54,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="app-shell">
+  <LoginGate v-if="state.auth.required && !state.auth.authenticated && state.ready" />
+  <div v-else class="app-shell">
     <div v-if="state.mobileSidebar" class="mobile-scrim" @click="state.mobileSidebar = false"></div>
     <AppSidebar />
     <div class="main-shell">
@@ -77,6 +81,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
       </main>
     </div>
     <TemplateDrawer v-if="state.ui.templateDrawer" />
+    <OutfitGalleryPicker v-if="state.ui.outfitPicker" />
     <Lightbox v-if="state.ui.lightbox" />
     <ShortcutHelp v-if="state.ui.shortcutHelp" />
     <CommandPalette v-if="state.ui.commandOpen" />

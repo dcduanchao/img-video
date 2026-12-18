@@ -1,0 +1,28 @@
+services:
+  wanxiang-studio:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wanxiang-studio:latest
+    container_name: wanxiang-studio
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8787
+      - TZ=${TZ:-Asia/Shanghai}
+      - STORAGE_DIR=/app/storage
+      - SKILLS_DIR=/app/skills
+      - DB_PATH=/app/storage/wanxiang.db
+      - ACCESS_TOKEN=${ACCESS_TOKEN:-}
+      - SESSION_TTL_DAYS=${SESSION_TTL_DAYS:-30}
+      - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+    volumes:
+      # 持久化 SQLite 数据库 (wanxiang.db) 与所有上传/生成的图片、视频
+      - ./data/storage:/app/storage
+      # 持久化可编辑 SKILL.md 技能目录（首次启动自动补齐内置技能）
+      - ./data/skills:/app/skills
+    extra_hosts:
+      # 方便 Linux 容器通过 http://host.docker.internal:8188 访问宿主机 ComfyUI / 本地网关
+      - "host.docker.internal:host-gateway"

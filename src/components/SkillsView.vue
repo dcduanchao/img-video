@@ -1,13 +1,18 @@
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   Wand2, Sparkles, Image as ImageIcon, FileText, Presentation, Clapperboard, Layers, Plus, Play,
   Loader2, Copy, Check, X, Upload, Link2, Trash2, Puzzle, Globe, Box, ArrowUpRight, RefreshCw,
-  Lightbulb, Zap, ShieldCheck, ChevronRight, Download, Star, Clock3, Settings2,
+  Lightbulb, Zap, ShieldCheck, ChevronRight, Download, Star, Clock3, Settings2, Edit3, Save, Film,
 } from 'lucide-vue-next'
 import {
   state, uid, toast, enhancePromptText, importImageFiles, srcOf, registerAsset, nowIso,
+  refreshLocalSkills, textGroups, resolveChoice, findChannel,
 } from '../store.js'
+import { chatCompletion } from '../lib/api.js'
+import {
+  SKILL_STAGES, stageLabelOf, stageToneOf, saveLocalSkill, deleteLocalSkill, importRemoteSkill,
+} from '../lib/dramaSkills.js'
 import { templatePrompts } from '../lib/skillPrompts.js'
 
 const skills = [
@@ -32,7 +37,123 @@ const installing = ref(false)
 const copied = ref(false)
 
 const installed = computed(() => state.skills || [])
+const localSkills = computed(() => state.localSkills || [])
 const currentSkill = computed(() => skills.find((s) => s.id === active.value) || null)
+
+/* ------------------------------ 本地 SKILL.md 编辑与试运行 ------------------------------ */
+const editingSkill = ref(null)
+const savingSkill = ref(false)
+const testingSkill = ref(null)
+const testInput = ref('')
+const testOutput = ref('')
+const testRunning = ref(false)
+
+function openLocalSkillEditor(skill = null) {
+  if (skill) {
+    editingSkill.value = {
+      isNew: false,
+      id: skill.id,
+      name: skill.name,
+      stage: skill.stage || 'custom',
+      category: skill.category || 'drama',
+      description: skill.description || '',
+      tags: (skill.tags || []).join(', '),
+      builtin: !!skill.builtin,
+      body: skill.body || '',
+    }
+  } else {
+    editingSkill.value = {
+      isNew: true,
+      id: '',
+      name: '',
+      stage: 'rewrite',
+      category: 'drama',
+      description: '',
+      tags: '短剧, 自定义',
+      builtin: false,
+      body: '# 角色与目标\n请在这里编写你的 SKILL.md 指令内容…\n',
+    }
+  }
+}
+
+async function saveEditingSkill() {
+  const ed = editingSkill.value
+  if (!ed || savingSkill.value) return
+  const id = String(ed.id || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-')
+  if (!id) { toast('请填写英文技能 ID（如 my-rewrite-skill）', 'error'); return }
+  if (!ed.body.trim()) { toast('SKILL.md 正文不能为空', 'error'); return }
+  savingSkill.value = true
+  try {
+    await saveLocalSkill(id, {
+      name: ed.name.trim() || id,
+      stage: ed.stage || 'custom',
+      category: ed.category || 'drama',
+      description: ed.description.trim(),
+      tags: ed.tags,
+      builtin: ed.builtin,
+      body: ed.body,
+    })
+    await refreshLocalSkills()
+    editingSkill.value = null
+    toast(`已保存到 skills/${id}/SKILL.md`, 'success')
+  } catch (err) {
+    toast('保存失败：' + (err.message || err), 'error', 4000)
+  } finally {
+    savingSkill.value = false
+  }
+}
+
+async function removeLocalSkillItem(skill) {
+  if (!confirm(`确定删除本地技能「${skill.name}」（skills/${skill.id}/SKILL.md）？`)) return
+  try {
+    await deleteLocalSkill(skill.id)
+    await refreshLocalSkills()
+    toast('已删除本地技能', 'info', 1500)
+  } catch (err) {
+    toast('删除失败：' + (err.message || err), 'error')
+  }
+}
+
+function openTestLocalSkill(skill) {
+  testingSkill.value = skill
+  testInput.value = ''
+  testOutput.value = ''
+}
+async function runTestLocalSkill() {
+  if (!testingSkill.value || testRunning.value) return
+  if (!testInput.value.trim()) { toast('请先输入测试文本', 'info'); return }
+  const choice = resolveChoice(textGroups.value, state.settings.promptEnhance)
+  const channel = findChannel(choice.channelId)
+  if (!channel || !choice.model) { toast('请先在设置中配置至少一个文本模型', 'error'); return }
+  testRunning.value = true
+  testOutput.value = ''
+  try {
+    const res = await chatCompletion(channel, choice.model, [
+      { role: 'system', content: testingSkill.value.body || '' },
+      { role: 'user', content: testInput.value.trim() },
+    ], { temperature: 0.6, maxTokens: 2048 })
+    testOutput.value = String(res || '').trim()
+  } catch (err) {
+    toast('试运行失败：' + (err.message || err), 'error', 4000)
+  } finally {
+    testRunning.value = false
+  }
+}
+
+onMounted(async () => {
+  await refreshLocalSkills()
+  if (state.skillEditorId) {
+    const target = state.localSkills.find((s) => s.id === state.skillEditorId)
+    state.skillEditorId = ''
+    if (target) openLocalSkillEditor(target)
+  }
+})
+watch(() => state.skillEditorId, (id) => {
+  if (!id) return
+  const target = state.localSkills.find((s) => s.id === id)
+  state.skillEditorId = ''
+  if (target) openLocalSkillEditor(target)
+})
 
 function openSkill(s) {
   if (s.action && s.id === 'ppt') { state.view = 'ppt'; toast('已打开图片转 PPT 工具', 'info', 1400); return }
@@ -120,12 +241,25 @@ async function installSkill() {
   if (!url) { toast('请粘贴技能仓库、压缩包或 SKILL.md 地址', 'info'); return }
   if (!/^https?:\/\//.test(url) && !/^[\w.-]+\/[\w.-]+/.test(url)) { toast('请输入有效的仓库地址或 SKILL.md 链接', 'error'); return }
   installing.value = true
-  await new Promise((r) => setTimeout(r, 650))
-  const name = url.split('/').filter(Boolean).pop()?.replace(/\.(zip|git)$/i, '').replace(/SKILL\.md$/i, '') || '自定义技能'
-  const id = uid('skill')
-  state.skills.push({ id, name, url, source: '外部链接', installedAt: nowIso(), status: '已登记', note: '浏览器版仅保存技能条目，真正的文件读写与命令执行需要本地宿主运行时。' })
-  installing.value = false; customUrl.value = ''
-  toast(`技能「${name}」已加入技能库`, 'success')
+  try {
+    if (state.server.ok && /^https?:\/\//.test(url) && /\.md(\?.*)?$/i.test(url)) {
+      const skill = await importRemoteSkill(url)
+      await refreshLocalSkills()
+      customUrl.value = ''
+      toast(`已导入为本地技能：skills/${skill.id}/SKILL.md`, 'success')
+      return
+    }
+    await new Promise((r) => setTimeout(r, 450))
+    const name = url.split('/').filter(Boolean).pop()?.replace(/\.(zip|git)$/i, '').replace(/SKILL\.md$/i, '') || '自定义技能'
+    const id = uid('skill')
+    state.skills.push({ id, name, url, source: '外部链接', installedAt: nowIso(), status: '已登记', note: '提示：粘贴 raw SKILL.md 或 GitHub SKILL.md 文件链接可直接下载到本地 skills/ 目录生效。' })
+    customUrl.value = ''
+    toast(`技能「${name}」已加入技能库`, 'success')
+  } catch (err) {
+    toast('导入技能失败：' + (err.message || err), 'error', 4000)
+  } finally {
+    installing.value = false
+  }
 }
 function removeSkill(id) { state.skills = state.skills.filter((s) => s.id !== id); toast('已移除技能', 'info', 1300) }
 function runsOf(id) { return skillRuns[id] || 0 }
@@ -138,10 +272,42 @@ function runsOf(id) { return skillRuns[id] || 0 }
         <h1 class="page-title">技能工坊</h1>
         <p class="page-sub">把重复的创作动作变成一句话就能调用的技能。内置轻量技能直接调用本地规则或对话模型；重任务技能可在本机宿主环境中运行。</p>
       </div>
-      <div class="skills-stats"><div><span>内置技能</span><strong>{{ skills.length }}</strong></div><div><span>已登记外部技能</span><strong>{{ installed.length }}</strong></div><div><span>本机服务</span><strong class="ok">{{ state.server.ok ? '在线' : '离线' }}</strong></div></div>
+      <div class="skills-stats"><div><span>本地 SKILL.md</span><strong>{{ localSkills.length }}</strong></div><div><span>内置工具</span><strong>{{ skills.length }}</strong></div><div><span>本机服务</span><strong class="ok">{{ state.server.ok ? '在线' : '离线' }}</strong></div></div>
     </div>
 
     <div class="skills-body">
+      <!-- 新增：本地 SKILL.md 短剧与自定义技能库 -->
+      <section style="margin-bottom: 24px">
+        <div class="skills-sec-head">
+          <h2><Film :size="16" /> 短剧流水线 SKILL.md 技能库 <span class="count">{{ localSkills.length }}</span></h2>
+          <span>直接读写本机 <code>skills/*/SKILL.md</code>，修改后在「短剧工坊」立即生效</span>
+          <div style="margin-left: auto; display: flex; gap: 6px">
+            <button class="btn btn-sm" @click="state.view = 'drama'"><Film :size="13" /> 去短剧工坊</button>
+            <button class="btn btn-dark btn-sm" @click="openLocalSkillEditor(null)"><Plus :size="13" /> 新建 SKILL.md</button>
+          </div>
+        </div>
+        <div class="skill-grid">
+          <article v-for="s in localSkills" :key="s.id" class="skill-card">
+            <div class="skill-top">
+              <div class="skill-icon" :class="stageToneOf(s.stage)"><FileText :size="20" /></div>
+              <div class="skill-badges">
+                <span class="badge badge-accent">{{ stageLabelOf(s.stage) }}</span>
+              </div>
+            </div>
+            <h3>{{ s.name }}</h3>
+            <p>{{ s.description || s.filePath }}</p>
+            <div class="skill-foot">
+              <span class="skill-meta">{{ s.filePath }}</span>
+              <div style="display: flex; gap: 5px">
+                <button class="btn btn-xs" title="编辑 SKILL.md" @click="openLocalSkillEditor(s)"><Edit3 :size="12" /> 编辑</button>
+                <button class="skill-run" @click="openTestLocalSkill(s)">试跑 <ChevronRight :size="12" /></button>
+                <button v-if="!s.builtin" class="icon-btn" title="删除" @click="removeLocalSkillItem(s)"><Trash2 :size="13" /></button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <section>
         <div class="skills-sec-head"><h2><Sparkles :size="16" /> 内置技能</h2><span>所有技能都可以在画布的文本、图片或文件节点上使用</span></div>
         <div class="skill-grid">
@@ -212,6 +378,99 @@ function runsOf(id) { return skillRuns[id] || 0 }
             </div>
           </div>
           <div class="sm-foot"><span class="muted small">{{ currentSkill.id === 'polish' ? '提示词增强未配置时自动使用本地润色' : '全部处理在本地浏览器完成' }}</span><div><button class="btn" @click="closeModal">关闭</button><button class="btn btn-dark" :disabled="running" @click="run"><Loader2 v-if="running" :size="14" class="spin" /><Play v-else :size="13" fill="currentColor" /> {{ running ? '运行中…' : (output ? '重新运行' : '运行技能') }}</button><button v-if="output && ['polish','storyboard'].includes(currentSkill.id)" class="btn btn-accent" @click="useOutputInStudio"><Sparkles :size="13" /> 带去生图</button></div></div>
+        </div>
+      </div>
+    </Transition>
+    <!-- 编辑本地 SKILL.md 弹窗 -->
+    <Transition name="fade">
+      <div v-if="editingSkill" class="skill-modal-layer" @click.self="editingSkill = null">
+        <div class="skill-modal" style="width: min(820px, 100%)">
+          <div class="sm-head">
+            <div class="sm-title">
+              <div class="skill-icon orange"><Edit3 :size="20" /></div>
+              <div>
+                <h3>{{ editingSkill.isNew ? '新建本地 SKILL.md' : `编辑技能 · ${editingSkill.id}` }}</h3>
+                <p>保存后将直接写入 <code>skills/{{ editingSkill.id || '<id>' }}/SKILL.md</code>，短剧工坊立即生效</p>
+              </div>
+            </div>
+            <button class="icon-btn" @click="editingSkill = null"><X :size="18" /></button>
+          </div>
+          <div class="sm-body">
+            <div style="display: grid; grid-template-columns: 1fr 1.2fr 1fr; gap: 10px">
+              <div class="form-row">
+                <label>技能 ID（英文目录名）</label>
+                <input v-model="editingSkill.id" class="input" :disabled="!editingSkill.isNew" placeholder="例如：drama-custom-rewrite" />
+              </div>
+              <div class="form-row">
+                <label>技能名称</label>
+                <input v-model="editingSkill.name" class="input" placeholder="例如：短剧改写 · 悬疑快节奏" />
+              </div>
+              <div class="form-row">
+                <label>挂载阶段</label>
+                <select v-model="editingSkill.stage" class="input">
+                  <option v-for="st in SKILL_STAGES" :key="st.id" :value="st.id">{{ st.label }}</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <label>简介</label>
+              <input v-model="editingSkill.description" class="input" placeholder="一句话说明该技能的用途和输出格式" />
+            </div>
+            <div class="form-row">
+              <label>SKILL.md 提示词正文（Markdown）</label>
+              <textarea v-model="editingSkill.body" class="textarea" rows="13" style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.6"></textarea>
+            </div>
+          </div>
+          <div class="sm-foot">
+            <span class="muted small">支持完整 Markdown 格式，调用文本模型时将作为 System Prompt 注入</span>
+            <div>
+              <button class="btn" @click="editingSkill = null">取消</button>
+              <button class="btn btn-dark" :disabled="savingSkill" @click="saveEditingSkill">
+                <Loader2 v-if="savingSkill" :size="13" class="spin" />
+                <Save v-else :size="13" />
+                保存 SKILL.md
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 试运行本地 SKILL.md 弹窗 -->
+    <Transition name="fade">
+      <div v-if="testingSkill" class="skill-modal-layer" @click.self="testingSkill = null">
+        <div class="skill-modal">
+          <div class="sm-head">
+            <div class="sm-title">
+              <div class="skill-icon" :class="stageToneOf(testingSkill.stage)"><Play :size="18" /></div>
+              <div>
+                <h3>试运行 · {{ testingSkill.name }}</h3>
+                <p>{{ testingSkill.description }}</p>
+              </div>
+            </div>
+            <button class="icon-btn" @click="testingSkill = null"><X :size="18" /></button>
+          </div>
+          <div class="sm-body">
+            <div class="form-row">
+              <label>输入测试素材</label>
+              <textarea v-model="testInput" class="textarea" rows="5" placeholder="粘贴一段小说原文、剧本或镜头描述进行测试…"></textarea>
+            </div>
+            <div v-if="testOutput" class="sm-output">
+              <div class="sm-out-head"><span><Sparkles :size="13" /> 模型输出</span></div>
+              <pre>{{ testOutput }}</pre>
+            </div>
+          </div>
+          <div class="sm-foot">
+            <span class="muted small">使用「设置 → 提示词增强」里配置的默认文本模型运行</span>
+            <div>
+              <button class="btn" @click="testingSkill = null">关闭</button>
+              <button class="btn btn-dark" :disabled="testRunning" @click="runTestLocalSkill">
+                <Loader2 v-if="testRunning" :size="13" class="spin" />
+                <Play v-else :size="13" />
+                {{ testRunning ? '运行中…' : '运行测试' }}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     </Transition>

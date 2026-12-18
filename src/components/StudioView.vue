@@ -30,6 +30,8 @@ const historySearch = ref('')
 const historyType = ref('all')
 const historyModel = ref('all')
 const resultIds = ref([])
+const resultSlots = ref([])
+let genSeq = 0
 const videoEls = reactive({})
 
 const imageChoice = computed({
@@ -43,7 +45,7 @@ const videoChoice = computed({
 const imageChannel = computed(() => findChannel(imageChoice.value.channelId))
 const maxRefs = computed(() => Math.min(20, Number(imageChannel.value?.refLimit || state.settings.autoRefLimit || 5)))
 
-const isComfy = computed(() => imageChoice.value.channelId === COMFY_CHANNEL_ID)
+const isComfy = computed(() => String(imageChoice.value.channelId || '').startsWith(COMFY_CHANNEL_ID))
 const activeComfyWorkflow = computed(() => {
   if (!isComfy.value) return null
   return state.settings.comfyui?.workflows?.find((w) => w.enabled !== false && (w.name === imageChoice.value.model || w.id === imageChoice.value.model)) || null
@@ -109,12 +111,56 @@ watch(() => studio.videoPrompt, () => { studio.videoPlan = null })
 watch(() => [studio.vAspect, studio.seconds], () => { studio.videoPlan = null })
 
 const allImageModels = computed(() => imageGroups.value.flatMap((g) => g.models.map((m) => ({ key: `${g.id}::${m}`, channelId: g.id, model: m, groupName: g.name }))))
-const compareSelected = computed({
-  get: () => studio.compareModels || [],
-  set: (v) => { studio.compareModels = v },
+const compareChoices = computed(() => {
+  const all = allImageModels.value
+  const raw = Array.isArray(studio.compareModels) ? studio.compareModels : []
+  const seen = new Set()
+  const out = []
+  for (const k of raw) {
+    let hit = all.find((x) => x.key === k)
+    if (!hit && typeof k === 'string' && k.startsWith(`${COMFY_CHANNEL_ID}::`)) {
+      const mName = k.slice(COMFY_CHANNEL_ID.length + 2)
+      hit = all.find((x) => x.channelId.startsWith(COMFY_CHANNEL_ID) && x.model === mName)
+    }
+    if (hit && !seen.has(hit.key)) {
+      seen.add(hit.key)
+      out.push(hit)
+    }
+  }
+  return out
 })
+const compareSelected = computed(() => compareChoices.value.map((x) => x.key))
+
+function updateCompareSlot(idx, val) {
+  if (!val?.channelId || !val?.model) return
+  const nextKey = `${val.channelId}::${val.model}`
+  const list = [...compareSelected.value]
+  const dup = list.findIndex((k, i) => i !== idx && k === nextKey)
+  if (dup >= 0) {
+    toast('该渠道的模型已在对比列表中', 'info', 1400)
+    return
+  }
+  list[idx] = nextKey
+  studio.compareModels = list
+}
+function addCompareSlot() {
+  const list = [...compareSelected.value]
+  if (list.length >= 8) { toast('最多同时对比 8 个模型', 'info', 1400); return }
+  const next = allImageModels.value.find((x) => !list.includes(x.key))
+  if (!next) { toast('没有更多可添加的模型', 'info', 1400); return }
+  list.push(next.key)
+  studio.compareModels = list
+}
+function removeCompareSlot(idx) {
+  const list = [...compareSelected.value]
+  list.splice(idx, 1)
+  studio.compareModels = list
+}
 
 const resultItems = computed(() => resultIds.value.map((id) => state.history.find((h) => h.id === id)).filter(Boolean))
+const slotDoneCount = computed(() => resultSlots.value.filter((s) => s.status === 'done' && state.history.some((h) => h.id === s.itemId)).length)
+const slotFailCount = computed(() => resultSlots.value.filter((s) => s.status === 'error').length)
+const slotLoadingCount = computed(() => resultSlots.value.filter((s) => s.status === 'loading').length)
 const historyModels = computed(() => {
   const set = new Set(state.history.map((h) => h.model).filter(Boolean))
   return [...set]
@@ -136,6 +182,14 @@ function fmtTime(iso) {
   return `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
 }
 function ratioLabel(r) { return RATIOS.find((x) => x.id === r)?.id || r || '1:1' }
+function specLabel(item) {
+  if (!item) return ''
+  const parts = []
+  if (item.ratio && item.ratio !== 'auto') parts.push(item.ratio)
+  if (item.width && item.height) parts.push(`${item.width}×${item.height}`)
+  else if (item.resolution) parts.push(item.resolution)
+  return parts.join(' · ')
+}
 
 function ratioBoxStyle(id) {
   const parts = String(id || '1:1').split(':').map(Number)
@@ -248,6 +302,73 @@ function doPlan() {
   finally { planning.value = false }
 }
 
+function parseParamValue(raw) {
+  const s = String(raw ?? '')
+  const t = s.trim()
+  if (t === 'true') return true
+  if (t === 'false') return false
+  if (t === 'null') return null
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(t)) return Number(t)
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']')) || (t.startsWith('"') && t.endsWith('"'))) {
+    try { return JSON.parse(t) } catch { return s }
+  }
+  return s
+}
+function buildExtraParams() {
+  const list = Array.isArray(studio.customParams) ? studio.customParams : []
+  const out = {}
+  let has = false
+  for (const row of list) {
+    if (!row || row.enabled === false) continue
+    const k = String(row.key || '').trim()
+    if (!k) continue
+    out[k] = parseParamValue(row.value)
+    has = true
+  }
+  return has ? out : null
+}
+function addCustomParam() {
+  if (!Array.isArray(studio.customParams)) studio.customParams = []
+  studio.customParams.push({ id: `cp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, key: '', value: '', enabled: true })
+}
+function removeCustomParam(idx) {
+  if (!Array.isArray(studio.customParams)) return
+  studio.customParams.splice(idx, 1)
+}
+const activeCustomParamCount = computed(() => (studio.customParams || []).filter((r) => r && r.enabled !== false && String(r.key || '').trim()).length)
+
+function itemOfSlot(slot) {
+  return slot?.itemId ? state.history.find((h) => h.id === slot.itemId) : null
+}
+
+async function retrySlot(slot) {
+  if (!slot || slot.status === 'loading') return
+  slot.status = 'loading'
+  slot.error = ''
+  slot.progress = '重新生成中…'
+  try {
+    const items = await runImageGeneration({
+      prompt: slot.prompt, ratio: slot.ratio, quality: slot.quality, count: 1, detail: slot.detail,
+      channelId: slot.channelId, model: slot.model, refs: slot.refs || [], mode: slot.mode || 'text',
+      source: 'studio', label: slot.model, comfyOverrides: slot.comfyOverrides || null, extraParams: slot.extraParams || null,
+      onProgress: (msg) => { slot.progress = msg || '生成中…' },
+    })
+    if (items?.length) {
+      slot.itemId = items[0].id
+      slot.status = 'done'
+      slot.progress = ''
+      if (!resultIds.value.includes(items[0].id)) resultIds.value.push(items[0].id)
+      toast(`重试成功：${slot.model}`, 'success', 1600)
+    } else {
+      slot.status = 'error'
+      slot.error = '上游未返回图片'
+    }
+  } catch (e) {
+    slot.status = 'error'
+    slot.error = String(e?.message || e || '生成失败')
+  }
+}
+
 async function generate() {
   if (generating.value) return
   error.value = ''
@@ -255,36 +376,150 @@ async function generate() {
   if (!studio.prompt.trim()) { error.value = '请先描述你想生成的画面'; toast('请先输入提示词', 'info'); return }
   if (tab.value === 'edit' && !studio.refs.length) { toast('图生图需要至少 1 张参考图', 'info'); return }
   generating.value = true
+  const seq = ++genSeq
   const prevTab = tab.value
+  const refsSnap = prevTab === 'edit' ? [...studio.refs] : []
+  const promptSnap = studio.prompt
+  const modeSnap = prevTab === 'edit' ? 'edit' : 'text'
+  const extraSnap = buildExtraParams()
+  resultIds.value = []
   try {
-    if (studio.compare && compareSelected.value.length >= 2) {
-      const chosen = compareSelected.value.map((k) => allImageModels.value.find((x) => x.key === k)).filter(Boolean)
-      const settled = await Promise.allSettled(chosen.map((c) => runImageGeneration({
-        prompt: studio.prompt, ratio: studio.ratio, quality: studio.quality, count: 1, detail: studio.detail,
-        channelId: c.channelId, model: c.model, refs: prevTab === 'edit' ? [...studio.refs] : [], mode: prevTab === 'edit' ? 'edit' : 'text',
-        source: 'studio', label: c.model,
-      })))
-      const items = settled.filter((s) => s.status === 'fulfilled').flatMap((s) => s.value)
-      if (!items.length) throw new Error(settled.find((s) => s.status === 'rejected')?.reason?.message || '全部模型生成失败')
-      resultIds.value = items.map((i) => i.id)
-      const failed = settled.length - items.length
-      toast(`多模型对比完成：${items.length} 张${failed ? `，${failed} 个模型失败` : ''}`, failed ? 'info' : 'success')
+    if (studio.compare && compareChoices.value.length >= 2) {
+      const chosen = compareChoices.value
+      const slots = chosen.map((c, i) => reactive({
+        slotId: `slot_${seq}_${i}`,
+        status: 'loading',
+        channelId: c.channelId,
+        channelName: c.groupName,
+        model: c.model,
+        prompt: promptSnap,
+        ratio: studio.ratio,
+        quality: studio.quality,
+        detail: studio.detail,
+        mode: modeSnap,
+        refs: refsSnap,
+        comfyOverrides: null,
+        extraParams: extraSnap,
+        progress: '排队/生成中…',
+        itemId: '',
+        error: '',
+      }))
+      resultSlots.value = slots
+      await Promise.allSettled(slots.map(async (slot) => {
+        try {
+          const items = await runImageGeneration({
+            prompt: promptSnap, ratio: studio.ratio, quality: studio.quality, count: 1, detail: studio.detail,
+            channelId: slot.channelId, model: slot.model, refs: refsSnap, mode: modeSnap,
+            source: 'studio', label: slot.model, extraParams: extraSnap,
+            onProgress: (msg) => { if (seq === genSeq) slot.progress = msg || '生成中…' },
+          })
+          if (seq !== genSeq) return
+          if (items?.length) {
+            slot.itemId = items[0].id
+            slot.status = 'done'
+            slot.progress = ''
+            resultIds.value.push(items[0].id)
+          } else {
+            slot.status = 'error'
+            slot.error = '上游未返回图片'
+          }
+        } catch (e) {
+          if (seq !== genSeq) return
+          slot.status = 'error'
+          slot.error = String(e?.message || e || '生成失败')
+        }
+      }))
+      if (seq !== genSeq) return
+      const ok = slots.filter((s) => s.status === 'done').length
+      const fail = slots.length - ok
+      if (!ok) {
+        error.value = slots.find((s) => s.error)?.error || '全部模型生成失败'
+        toast(`多模型对比全部失败（${fail} 个）`, 'error', 4200)
+      } else {
+        toast(`多模型对比完成：成功 ${ok} 张${fail ? `，失败 ${fail} 个` : ''}`, fail ? 'info' : 'success')
+      }
     } else {
       const ratioForRun = isComfy.value && comfyParams.hasAspectRatio
         ? (COMFY_ASPECT_OPTIONS.find((x) => x.value === comfyParams.aspectRatio)?.id || studio.ratio)
         : studio.ratio
-      const items = await runImageGeneration({
-        prompt: studio.prompt, ratio: ratioForRun, quality: studio.quality, count: Number(studio.count || 1), detail: studio.detail,
-        channelId: imageChoice.value.channelId, model: imageChoice.value.model,
-        refs: prevTab === 'edit' ? [...studio.refs] : [], mode: prevTab === 'edit' ? 'edit' : 'text', source: 'studio',
-        comfyOverrides: isComfy.value ? { ...comfyParams } : null,
-      })
-      resultIds.value = items.map((i) => i.id)
+      const n = Math.max(1, Number(studio.count || 1))
+      const overridesSnap = isComfy.value ? { ...comfyParams } : null
+      const slots = Array.from({ length: n }, (_, i) => reactive({
+        slotId: `slot_${seq}_${i}`,
+        status: 'loading',
+        channelId: imageChoice.value.channelId,
+        channelName: imageChannel.value?.name || '',
+        model: imageChoice.value.model,
+        prompt: promptSnap,
+        ratio: ratioForRun,
+        quality: studio.quality,
+        detail: studio.detail,
+        mode: modeSnap,
+        refs: refsSnap,
+        comfyOverrides: overridesSnap,
+        extraParams: extraSnap,
+        progress: '生成中…',
+        itemId: '',
+        error: '',
+      }))
+      resultSlots.value = slots
+      try {
+        const items = await runImageGeneration({
+          prompt: promptSnap, ratio: ratioForRun, quality: studio.quality, count: n, detail: studio.detail,
+          channelId: imageChoice.value.channelId, model: imageChoice.value.model,
+          refs: refsSnap, mode: modeSnap, source: 'studio',
+          comfyOverrides: overridesSnap,
+          extraParams: extraSnap,
+          onProgress: (msg) => {
+            if (seq !== genSeq) return
+            for (const s of slots) { if (s.status === 'loading') s.progress = msg || '生成中…' }
+          },
+        })
+        if (seq !== genSeq) return
+        const list = Array.isArray(items) ? items : []
+        list.forEach((it, idx) => {
+          if (slots[idx]) {
+            slots[idx].itemId = it.id
+            slots[idx].status = 'done'
+            slots[idx].progress = ''
+          } else {
+            resultSlots.value.push(reactive({
+              slotId: `slot_${seq}_${idx}`,
+              status: 'done',
+              channelId: imageChoice.value.channelId,
+              channelName: it.channelName || imageChannel.value?.name || '',
+              model: it.model || imageChoice.value.model,
+              prompt: promptSnap,
+              ratio: ratioForRun,
+              quality: studio.quality,
+              detail: studio.detail,
+              mode: modeSnap,
+              refs: refsSnap,
+              comfyOverrides: overridesSnap,
+              progress: '',
+              itemId: it.id,
+              error: '',
+            }))
+          }
+        })
+        for (let i = list.length; i < slots.length; i++) {
+          slots[i].status = 'error'
+          slots[i].error = '上游未返回图片'
+        }
+        resultIds.value = list.map((i) => i.id)
+      } catch (e) {
+        if (seq !== genSeq) return
+        const msg = String(e?.message || e || '生成失败')
+        for (const s of slots) {
+          if (s.status === 'loading') { s.status = 'error'; s.error = msg }
+        }
+        error.value = msg
+        toast(msg, 'error', 4200)
+      }
     }
-  } catch (e) {
-    error.value = String(e.message || e)
-    toast(error.value, 'error', 4200)
-  } finally { generating.value = false }
+  } finally {
+    if (seq === genSeq) generating.value = false
+  }
 }
 
 async function generateVideo() {
@@ -326,8 +561,12 @@ function addAllResultsToGallery() {
 function deleteResult(item) {
   removeHistory(item)
   resultIds.value = resultIds.value.filter((id) => id !== item.id)
+  resultSlots.value = resultSlots.value.filter((s) => s.itemId !== item.id)
 }
-function clearResults() { resultIds.value = [] }
+function removeSlot(slot) {
+  resultSlots.value = resultSlots.value.filter((s) => s.slotId !== slot.slotId)
+}
+function clearResults() { genSeq++; resultIds.value = []; resultSlots.value = []; generating.value = false }
 function useResultAsPrompt(item) {
   if (item.kind === 'video') { tab.value = 'video'; studio.videoPrompt = item.prompt } else { tab.value = 'text'; studio.prompt = item.prompt }
 }
@@ -339,12 +578,12 @@ async function copyPrompt(prompt) {
 }
 function toggleCompare() {
   studio.compare = !studio.compare
-  if (studio.compare && (!studio.compareModels || !studio.compareModels.length)) {
+  if (studio.compare && compareChoices.value.length < 2) {
     const all = allImageModels.value
+    const list = [...compareSelected.value]
     const primary = all.find((x) => x.channelId === imageChoice.value.channelId && x.model === imageChoice.value.model)
-    const list = []
-    if (primary) list.push(primary.key)
-    for (const x of all) { if (x.key !== primary?.key && list.length < 3) list.push(x.key) }
+    if (primary && !list.includes(primary.key)) list.unshift(primary.key)
+    for (const x of all) { if (!list.includes(x.key) && list.length < 2) list.push(x.key) }
     studio.compareModels = list
   }
 }
@@ -534,6 +773,22 @@ onMounted(() => {
                 <span class="model-kind">{{ imageChannel?.name || '未配置渠道' }}</span>
               </div>
             </div>
+
+            <div class="field-block">
+              <div class="field-label">
+                <span>自定义参数 <em v-if="activeCustomParamCount" class="cp-count">{{ activeCustomParamCount }}</em></span>
+                <button type="button" class="cp-add-btn" title="添加请求 JSON 参数" @click="addCustomParam"><Plus :size="12" /> 添加</button>
+              </div>
+              <div v-if="studio.customParams?.length" class="cp-list">
+                <div v-for="(row, idx) in studio.customParams" :key="row.id || idx" class="cp-row" :class="{ off: row.enabled === false }">
+                  <input v-model="row.enabled" type="checkbox" class="cp-chk" title="启用/停用该参数" />
+                  <input v-model="row.key" class="input cp-key" placeholder="参数名 (如 seed)" />
+                  <input v-model="row.value" class="input cp-val" placeholder="值 (支持数字/布尔/JSON)" />
+                  <button type="button" class="cp-del" title="删除参数" @click="removeCustomParam(idx)"><X :size="13" /></button>
+                </div>
+                <div class="cp-hint">发送 POST 时自动合并到请求 JSON（同名对象会浅合并，图生图表单自动写入字段）。</div>
+              </div>
+            </div>
           </template>
 
           <div class="field-block">
@@ -544,17 +799,34 @@ onMounted(() => {
           <div class="compare-box">
             <button class="compare-toggle" @click="toggleCompare">
               <span class="check-box" :class="{ on: studio.compare }"><Check v-if="studio.compare" :size="11" /></span>
-              <span>多模型对比</span>
+              <span class="compare-title">多模型对比</span>
               <small>同一提示词并排查看不同模型的结果</small>
             </button>
             <div v-if="studio.compare" class="compare-list">
-              <label v-for="m in allImageModels.slice(0, 14)" :key="m.key" class="compare-item">
-                <input v-model="studio.compareModels" type="checkbox" :value="m.key" />
-                <span class="fake-check"><Check :size="10" /></span>
-                <span class="compare-model">{{ m.model }}</span>
-                <small>{{ m.groupName }}</small>
-              </label>
-              <div class="compare-note">已选 {{ compareSelected.length }} 个模型 · 每个模型出 1 张</div>
+              <div v-for="(c, idx) in compareChoices" :key="c.key" class="compare-row">
+                <span class="compare-idx">{{ idx + 1 }}</span>
+                <div class="compare-picker">
+                  <ModelPicker
+                    :model-value="{ channelId: c.channelId, model: c.model }"
+                    :groups="imageGroups"
+                    @update:model-value="updateCompareSlot(idx, $event)"
+                  />
+                </div>
+                <button
+                  v-if="compareChoices.length > 1"
+                  class="compare-del"
+                  title="移除该模型"
+                  @click="removeCompareSlot(idx)"
+                ><X :size="13" /></button>
+              </div>
+              <div class="compare-foot">
+                <button
+                  class="compare-add"
+                  :disabled="compareChoices.length >= Math.min(8, allImageModels.length)"
+                  @click="addCompareSlot"
+                ><Plus :size="12" /> 添加对比模型</button>
+                <span class="compare-note">已选 {{ compareSelected.length }} 个 · 各出 1 张</span>
+              </div>
             </div>
           </div>
         </template>
@@ -668,30 +940,123 @@ onMounted(() => {
     <!-- 中间结果 / 灵感 -->
     <section class="studio-stage">
       <div class="stage-scroll">
-        <!-- 加载态 -->
-        <div v-if="generating" class="stage-section">
+        <!-- 视频加载态 -->
+        <div v-if="isVideo && generating" class="stage-section">
           <div class="stage-head">
-            <div><h2>{{ isVideo ? '正在生成视频' : '正在生成图片' }}</h2><p>{{ isVideo ? (state.ui.stageProgress || '视频渲染可能需要数分钟，可以先去逛逛素材库…') : (studio.compare ? `正在并行请求 ${compareSelected.length} 个模型…` : '正在把灵感变成画面…') }}</p></div>
+            <div><h2>正在生成视频</h2><p>{{ state.ui.stageProgress || '视频渲染可能需要数分钟，可以先去逛逛素材库…' }}</p></div>
             <span class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中</span>
           </div>
-          <div v-if="!isVideo" class="results-grid loading-grid">
-            <div v-for="n in Math.min(4, studio.compare ? Math.max(2, compareSelected.length) : Number(studio.count || 1))" :key="n" class="result-card skeleton-card">
-              <div class="skeleton-art"><div class="orb"></div><div class="shimmer"></div><Sparkles :size="26" class="sk-icon" /></div>
-              <div class="skeleton-line"></div><div class="skeleton-line short"></div>
-            </div>
-          </div>
-          <div v-else class="video-loading">
+          <div class="video-loading">
             <div class="film-frame"><div class="film-bars"></div><Film :size="36" /><span>导演正在安排镜头…</span></div>
             <p>上游渲染通常需要数分钟，本页会自动等待结果返回。</p>
           </div>
         </div>
 
-        <!-- 结果 -->
-        <div v-else-if="resultItems.length" class="stage-section">
+        <!-- 图片结果（按槽位实时显示：完成即出图、未完成骨架屏、失败占位符） -->
+        <div v-else-if="!isVideo && (resultSlots.length || generating)" class="stage-section">
           <div class="stage-head">
             <div>
-              <h2>{{ isVideo ? '本次生成视频' : '本次生成' }} <span class="result-count">{{ resultItems.length }} 件</span></h2>
-              <p>{{ isVideo ? '成片已保存到历史记录，可直接播放、下载或送往画布继续创作。' : '点击图片可全屏查看；每一张都已写入右侧历史记录。' }}</p>
+              <h2>
+                {{ generating ? '正在生成图片' : '本次生成' }}
+                <span class="result-count">
+                  {{ slotDoneCount }}/{{ resultSlots.length }} 完成{{ slotFailCount ? ` · ${slotFailCount} 失败` : '' }}
+                </span>
+              </h2>
+              <p>{{ generating ? '每个模型完成后会立即显示，其余仍在生成中…' : '点击图片可全屏查看；成功结果已写入右侧历史记录，失败项可单独重试。' }}</p>
+            </div>
+            <div class="head-actions">
+              <span v-if="generating || slotLoadingCount" class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中</span>
+              <button v-if="resultItems.length" class="btn btn-sm" @click="addAllResultsToGallery"><FolderPlus :size="14" /> 全部加入素材库</button>
+              <button v-if="!generating" class="btn btn-sm" @click="regenerate"><RefreshCw :size="14" /> 再来一组</button>
+              <button class="icon-btn" title="收起结果" @click="clearResults"><X :size="16" /></button>
+            </div>
+          </div>
+          <div class="results-grid" :class="{ 'one': resultSlots.length === 1 }">
+            <template v-for="slot in resultSlots" :key="slot.slotId">
+              <!-- 已完成 -->
+              <article v-if="slot.status === 'done' && itemOfSlot(slot)" class="result-card">
+                <div class="result-art" @click="openLightbox(itemOfSlot(slot), resultItems)">
+                  <img :src="srcOf(itemOfSlot(slot))" alt="" />
+                  <div class="art-badges">
+                    <span class="badge">{{ itemOfSlot(slot).model }}</span>
+                    <span v-if="itemOfSlot(slot).channelName || slot.channelName" class="badge badge-ch">{{ itemOfSlot(slot).channelName || slot.channelName }}</span>
+                  </div>
+                  <div class="art-actions">
+                    <button title="全屏预览" @click.stop="openLightbox(itemOfSlot(slot), resultItems)"><Maximize2 :size="15" /></button>
+                    <button title="下载" @click.stop="downloadCurrent(srcOf(itemOfSlot(slot)), 'wanxiang-' + itemOfSlot(slot).id)"><Download :size="15" /></button>
+                    <button title="复制提示词" @click.stop="copyPrompt(itemOfSlot(slot).prompt)"><Copy :size="15" /></button>
+                    <button title="设为参考图" @click.stop="setAsReference(itemOfSlot(slot))"><ImageIcon :size="15" /></button>
+                    <button title="加入素材库" @click.stop="addHistoryToGallery(itemOfSlot(slot))"><FolderPlus :size="15" /></button>
+                    <button title="删除" @click.stop="deleteResult(itemOfSlot(slot))"><Trash2 :size="15" /></button>
+                  </div>
+                </div>
+                <div class="result-meta">
+                  <p class="result-prompt">{{ itemOfSlot(slot).prompt }}</p>
+                  <div class="result-tags">
+                    <span>{{ ratioLabel(itemOfSlot(slot).ratio) }}</span>
+                    <span v-if="itemOfSlot(slot).width && itemOfSlot(slot).height">{{ itemOfSlot(slot).width }}×{{ itemOfSlot(slot).height }}</span>
+                    <span>{{ itemOfSlot(slot).mode === 'edit' ? '图生图' : '文生图' }}</span>
+                    <button class="meta-link" @click="useResultAsPrompt(itemOfSlot(slot))">复用提示词</button>
+                    <button class="meta-link" @click="addHistoryToCanvas(itemOfSlot(slot))">加入画布</button>
+                  </div>
+                </div>
+              </article>
+
+              <!-- 生成中占位 -->
+              <article v-else-if="slot.status === 'loading'" class="result-card skeleton-card">
+                <div class="skeleton-art">
+                  <div class="orb"></div>
+                  <div class="shimmer"></div>
+                  <div class="art-badges">
+                    <span class="badge">{{ slot.model }}</span>
+                    <span v-if="slot.channelName" class="badge badge-ch">{{ slot.channelName }}</span>
+                  </div>
+                  <div class="sk-center">
+                    <Loader2 :size="24" class="spin sk-icon" />
+                    <span class="sk-status">{{ slot.progress || '生成中…' }}</span>
+                  </div>
+                </div>
+                <div class="result-meta">
+                  <div class="skeleton-line"></div>
+                  <div class="skeleton-line short"></div>
+                </div>
+              </article>
+
+              <!-- 失败占位 -->
+              <article v-else class="result-card error-card">
+                <div class="error-art">
+                  <div class="art-badges">
+                    <span class="badge">{{ slot.model }}</span>
+                    <span v-if="slot.channelName" class="badge badge-ch">{{ slot.channelName }}</span>
+                  </div>
+                  <div class="err-center">
+                    <AlertCircle :size="28" class="err-icon" />
+                    <strong>生成失败</strong>
+                    <p class="err-msg">{{ slot.error || '未知错误' }}</p>
+                    <div class="err-actions">
+                      <button class="btn btn-sm btn-dark" @click="retrySlot(slot)"><RefreshCw :size="12" /> 重试</button>
+                      <button class="btn btn-sm" @click="removeSlot(slot)"><X :size="12" /> 移除</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="result-meta">
+                  <p class="result-prompt">{{ slot.prompt }}</p>
+                  <div class="result-tags">
+                    <span class="err-tag">失败</span>
+                    <span>{{ ratioLabel(slot.ratio) }}</span>
+                  </div>
+                </div>
+              </article>
+            </template>
+          </div>
+        </div>
+
+        <!-- 视频结果 -->
+        <div v-else-if="isVideo && resultItems.length" class="stage-section">
+          <div class="stage-head">
+            <div>
+              <h2>本次生成视频 <span class="result-count">{{ resultItems.length }} 件</span></h2>
+              <p>成片已保存到历史记录，可直接播放、下载或送往画布继续创作。</p>
             </div>
             <div class="head-actions">
               <button class="btn btn-sm" @click="addAllResultsToGallery"><FolderPlus :size="14" /> 全部加入素材库</button>
@@ -699,31 +1064,7 @@ onMounted(() => {
               <button class="icon-btn" title="收起结果" @click="clearResults"><X :size="16" /></button>
             </div>
           </div>
-          <div v-if="!isVideo" class="results-grid" :class="{ 'one': resultItems.length === 1 }">
-            <article v-for="item in resultItems" :key="item.id" class="result-card">
-              <div class="result-art" @click="openLightbox(item, resultItems)">
-                <img :src="srcOf(item)" alt="" />
-                <div class="art-badges"><span class="badge">{{ item.model }}</span></div>
-                <div class="art-actions">
-                  <button title="全屏预览" @click.stop="openLightbox(item, resultItems)"><Maximize2 :size="15" /></button>
-                  <button title="下载" @click.stop="downloadCurrent(srcOf(item), 'wanxiang-' + item.id)"><Download :size="15" /></button>
-                  <button title="复制提示词" @click.stop="copyPrompt(item.prompt)"><Copy :size="15" /></button>
-                  <button title="设为参考图" @click.stop="setAsReference(item)"><ImageIcon :size="15" /></button>
-                  <button title="加入素材库" @click.stop="addHistoryToGallery(item)"><FolderPlus :size="15" /></button>
-                  <button title="删除" @click.stop="deleteResult(item)"><Trash2 :size="15" /></button>
-                </div>
-              </div>
-              <div class="result-meta">
-                <p class="result-prompt">{{ item.prompt }}</p>
-                <div class="result-tags">
-                  <span>{{ ratioLabel(item.ratio) }}</span><span>{{ item.mode === 'edit' ? '图生图' : '文生图' }}</span>
-                  <button class="meta-link" @click="useResultAsPrompt(item)">复用提示词</button>
-                  <button class="meta-link" @click="addHistoryToCanvas(item)">加入画布</button>
-                </div>
-              </div>
-            </article>
-          </div>
-          <div v-else class="video-results">
+          <div class="video-results">
             <article v-for="item in resultItems" :key="item.id" class="video-result-card">
               <div class="video-frame">
                 <video :src="srcOf(item)" controls playsinline preload="metadata"></video>
@@ -799,6 +1140,7 @@ onMounted(() => {
           </button>
           <div class="h-body">
             <button class="h-prompt" @click="openLightbox(item, filteredHistory)">{{ item.prompt }}</button>
+            <div v-if="specLabel(item)" class="h-spec"><span>{{ specLabel(item) }}</span></div>
             <div class="h-meta">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }} · {{ item.model }} · {{ fmtTime(item.createdAt) }}</div>
             <div class="h-actions">
               <button @click="restoreHistory(item)"><RotateCcw :size="11" /> 恢复</button>
@@ -875,18 +1217,34 @@ onMounted(() => {
 .tiny-link.danger:hover { color: var(--red); }
 .tiny-link:disabled { opacity: .4; }
 .compare-box { border: 1px solid var(--line); border-radius: 11px; padding: 10px 11px; background: var(--panel-soft); }
+.cp-count { font-style: normal; font-size: 10px; font-weight: 700; color: var(--accent-deep); background: var(--accent-soft); padding: 1px 6px; border-radius: 99px; margin-left: 4px; }
+.cp-add-btn { display: inline-flex; align-items: center; gap: 2px; height: 22px; padding: 0 8px; border-radius: 99px; border: 1px dashed var(--line-strong); background: var(--panel); font-size: 11px; font-weight: 600; color: var(--ink-2); transition: .15s; }
+.cp-add-btn:hover { border-color: var(--accent-deep); color: var(--accent-deep); background: var(--accent-soft); }
+.cp-list { display: flex; flex-direction: column; gap: 6px; }
+.cp-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.cp-row.off { opacity: .5; }
+.cp-chk { width: 14px; height: 14px; accent-color: var(--ink); flex-shrink: 0; cursor: pointer; }
+.cp-key { width: 38%; min-width: 0; height: 30px; padding: 0 8px; font-size: 11.5px; }
+.cp-val { flex: 1; min-width: 0; height: 30px; padding: 0 8px; font-size: 11.5px; }
+.cp-del { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; color: var(--muted-2); flex-shrink: 0; transition: .15s; }
+.cp-del:hover { background: var(--panel-hover); color: #d94126; }
+.cp-hint { font-size: 10px; color: var(--muted-2); line-height: 1.45; }
 .compare-toggle { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
-.compare-toggle small { font-weight: 400; font-size: 10.5px; color: var(--muted-2); margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.compare-title { white-space: nowrap; flex-shrink: 0; }
+.compare-toggle small { font-weight: 400; font-size: 10.5px; color: var(--muted-2); margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .check-box { width: 17px; height: 17px; border: 1.5px solid var(--line-strong); border-radius: 5px; display: grid; place-items: center; background: var(--panel); flex-shrink: 0; transition: .15s; }
 .check-box.on { background: var(--ink); border-color: var(--ink); color: var(--panel); }
-.compare-list { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; }
-.compare-item { display: flex; align-items: center; gap: 5px; font-size: 11px; cursor: pointer; min-width: 0; }
-.compare-item input { display: none; }
-.fake-check { width: 14px; height: 14px; border: 1px solid var(--line-strong); border-radius: 4px; display: grid; place-items: center; color: transparent; background: var(--panel); flex-shrink: 0; }
-.compare-item input:checked + .fake-check { background: var(--ink); border-color: var(--ink); color: var(--panel); }
-.compare-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compare-item small { color: var(--muted-2); font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: none; }
-.compare-note { grid-column: 1 / -1; font-size: 10.5px; color: var(--muted); margin-top: 3px; }
+.compare-list { margin-top: 10px; display: flex; flex-direction: column; gap: 7px; }
+.compare-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.compare-idx { width: 18px; height: 18px; border-radius: 50%; background: var(--panel); border: 1px solid var(--line); font-size: 10px; font-weight: 600; color: var(--muted); display: grid; place-items: center; flex-shrink: 0; }
+.compare-picker { flex: 1; min-width: 0; }
+.compare-del { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; color: var(--muted-2); flex-shrink: 0; transition: .15s; }
+.compare-del:hover { background: var(--panel-hover); color: #d94126; }
+.compare-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 2px; }
+.compare-add { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px; border-radius: 8px; border: 1px dashed var(--line-strong); background: var(--panel); font-size: 11.5px; font-weight: 500; color: var(--ink-2); transition: .15s; }
+.compare-add:hover:not(:disabled) { border-color: var(--ink-2); color: var(--ink); }
+.compare-add:disabled { opacity: .45; cursor: not-allowed; }
+.compare-note { font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .mode-chips { display: flex; gap: 5px; flex-wrap: wrap; }
 .frame-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .frame-one { min-width: 0; }
@@ -977,6 +1335,7 @@ onMounted(() => {
 .result-card:hover .result-art img { transform: scale(1.02); }
 .art-badges { position: absolute; left: 10px; top: 10px; display: flex; gap: 5px; flex-wrap: wrap; }
 .art-badges .badge { background: rgba(255,255,255,.9); backdrop-filter: blur(8px); color: var(--ink); box-shadow: 0 2px 6px rgba(0,0,0,.08); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-badges .badge-ch { background: rgba(24,23,21,.72); color: #fff; font-weight: 500; }
 .art-actions { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 5px; opacity: 0; transform: translateY(5px); transition: .18s; }
 .result-art:hover .art-actions { opacity: 1; transform: translateY(0); }
 .art-actions button { width: 32px; height: 32px; border-radius: 9px; background: rgba(255,255,255,.94); color: var(--ink); display: grid; place-items: center; backdrop-filter: blur(8px); box-shadow: 0 3px 10px rgba(0,0,0,.14); transition: .15s; }
@@ -993,7 +1352,17 @@ onMounted(() => {
 .skeleton-art { position: relative; aspect-ratio: 4 / 3; background: linear-gradient(135deg, #f1ede7, #e8e2d9); overflow: hidden; display: grid; place-items: center; color: #d6cec3; }
 .skeleton-art .orb { position: absolute; width: 55%; aspect-ratio: 1; border-radius: 50%; background: radial-gradient(circle at 35% 30%, #ffe6cf, #ffbe8e 55%, transparent 72%); filter: blur(8px); opacity: .7; animation: float 3s ease-in-out infinite alternate; }
 .skeleton-art .shimmer { position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.55) 50%, transparent 80%); transform: translateX(-100%); animation: shimmer 1.6s infinite; }
-.sk-icon { position: relative; color: #c4aa93; opacity: .8; }
+.sk-icon { position: relative; color: #9c7f67; opacity: .9; }
+.sk-center { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 0 18px; text-align: center; }
+.sk-status { font-size: 11.5px; color: var(--ink-2); font-weight: 500; background: rgba(255,255,255,.72); backdrop-filter: blur(6px); padding: 3px 10px; border-radius: 99px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.error-card { border-color: #f3c6be; }
+.error-art { position: relative; aspect-ratio: 4 / 3; background: linear-gradient(135deg, #fff6f4, #fceae6); display: grid; place-items: center; padding: 44px 18px 18px; }
+.err-center { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 6px; max-width: 100%; }
+.err-icon { color: #d94126; }
+.err-center strong { font-size: 13.5px; color: #9f2915; }
+.err-msg { margin: 0; font-size: 11.5px; color: #7c3528; line-height: 1.5; max-width: 280px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.err-actions { display: flex; gap: 6px; margin-top: 6px; }
+.err-tag { color: #d94126; font-weight: 600; }
 @keyframes shimmer { to { transform: translateX(100%); } }
 @keyframes float { from { transform: translateY(-6px) scale(.98); } to { transform: translateY(6px) scale(1.04); } }
 .skeleton-line { height: 10px; border-radius: 6px; background: #f1ede8; margin: 12px 13px 0; }
@@ -1049,6 +1418,8 @@ onMounted(() => {
 .h-body { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .h-prompt { font-size: 11.5px; color: var(--ink-2); line-height: 1.45; text-align: left; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 33px; }
 .h-prompt:hover { color: var(--ink); }
+.h-spec { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
+.h-spec span { font-size: 9.5px; font-weight: 600; color: var(--ink-2); background: var(--panel-hover); border-radius: 4px; padding: 0 5px; line-height: 15px; font-variant-numeric: tabular-nums; }
 .h-meta { font-size: 9.5px; color: var(--muted-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .h-actions { display: flex; align-items: center; gap: 3px; margin-top: 4px; opacity: .35; transition: .15s; }
 .history-card:hover .h-actions, .history-card.selected .h-actions { opacity: 1; }

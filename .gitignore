@@ -2,9 +2,16 @@ node_modules/
 dist/
 .vite/
 *.local
+.env
 .DS_Store
 Thumbs.db
 shots/
+data/
+storage/*.db
+storage/*.db-wal
+storage/*.db-shm
+storage/*.json
+storage/*.bak
 storage/uploads/*
 storage/videos/*
 storage/tmp/*

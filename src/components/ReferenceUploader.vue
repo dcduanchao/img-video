@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { ImagePlus, X, UploadCloud, Loader2 } from 'lucide-vue-next'
-import { importImageFiles, srcOf, toast } from '../store.js'
+import { ImagePlus, X, UploadCloud, Loader2, Shirt } from 'lucide-vue-next'
+import { importImageFiles, openOutfitPicker, srcOf, toast } from '../store.js'
 
 const props = defineProps({
   modelValue: { type: Array, default: () => [] },
@@ -39,6 +39,19 @@ function onPaste(e) {
   if (files?.length) { e.preventDefault(); addFiles(files) }
 }
 function remove(id) { emit('update:modelValue', props.modelValue.filter((x) => x.id !== id)) }
+function pickFromOutfit() {
+  const remain = Math.max(0, props.max - props.modelValue.length)
+  if (!remain) { toast(`最多选择 ${props.max} 张参考图`, 'info', 1400); return }
+  openOutfitPicker({
+    max: remain,
+    onSelect: (picked) => {
+      if (picked?.length) {
+        emit('update:modelValue', [...props.modelValue, ...picked].slice(0, props.max))
+        toast(`已从穿戴服饰图库添加 ${picked.length} 张`, 'success', 1400)
+      }
+    },
+  })
+}
 </script>
 
 <template>
@@ -60,6 +73,10 @@ function remove(id) { emit('update:modelValue', props.modelValue.filter((x) => x
           <ImagePlus v-else :size="18" />
           <span>{{ compact && !modelValue.length ? '上传图片' : (modelValue.length ? '添加' : '上传参考图') }}</span>
         </template>
+      </button>
+      <button v-if="canAdd" type="button" class="ru-add ru-outfit" :class="{ small: modelValue.length > 0 || compact }" title="从穿戴服饰参考素材图库选择" @click="pickFromOutfit">
+        <Shirt :size="18" />
+        <span>穿戴服饰</span>
       </button>
     </div>
     <p v-if="!compact && hint" class="ru-hint">{{ hint }}</p>
@@ -85,7 +102,8 @@ function remove(id) { emit('update:modelValue', props.modelValue.filter((x) => x
 .ru-add { width: 62px; height: 62px; border-radius: 9px; border: 1.5px dashed var(--line-strong); background: var(--panel-soft); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: var(--muted); font-size: 10.5px; transition: .15s; flex-shrink: 0; }
 .ru-add:hover { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-deep); }
 .ru-add.small { width: 44px; height: 62px; }
-.compact .ru-add { width: 100%; height: 104px; flex: 1; flex-direction: row; gap: 7px; font-size: 12px; }
+.ru-outfit.small { width: 58px; height: 62px; }
+.compact .ru-add { width: 100%; height: 104px; flex: 1; flex-direction: row; gap: 7px; font-size: 12px; min-width: 96px; }
 .compact .ru-grid:not(.compat) .ru-add.small { width: auto; }
 .ru-hint { margin: 7px 0 0; font-size: 10.5px; color: var(--muted-2); line-height: 1.55; }
 .spin { animation: rot 1s linear infinite; }

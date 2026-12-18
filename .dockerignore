@@ -1,0 +1,17 @@
+node_modules
+dist
+.git
+.gitignore
+.vite
+.env
+.env.*
+data
+storage
+shots
+*.log
+*.bak
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db

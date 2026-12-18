@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import {
   Plus, Sparkles, Clapperboard, Workflow, Images, LibraryBig, Wand2, ShoppingBag, Shirt,
-  Presentation, Flame, Settings, Gauge, Video, LayoutGrid, ChevronRight,
+  Presentation, Flame, Settings, Gauge, Video, LayoutGrid, ChevronRight, Film,
 } from 'lucide-vue-next'
 import { state, srcOf, openLightbox, createCanvas, setActiveCanvas } from '../store.js'
 
@@ -74,6 +74,9 @@ const active = (name) => state.view === name
         <button :class="{ active: active('studio') && state.studioTab === 'video' }" title="视频生成" @click="goStudio('video')">
           <Clapperboard :size="16" /><span v-if="!collapsed">视频生成</span><ChevronRight v-if="!collapsed" :size="14" class="chev" />
         </button>
+        <button :class="{ active: active('drama') }" title="短剧工坊" @click="go('drama')">
+          <Film :size="16" /><span v-if="!collapsed">短剧工坊</span><span v-if="!collapsed" class="count-pill">{{ state.dramas.length }}</span>
+        </button>
         <button :class="{ active: active('canvas') }" title="无限画布" @click="go('canvas')">
           <Workflow :size="16" /><span v-if="!collapsed">无限画布</span><span v-if="!collapsed" class="count-pill">{{ state.canvases.length }}</span>
         </button>
@@ -85,8 +88,8 @@ const active = (name) => state.view === name
       <div v-if="!collapsed" class="side-label" style="margin-top: 18px">工具箱</div>
       <div v-else class="rail-divider"></div>
       <nav class="side-nav compact">
-        <button :class="{ active: state.ui.templateDrawer }" title="提示词模板库 (3774)" @click="state.ui.templateDrawer = true">
-          <LibraryBig :size="15" /><span v-if="!collapsed">提示词模板库</span><span v-if="!collapsed" class="mini-badge">3774</span>
+        <button :class="{ active: state.ui.templateDrawer }" title="我的提示词模板库" @click="state.ui.templateDrawer = true">
+          <LibraryBig :size="15" /><span v-if="!collapsed">提示词模板库</span><span v-if="!collapsed" class="mini-badge">自建</span>
         </button>
         <button :class="{ active: active('skills') }" title="技能工坊" @click="go('skills')">
           <Wand2 :size="15" /><span v-if="!collapsed">技能工坊</span>
@@ -119,7 +122,7 @@ const active = (name) => state.view === name
             </div>
             <div class="recent-info">
               <div class="recent-prompt">{{ item.prompt }}</div>
-              <div class="recent-meta">{{ item.kind === 'video' ? '视频' : '图片' }} · {{ item.model }}</div>
+              <div class="recent-meta">{{ item.kind === 'video' ? '视频' : '图片' }}<template v-if="item.ratio"> · {{ item.ratio }}</template><template v-if="item.width && item.height"> · {{ item.width }}×{{ item.height }}</template> · {{ item.model }}</div>
             </div>
           </button>
           <div v-if="!recent.length" class="recent-empty">还没有作品，开始第一次创作吧</div>

@@ -1,0 +1,1668 @@
+<script setup>
+import { computed, ref } from 'vue'
+import {
+  ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
+  Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
+  ChevronUp, ChevronDown, Scissors, FolderOpen, Layers, AlertCircle, Link2, Shirt,
+} from 'lucide-vue-next'
+import ModelPicker from './ModelPicker.vue'
+import {
+  state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
+  textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
+  runImageGeneration, runVideoGeneration, registerAsset, pushGalleryItem,
+  addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
+  persistDramas, openSkillInWorkshop,
+} from '../store.js'
+import { findSkill } from '../lib/dramaSkills.js'
+import {
+  DRAMA_STYLE_PRESETS, MAX_ENDFRAME_CHAIN_DEPTH, countScriptParagraphs, parseMultimodalShots,
+  runDramaRewrite, runDramaExtractAssets, runDramaBreakStoryboards, runDramaOptimizeVideoPrompt,
+  prepareShotVideoPayload, extractVideoFrame, composeEpisodeVideos,
+} from '../lib/dramaRunner.js'
+
+/* ------------------------------ 项目与分集状态 ------------------------------ */
+
+const showNewProject = ref(false)
+const newForm = ref({ title: '', styleId: 'cinematic', aspect: '9:16', maxShotSeconds: 10 })
+
+const activeDrama = computed(() => state.dramas.find((d) => d.id === state.activeDramaId) || null)
+const activeEpisode = computed(() => {
+  if (!activeDrama.value || !state.activeEpisodeId) return null
+  return activeDrama.value.episodes.find((e) => e.id === state.activeEpisodeId) || null
+})
+
+function openEpisode(drama, ep) {
+  state.activeDramaId = drama.id
+  state.activeEpisodeId = ep.id
+  if (!ep.step) ep.step = 'source'
+}
+function backToProjects() {
+  state.activeEpisodeId = ''
+}
+function submitNewProject() {
+  const drama = createDramaProject({
+    title: newForm.value.title || `短剧项目 ${state.dramas.length + 1}`,
+    styleId: newForm.value.styleId,
+    aspect: newForm.value.aspect,
+    maxShotSeconds: newForm.value.maxShotSeconds,
+  })
+  newForm.value.title = ''
+  showNewProject.value = false
+  openEpisode(drama, drama.episodes[0])
+  toast(`已创建项目「${drama.title}」`, 'success')
+}
+function addEpisode(drama) {
+  const ep = createDramaEpisode(drama)
+  openEpisode(drama, ep)
+  toast(`已新建 ${ep.title}`, 'info', 1400)
+}
+function removeDrama(drama) {
+  if (!confirm(`确定删除项目「${drama.title}」及其全部分集？`)) return
+  deleteDramaProject(drama.id)
+  toast('已删除项目', 'info', 1400)
+}
+
+/* ------------------------------ 技能与模型解析 ------------------------------ */
+
+const rewriteSkills = computed(() => state.localSkills.filter((s) => s.stage === 'rewrite'))
+const extractSkills = computed(() => state.localSkills.filter((s) => s.stage === 'extract'))
+const storyboardSkills = computed(() => state.localSkills.filter((s) => s.stage === 'storyboard'))
+const videoPromptSkills = computed(() => state.localSkills.filter((s) => s.stage === 'video_prompt'))
+
+const resolvedText = computed(() => resolveChoice(textGroups.value, activeEpisode.value?.textModel, state.settings.promptEnhance))
+const resolvedImage = computed(() => resolveChoice(imageGroups.value, activeEpisode.value?.imageModel, state.settings.defaultImage))
+const resolvedVideo = computed(() => resolveChoice(videoGroups.value, activeEpisode.value?.videoModel, state.settings.defaultVideo))
+
+function setEpTextModel(v) { if (activeEpisode.value) { activeEpisode.value.textModel = v; persistDramas() } }
+function setEpImageModel(v) { if (activeEpisode.value) { activeEpisode.value.imageModel = v; persistDramas() } }
+function setEpVideoModel(v) { if (activeEpisode.value) { activeEpisode.value.videoModel = v; persistDramas() } }
+
+/* ------------------------------ 顶栏进度与步骤导航 ------------------------------ */
+
+const epStats = computed(() => {
+  const drama = activeDrama.value
+  const ep = activeEpisode.value
+  if (!drama || !ep) return { chars: 0, paras: 0, doneSteps: 0 }
+  const chars = (drama.assets || []).filter((a) => a.type === 'character').length
+  const paras = ep.shots?.length || countScriptParagraphs(ep.rewrittenScript)
+  let doneSteps = 0
+  if (ep.sourceText?.trim()) doneSteps++
+  if (ep.rewrittenScript?.trim()) doneSteps++
+  return { chars, paras, doneSteps }
+})
+
+const stepMeta = {
+  source: { num: '01', group: '剧本阶段', label: '原始内容' },
+  rewrite: { num: '02', group: '剧本阶段', label: 'AI 改写' },
+  assets: { num: '03', group: '制作阶段', label: '资产制作' },
+  video: { num: '04', group: '制作阶段', label: '视频制作' },
+  export: { num: '05', group: '导出阶段', label: '拼接导出' },
+}
+
+const currentStepMeta = computed(() => stepMeta[activeEpisode.value?.step || 'source'] || stepMeta.source)
+
+function stepDone(key) {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama) return false
+  if (key === 'source') return Boolean(ep.sourceText?.trim())
+  if (key === 'rewrite') return Boolean(ep.rewrittenScript?.trim())
+  if (key === 'assets') return (drama.assets?.length || 0) > 0
+  if (key === 'video') return (ep.shots || []).some((s) => s.videoUrl)
+  if (key === 'export') return Boolean(ep.exportedUrl)
+  return false
+}
+
+function goStep(key) {
+  if (!activeEpisode.value) return
+  activeEpisode.value.step = key
+  persistDramas()
+}
+
+/* ------------------------------ 01 原始内容 ------------------------------ */
+
+const sourceFileInput = ref(null)
+async function onSourceFile(e) {
+  const file = e.target.files?.[0]; e.target.value = ''
+  if (!file || !activeEpisode.value) return
+  if (file.size > 2 * 1024 * 1024) { toast('文本文件不能超过 2MB', 'error'); return }
+  const text = await file.text()
+  activeEpisode.value.sourceText = activeEpisode.value.sourceText
+    ? `${activeEpisode.value.sourceText.trim()}\n\n${text.trim()}`
+    : text.trim()
+  persistDramas()
+  toast(`已导入「${file.name}」`, 'success', 1500)
+}
+
+function onStylePresetChange(styleId) {
+  if (!activeDrama.value) return
+  activeDrama.value.styleId = styleId
+  const preset = DRAMA_STYLE_PRESETS.find((p) => p.id === styleId)
+  if (preset && preset.prompt) activeDrama.value.stylePrompt = preset.prompt
+  persistDramas()
+}
+
+/* ------------------------------ 02 AI 改写 ------------------------------ */
+
+const rewriting = ref(false)
+async function doRewrite() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama || rewriting.value) return
+  const choice = resolvedText.value
+  const channel = findChannel(choice.channelId)
+  if (!channel || !choice.model) {
+    toast('请先在顶栏选择文本模型（或在设置中配置文本渠道）', 'error')
+    return
+  }
+  const skill = findSkill(state.localSkills, ep.rewriteSkillId, 'rewrite')
+  rewriting.value = true
+  try {
+    const out = await runDramaRewrite({
+      channel,
+      model: choice.model,
+      sourceText: ep.sourceText,
+      skillBody: skill?.body || '',
+      stylePrompt: drama.stylePrompt,
+      aspect: drama.aspect,
+      maxShotSeconds: drama.maxShotSeconds,
+    })
+    ep.rewrittenScript = out
+    ep.updatedAt = nowIso()
+    persistDramas()
+    toast(`AI 改写完成（使用技能：${skill?.name || '默认'}）`, 'success')
+  } catch (err) {
+    toast('改写失败：' + (err.message || err), 'error', 4200)
+  } finally {
+    rewriting.value = false
+  }
+}
+
+async function copyText(str, label = '已复制') {
+  try { await navigator.clipboard.writeText(String(str || '')); toast(label, 'info', 1300) } catch { toast('复制失败', 'error') }
+}
+
+/* ------------------------------ 03 资产制作 ------------------------------ */
+
+const assetFilter = ref('all')
+const extracting = ref(false)
+const batchAssetRunning = ref(false)
+const assetBusyMap = ref({})
+const assetUploadTarget = ref(null)
+const assetFileInput = ref(null)
+const galleryPickerFor = ref(null)
+
+const filteredAssets = computed(() => {
+  const list = activeDrama.value?.assets || []
+  if (assetFilter.value === 'all') return list
+  return list.filter((a) => a.type === assetFilter.value)
+})
+
+const assetTypeLabel = (t) => ({ character: '角色', scene: '场景', prop: '道具' }[t] || '资产')
+
+async function doExtractAssets() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama || extracting.value) return
+  const choice = resolvedText.value
+  const channel = findChannel(choice.channelId)
+  if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
+  const skill = findSkill(state.localSkills, ep.extractSkillId, 'extract')
+  extracting.value = true
+  try {
+    const extracted = await runDramaExtractAssets({
+      channel,
+      model: choice.model,
+      scriptText: ep.rewrittenScript || ep.sourceText,
+      existingAssets: drama.assets || [],
+      skillBody: skill?.body || '',
+      stylePrompt: drama.stylePrompt,
+    })
+    let added = 0
+    for (const item of extracted) {
+      const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
+      if (exists) {
+        if (!exists.appearance && item.appearance) exists.appearance = item.appearance
+        if (!exists.imagePrompt && item.imagePrompt) exists.imagePrompt = item.imagePrompt
+      } else {
+        drama.assets.push({
+          id: uid('dasset'),
+          type: item.type,
+          name: item.name,
+          summary: item.summary,
+          appearance: item.appearance,
+          imagePrompt: item.imagePrompt,
+          assetId: '',
+          src: '',
+          createdAt: nowIso(),
+        })
+        added++
+      }
+    }
+    persistDramas()
+    toast(`提取完成：新增 ${added} 项资产（共 ${drama.assets.length} 项）`, 'success')
+  } catch (err) {
+    toast('提取资产失败：' + (err.message || err), 'error', 4200)
+  } finally {
+    extracting.value = false
+  }
+}
+
+function addManualAsset(type = 'character') {
+  if (!activeDrama.value) return
+  activeDrama.value.assets.unshift({
+    id: uid('dasset'),
+    type,
+    name: type === 'character' ? '新角色' : type === 'scene' ? '新场景' : '新道具',
+    summary: '',
+    appearance: '',
+    imagePrompt: '',
+    assetId: '',
+    src: '',
+    createdAt: nowIso(),
+  })
+  persistDramas()
+}
+
+function removeDramaAsset(id) {
+  if (!activeDrama.value) return
+  activeDrama.value.assets = activeDrama.value.assets.filter((a) => a.id !== id)
+  persistDramas()
+}
+
+async function generateAssetImage(asset) {
+  const drama = activeDrama.value
+  if (!drama || !asset) return
+  const choice = resolveAssetImageChoice(asset)
+  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
+  assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
+  try {
+    const ratio = asset.type === 'scene' ? (drama.aspect || '16:9') : '3:4'
+    const basePrompt = (asset.imagePrompt || asset.appearance || asset.name).trim()
+    const fullPrompt = drama.stylePrompt && !basePrompt.includes(drama.stylePrompt.slice(0, 8))
+      ? `${basePrompt}，${drama.stylePrompt}`
+      : basePrompt
+    const items = await runImageGeneration({
+      prompt: fullPrompt,
+      ratio,
+      count: 1,
+      channelId: choice.channelId,
+      model: choice.model,
+      source: 'drama',
+      label: `短剧资产 · ${asset.name}`,
+    })
+    if (items[0]) {
+      asset.assetId = items[0].assetId || ''
+      asset.src = items[0].src || ''
+      persistDramas()
+      toast(`已生成「${asset.name}」参考图`, 'success', 1600)
+    }
+  } catch (err) {
+    toast(`「${asset.name}」生图失败：${err.message || err}`, 'error', 4200)
+  } finally {
+    const next = { ...assetBusyMap.value }
+    delete next[asset.id]
+    assetBusyMap.value = next
+  }
+}
+
+function resolveShotImageChoice(shot) {
+  if (shot?.imageModel?.channelId && shot?.imageModel?.model) {
+    return resolveChoice(imageGroups.value, shot.imageModel, resolvedImage.value)
+  }
+  return resolvedImage.value
+}
+function resolveShotVideoChoice(shot) {
+  if (shot?.videoModel?.channelId && shot?.videoModel?.model) {
+    return resolveChoice(videoGroups.value, shot.videoModel, resolvedVideo.value)
+  }
+  return resolvedVideo.value
+}
+function setShotImageModel(shot, v) { shot.imageModel = v; persistDramas() }
+function setShotVideoModel(shot, v) { shot.videoModel = v; persistDramas() }
+function setAssetImageModel(asset, v) { asset.imageModel = v; persistDramas() }
+function resolveAssetImageChoice(asset) {
+  if (asset?.imageModel?.channelId && asset?.imageModel?.model) {
+    return resolveChoice(imageGroups.value, asset.imageModel, resolvedImage.value)
+  }
+  return resolvedImage.value
+}
+
+async function batchGenerateAssets() {
+  const drama = activeDrama.value
+  if (!drama || batchAssetRunning.value) return
+  const targets = drama.assets.filter((a) => !a.assetId && !a.src)
+  if (!targets.length) { toast('所有资产都已有参考图', 'info'); return }
+  batchAssetRunning.value = true
+  let ok = 0
+  try {
+    // 并发派发：实际同时请求数由 store.js 按各渠道 maxConcurrent 与多 ComfyUI 地址池自动限流
+    await Promise.all(targets.map(async (a) => {
+      await generateAssetImage(a)
+      if (a.assetId || a.src) ok++
+    }))
+    toast(`批量并发生成完成：成功 ${ok}/${targets.length}`, 'success')
+  } finally {
+    batchAssetRunning.value = false
+  }
+}
+
+function triggerAssetUpload(asset) {
+  assetUploadTarget.value = asset
+  assetFileInput.value?.click()
+}
+async function onAssetFileSelected(e) {
+  const file = e.target.files?.[0]; e.target.value = ''
+  const target = assetUploadTarget.value
+  assetUploadTarget.value = null
+  if (!file || !target) return
+  try {
+    const assetId = await registerAsset(file, { name: file.name, mime: file.type })
+    target.assetId = assetId
+    target.src = ''
+    persistDramas()
+    toast(`已为「${target.name}」绑定本地参考图`, 'success', 1500)
+  } catch (err) {
+    toast('上传参考图失败：' + (err.message || err), 'error')
+  }
+}
+function pickGalleryImage(item) {
+  if (!galleryPickerFor.value) return
+  galleryPickerFor.value.assetId = item.assetId || ''
+  galleryPickerFor.value.src = item.src || ''
+  galleryPickerFor.value = null
+  persistDramas()
+  toast('已从素材库选定参考图', 'success', 1400)
+}
+function pickOutfitForAsset(asset) {
+  openOutfitPicker({
+    max: 1,
+    initialTab: asset?.type === 'character' ? 'portrait' : 'costume',
+    title: `为「${asset?.name || '资产'}」选择参考图`,
+    onSelect: (picked) => {
+      const r = picked?.[0]
+      if (!r || !asset) return
+      asset.assetId = ''
+      asset.src = r.imageSrc || r.src
+      persistDramas()
+      toast(`已为「${asset.name}」选定穿戴服饰参考图`, 'success', 1400)
+    },
+  })
+}
+
+/* ------------------------------ 04 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
+
+const breaking = ref(false)
+const batchVideoRunning = ref(false)
+const stopBatchFlag = ref(false)
+const shotBusyMap = ref({})
+
+function normalizeNewShot(raw, idx) {
+  return {
+    id: uid('shot'),
+    title: raw.title || `镜头 ${idx + 1}`,
+    sceneName: raw.sceneName || '',
+    characters: Array.isArray(raw.characters) ? raw.characters : [],
+    props: Array.isArray(raw.props) ? raw.props : [],
+    duration: Number(raw.duration) || 5,
+    shotSize: raw.shotSize || '中景',
+    cameraMove: raw.cameraMove || '平稳运镜',
+    blocking: raw.blocking || '',
+    dialogue: raw.dialogue || '',
+    description: raw.description || '',
+    keyframePrompt: raw.keyframePrompt || raw.description || '',
+    videoPrompt: raw.videoPrompt || raw.description || '',
+    driveMode: 'reference', // reference | keyframe | prev_frame
+    keyframeAssetId: '',
+    keyframeSrc: '',
+    videoUrl: '',
+    lastFrameUrl: '',
+    chainDepth: 0,
+    includeExport: true,
+    status: 'idle',
+    error: '',
+    progressText: '',
+  }
+}
+
+function isSameScene(prevShot, currShot) {
+  if (!prevShot || !currShot) return false
+  const a = String(prevShot.sceneName || '').trim()
+  const b = String(currShot.sceneName || '').trim()
+  if (a && b) return a === b
+  return !a && !b
+}
+
+function applyAutoChainModes(ep) {
+  if (!ep || !Array.isArray(ep.shots)) return
+  const enabled = ep.autoChainSameScene !== false
+  for (let i = 0; i < ep.shots.length; i++) {
+    const s = ep.shots[i]
+    if (i === 0) {
+      if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
+      continue
+    }
+    if (!enabled) {
+      if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
+      continue
+    }
+    if (isSameScene(ep.shots[i - 1], s)) {
+      if (!s.keyframeAssetId && !s.keyframeSrc) s.driveMode = 'prev_frame'
+    } else if (s.driveMode === 'prev_frame') {
+      s.driveMode = 'reference'
+    }
+  }
+}
+
+function toggleAutoChain(e) {
+  const ep = activeEpisode.value
+  if (!ep) return
+  ep.autoChainSameScene = !!e.target.checked
+  applyAutoChainModes(ep)
+  persistDramas()
+  toast(ep.autoChainSameScene ? '已开启同场景自动尾帧接戏（切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
+}
+
+async function doBreakStoryboards() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama || breaking.value) return
+  const choice = resolvedText.value
+  const channel = findChannel(choice.channelId)
+  if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
+  const skill = findSkill(state.localSkills, ep.storyboardSkillId, 'storyboard')
+  breaking.value = true
+  try {
+    const list = await runDramaBreakStoryboards({
+      channel,
+      model: choice.model,
+      scriptText: ep.rewrittenScript || ep.sourceText,
+      assets: drama.assets || [],
+      maxShotSeconds: drama.maxShotSeconds || 10,
+      skillBody: skill?.body || '',
+      stylePrompt: drama.stylePrompt,
+      aspect: drama.aspect,
+    })
+    if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
+    ep.shots = list.map(normalizeNewShot)
+    if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+    applyAutoChainModes(ep)
+    persistDramas()
+    toast(`已拆解出 ${ep.shots.length} 个分镜`, 'success')
+  } catch (err) {
+    toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
+  } finally {
+    breaking.value = false
+  }
+}
+
+function quickParseShotTags() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama) return
+  const parsed = parseMultimodalShots(ep.rewrittenScript || ep.sourceText, drama.maxShotSeconds || 10)
+  if (!parsed.length) {
+    toast('剧本中未检测到 [Shot N] 标记，请使用「AI 拆解分镜」', 'info', 2600)
+    return
+  }
+  ep.shots = parsed.map(normalizeNewShot)
+  if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+  applyAutoChainModes(ep)
+  persistDramas()
+  toast(`已直接解析 ${ep.shots.length} 个 [Shot] 分镜`, 'success')
+}
+
+function addManualShot() {
+  if (!activeEpisode.value) return
+  activeEpisode.value.shots.push(normalizeNewShot({}, activeEpisode.value.shots.length))
+  persistDramas()
+}
+function removeShot(id) {
+  if (!activeEpisode.value) return
+  activeEpisode.value.shots = activeEpisode.value.shots.filter((s) => s.id !== id)
+  persistDramas()
+}
+function moveShot(idx, delta) {
+  const arr = activeEpisode.value?.shots
+  if (!arr) return
+  const next = idx + delta
+  if (next < 0 || next >= arr.length) return
+  const [item] = arr.splice(idx, 1)
+  arr.splice(next, 0, item)
+  persistDramas()
+}
+
+async function optimizeShotPrompt(shot, idx) {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama) return
+  const choice = resolvedText.value
+  const channel = findChannel(choice.channelId)
+  if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
+  const skill = findSkill(state.localSkills, ep.videoPromptSkillId, 'video_prompt')
+  shotBusyMap.value = { ...shotBusyMap.value, [`opt_${shot.id}`]: true }
+  try {
+    const prev = idx > 0 ? ep.shots[idx - 1] : null
+    const prompt = await runDramaOptimizeVideoPrompt({
+      channel,
+      model: choice.model,
+      shot,
+      assets: drama.assets || [],
+      skillBody: skill?.body || '',
+      stylePrompt: drama.stylePrompt,
+      prevShot: prev,
+    })
+    shot.videoPrompt = prompt
+    persistDramas()
+    toast(`镜头 ${idx + 1} 提示词已优化`, 'success', 1500)
+  } catch (err) {
+    toast('优化失败：' + (err.message || err), 'error', 3600)
+  } finally {
+    const next = { ...shotBusyMap.value }; delete next[`opt_${shot.id}`]; shotBusyMap.value = next
+  }
+}
+
+async function generateShotKeyframe(shot, idx) {
+  const drama = activeDrama.value
+  if (!drama || !shot) return
+  const choice = resolveShotImageChoice(shot)
+  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
+  shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
+  try {
+    const { references } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+    const base = (shot.keyframePrompt || shot.description || shot.videoPrompt).trim()
+    const prompt = drama.stylePrompt && !base.includes(drama.stylePrompt.slice(0, 8)) ? `${base}，${drama.stylePrompt}` : base
+    const items = await runImageGeneration({
+      prompt,
+      ratio: drama.aspect || '9:16',
+      count: 1,
+      channelId: choice.channelId,
+      model: choice.model,
+      refs: references.slice(0, 4),
+      mode: references.length ? 'edit' : 'text',
+      source: 'drama',
+      label: `分镜首帧 #${idx + 1}`,
+    })
+    if (items[0]) {
+      shot.keyframeAssetId = items[0].assetId || ''
+      shot.keyframeSrc = items[0].src || ''
+      if (shot.driveMode === 'reference') shot.driveMode = 'keyframe'
+      persistDramas()
+      toast(`镜头 ${idx + 1} 首帧图已生成`, 'success', 1500)
+    }
+  } catch (err) {
+    toast(`镜头 ${idx + 1} 首帧图失败：${err.message || err}`, 'error', 4200)
+  } finally {
+    const next = { ...shotBusyMap.value }; delete next[`kf_${shot.id}`]; shotBusyMap.value = next
+  }
+}
+
+async function generateShotVideo(shot, idx) {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama || !shot) return false
+  const choice = resolveShotVideoChoice(shot)
+  if (!choice.channelId || !choice.model) {
+    toast('请先选择视频模型（或在设置中配置视频渠道）', 'error')
+    return false
+  }
+  shot.status = 'running'
+  shot.error = ''
+  shot.progressText = '准备素材与参考图…'
+  shotBusyMap.value = { ...shotBusyMap.value, [`vid_${shot.id}`]: true }
+
+  try {
+    const prevShot = idx > 0 ? ep.shots[idx - 1] : null
+    const payload = prepareShotVideoPayload({
+      shot,
+      assets: drama.assets || [],
+      stylePrompt: drama.stylePrompt,
+      videoModel: choice.model,
+    })
+
+    let firstFrame = null
+    let refs = payload.references
+    let mode = refs.length ? 'reference' : 'text'
+    let nextDepth = 0
+
+    if (shot.driveMode === 'prev_frame' && prevShot) {
+      if (!prevShot.lastFrameUrl && prevShot.videoUrl && state.server.ffmpeg) {
+        shot.progressText = '正在抽取上一镜尾帧…'
+        try { prevShot.lastFrameUrl = await extractVideoFrame(prevShot.videoUrl, 'last') } catch {}
+      }
+    }
+
+    if (shot.driveMode === 'prev_frame' && prevShot?.lastFrameUrl) {
+      if ((prevShot.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH) {
+        // 防劣化：连续尾帧超过 2 代自动降级为参考图模式
+        refs = [{ src: prevShot.lastFrameUrl, name: '上一镜尾帧' }, ...refs]
+        mode = 'reference'
+        nextDepth = 0
+        shot.progressText = '接戏已达 2 代防劣化上限，改作参考图提交…'
+      } else {
+        firstFrame = { src: prevShot.lastFrameUrl, name: '上一镜尾帧' }
+        mode = 'first-frame'
+        nextDepth = (prevShot.chainDepth || 0) + 1
+      }
+    } else if (shot.driveMode === 'keyframe') {
+      if (!shot.keyframeAssetId && !shot.keyframeSrc) {
+        shot.progressText = '正在先生成分镜首帧图…'
+        await generateShotKeyframe(shot, idx)
+      }
+      if (shot.keyframeAssetId || shot.keyframeSrc) {
+        firstFrame = { assetId: shot.keyframeAssetId, src: shot.keyframeSrc, name: `首帧_${idx + 1}` }
+        mode = 'first-frame'
+      }
+    }
+
+    const item = await runVideoGeneration({
+      prompt: payload.prompt,
+      mode,
+      channelId: choice.channelId,
+      model: choice.model,
+      seconds: shot.duration || 5,
+      resolution: '720p',
+      aspect: drama.aspect || '9:16',
+      firstFrame,
+      references: refs,
+      source: 'drama',
+      onProgress: (msg) => { shot.progressText = msg },
+    })
+
+    shot.videoUrl = item.src
+    shot.chainDepth = nextDepth
+    shot.status = 'done'
+    shot.progressText = '已出片，正在抽取尾帧…'
+
+    if (state.server.ffmpeg && shot.videoUrl) {
+      try {
+        shot.lastFrameUrl = await extractVideoFrame(shot.videoUrl, 'last')
+      } catch {}
+    }
+    shot.progressText = ''
+    persistDramas()
+    toast(`镜头 ${idx + 1} 视频已生成`, 'success', 1800)
+    return true
+  } catch (err) {
+    shot.status = 'failed'
+    shot.error = String(err.message || err)
+    shot.progressText = ''
+    persistDramas()
+    toast(`镜头 ${idx + 1} 生成失败：${shot.error}`, 'error', 4200)
+    return false
+  } finally {
+    const next = { ...shotBusyMap.value }; delete next[`vid_${shot.id}`]; shotBusyMap.value = next
+  }
+}
+
+const batchKeyframeRunning = ref(false)
+async function batchGenerateKeyframes() {
+  const ep = activeEpisode.value
+  if (!ep || batchKeyframeRunning.value) return
+  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.keyframeAssetId && !s.keyframeSrc)
+  if (!targets.length) { toast('所有镜头都已有首帧图', 'info'); return }
+  batchKeyframeRunning.value = true
+  let ok = 0
+  try {
+    await Promise.all(targets.map(async ({ s, i }) => {
+      await generateShotKeyframe(s, i)
+      if (s.keyframeAssetId || s.keyframeSrc) ok++
+    }))
+    toast(`批量首帧图完成：成功 ${ok}/${targets.length}`, 'success')
+  } finally {
+    batchKeyframeRunning.value = false
+  }
+}
+
+async function batchGenerateVideos() {
+  const ep = activeEpisode.value
+  if (!ep || batchVideoRunning.value) return
+  const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
+  if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
+  batchVideoRunning.value = true
+  stopBatchFlag.value = false
+
+  // 智能链式分组：prev_frame 接戏镜头留在同一串行链内，独立镜头 / 不同场景分成多条链并行执行！
+  const chains = []
+  let currentChain = []
+  for (let i = 0; i < ep.shots.length; i++) {
+    const s = ep.shots[i]
+    const startsNew = i === 0 || s.driveMode !== 'prev_frame'
+    if (startsNew && currentChain.length) {
+      chains.push(currentChain)
+      currentChain = []
+    }
+    if (!s.videoUrl) currentChain.push({ s, i })
+  }
+  if (currentChain.length) chains.push(currentChain)
+
+  let ok = 0
+  const runChain = async (chain) => {
+    for (const { s, i } of chain) {
+      if (stopBatchFlag.value) break
+      const success = await generateShotVideo(s, i)
+      if (success) ok++
+      else {
+        toast(`镜头 #${i + 1} 失败，该接戏链已暂停（其他独立链继续并发执行）`, 'error', 3600)
+        break
+      }
+    }
+  }
+
+  try {
+    if (chains.length > 1) {
+      toast(`已拆分为 ${chains.length} 条独立链并发执行（由各渠道并发上限与 ComfyUI 地址池调度）`, 'info', 2600)
+    }
+    await Promise.all(chains.map(runChain))
+    if (stopBatchFlag.value) toast('已停止批量生成', 'info')
+    else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
+  } finally {
+    batchVideoRunning.value = false
+  }
+}
+function stopBatchVideos() { stopBatchFlag.value = true }
+
+/** 计算某分镜提交生成时会实际带入的全部图片（用于卡片缩略图预览与点击放大） */
+function getShotInputPreviews(shot, idx) {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!shot || !drama) return []
+  const list = []
+  const prev = idx > 0 && ep ? ep.shots[idx - 1] : null
+
+  if (shot.driveMode === 'prev_frame' && prev?.lastFrameUrl) {
+    const degraded = (prev.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH
+    list.push({
+      key: `prev_${prev.id}`,
+      src: prev.lastFrameUrl,
+      badge: degraded ? `接#${idx}尾帧(参考)` : `接#${idx}尾帧(首帧)`,
+      title: `上一镜（#${idx}）抽取的尾帧`,
+      tone: 'chain',
+    })
+  } else if (shot.driveMode === 'keyframe' && (shot.keyframeAssetId || shot.keyframeSrc)) {
+    list.push({
+      key: `kf_${shot.id}`,
+      src: srcOf({ assetId: shot.keyframeAssetId, src: shot.keyframeSrc }),
+      badge: '本镜首帧',
+      title: shot.keyframePrompt || '本镜首帧图',
+      tone: 'kf',
+    })
+  }
+
+  const { linkedAssets } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+  linkedAssets.forEach((a, i) => {
+    const url = srcOf(a)
+    if (!url) return
+    list.push({
+      key: `asset_${a.id}`,
+      src: url,
+      badge: `图${i + 1} ${a.name}`,
+      title: `${a.name}（<Picture ${i + 1}>）`,
+      tone: 'asset',
+    })
+  })
+  return list
+}
+
+async function manualExtractLastFrame(shot, idx) {
+  if (!shot?.videoUrl) return
+  shotBusyMap.value = { ...shotBusyMap.value, [`ext_${shot.id}`]: true }
+  try {
+    shot.lastFrameUrl = await extractVideoFrame(shot.videoUrl, 'last')
+    persistDramas()
+    toast(`已抽取镜头 #${idx + 1} 尾帧`, 'success', 1400)
+  } catch (err) {
+    toast('抽尾帧失败：' + (err.message || err), 'error', 3600)
+  } finally {
+    const next = { ...shotBusyMap.value }; delete next[`ext_${shot.id}`]; shotBusyMap.value = next
+  }
+}
+
+/* ------------------------------ 05 拼接导出 ------------------------------ */
+
+const exporting = ref(false)
+const exportableShots = computed(() => (activeEpisode.value?.shots || []).filter((s) => s.videoUrl))
+
+async function doExportEpisode() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep || !drama || exporting.value) return
+  const clips = ep.shots.filter((s) => s.videoUrl && s.includeExport !== false).map((s) => s.videoUrl)
+  if (!clips.length) { toast('请至少勾选 1 个已出片的分镜', 'info'); return }
+  exporting.value = true
+  try {
+    const res = await composeEpisodeVideos(clips, drama.aspect || '9:16')
+    ep.exportedUrl = res.url
+    ep.exportedDuration = res.duration || 0
+    persistDramas()
+    toast(`整集拼接完成（${res.clips} 段，约 ${Math.round(res.duration || 0)} 秒）`, 'success')
+  } catch (err) {
+    toast('拼接导出失败：' + (err.message || err), 'error', 4500)
+  } finally {
+    exporting.value = false
+  }
+}
+
+function sendExportToGallery() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep?.exportedUrl) return
+  pushGalleryItem({
+    kind: 'video',
+    src: ep.exportedUrl,
+    prompt: `${drama?.title || '短剧'} · ${ep.title}`,
+    ratio: drama?.aspect || '9:16',
+    duration: ep.exportedDuration || 0,
+    channelName: '短剧工坊导出',
+    model: 'ffmpeg-compose',
+  })
+  toast('成片已加入素材库', 'success')
+}
+
+function sendExportToCanvas() {
+  const ep = activeEpisode.value
+  const drama = activeDrama.value
+  if (!ep?.exportedUrl) return
+  addAssetObjectToCanvas({
+    type: 'video',
+    title: `${drama?.title || '短剧'} · ${ep.title}`,
+    src: ep.exportedUrl,
+    meta: { duration: ep.exportedDuration, ratio: drama?.aspect },
+  })
+}
+</script>
+
+<template>
+  <div class="drama-root">
+    <!-- ==================== 视图 A：短剧项目列表 ==================== -->
+    <div v-if="!activeEpisode" class="drama-projects">
+      <div class="dp-head">
+        <div>
+          <h1 class="dp-title">短剧工坊</h1>
+          <p class="dp-sub">基于本地 <code>SKILL.md</code> 技能驱动：原始内容 → AI 改写 → 资产定妆 → 分镜/首帧/生视频 → FFmpeg 拼接导出</p>
+        </div>
+        <div class="dp-head-actions">
+          <button class="btn btn-sm" @click="openSkillInWorkshop('')"><Wand2 :size="14" /> 管理短剧 Skills ({{ state.localSkills.length }})</button>
+          <button class="btn btn-dark btn-sm" @click="showNewProject = !showNewProject"><Plus :size="14" /> 新建短剧项目</button>
+        </div>
+      </div>
+
+      <div v-if="showNewProject" class="dp-create-card">
+        <div class="dp-form-grid">
+          <label>
+            <span>剧名</span>
+            <input v-model="newForm.title" class="input" placeholder="例如：雨夜回响 / 22" @keyup.enter="submitNewProject" />
+          </label>
+          <label>
+            <span>视觉画风</span>
+            <select v-model="newForm.styleId" class="input">
+              <option v-for="p in DRAMA_STYLE_PRESETS" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </label>
+          <label>
+            <span>画幅比例</span>
+            <select v-model="newForm.aspect" class="input">
+              <option value="9:16">9:16 竖屏短剧</option>
+              <option value="16:9">16:9 横屏电影</option>
+              <option value="1:1">1:1 方形</option>
+              <option value="3:4">3:4 竖版</option>
+              <option value="4:3">4:3 横版</option>
+            </select>
+          </label>
+          <label>
+            <span>单镜上限（秒）</span>
+            <input v-model.number="newForm.maxShotSeconds" type="number" min="3" max="30" class="input" />
+          </label>
+        </div>
+        <div class="dp-create-foot">
+          <button class="btn btn-sm" @click="showNewProject = false">取消</button>
+          <button class="btn btn-dark btn-sm" @click="submitNewProject"><Check :size="14" /> 创建并进入第 1 集</button>
+        </div>
+      </div>
+
+      <div v-if="!state.dramas.length" class="dp-empty">
+        <Film :size="36" />
+        <h3>还没有短剧项目</h3>
+        <p>新建一个项目，即可用本地 <code>skills/</code> 里的剧本改写、资产提取、分镜拆解技能一站式生成整集视频。</p>
+        <button class="btn btn-dark" @click="showNewProject = true"><Plus :size="15" /> 创建第一个短剧项目</button>
+      </div>
+
+      <div v-else class="dp-grid">
+        <article v-for="d in state.dramas" :key="d.id" class="dp-card">
+          <div class="dp-card-top">
+            <div>
+              <h3>{{ d.title }}</h3>
+              <div class="dp-meta">
+                <span class="pill">{{ d.aspect }}</span>
+                <span class="pill">{{ DRAMA_STYLE_PRESETS.find((p) => p.id === d.styleId)?.name || '自定义画风' }}</span>
+                <span class="pill">{{ d.assets?.length || 0 }} 资产</span>
+                <span class="pill">单镜 ≤{{ d.maxShotSeconds || 10 }}s</span>
+              </div>
+            </div>
+            <button class="icon-btn" title="删除项目" @click="removeDrama(d)"><Trash2 :size="14" /></button>
+          </div>
+          <div class="dp-ep-list">
+            <button v-for="ep in d.episodes" :key="ep.id" class="dp-ep-btn" @click="openEpisode(d, ep)">
+              <span class="ep-tag">{{ ep.title }}</span>
+              <span class="ep-info">{{ ep.shots?.length || 0 }} 分镜 · {{ ep.exportedUrl ? '已导出' : ep.rewrittenScript ? '已改写' : '草稿' }}</span>
+            </button>
+            <button class="dp-ep-add" @click="addEpisode(d)"><Plus :size="13" /> 新增分集</button>
+          </div>
+        </article>
+      </div>
+    </div>
+
+    <!-- ==================== 视图 B：单集 5 步工作台（对齐 hail-drama 交互） ==================== -->
+    <div v-else class="ep-shell">
+      <!-- 顶栏：返回 + 剧集信息 + 文本/图片/视频三模型选择器 -->
+      <header class="ep-topbar">
+        <div class="ep-top-left">
+          <button class="ep-back" @click="backToProjects"><ArrowLeft :size="14" /> 返回项目</button>
+          <div class="ep-title-block">
+            <div class="ep-title-row">
+              <strong>{{ activeDrama.title }}</strong>
+              <span class="ep-badge-green">{{ activeEpisode.title }}</span>
+            </div>
+            <div class="ep-sub-row">
+              <span class="ep-stage-pill">{{ currentStepMeta.group }} · {{ currentStepMeta.label }}</span>
+              <span class="ep-stat-pill">{{ epStats.doneSteps }}/2</span>
+              <span class="ep-stat-text">{{ epStats.chars }} 角色 · {{ epStats.paras }} 段落</span>
+            </div>
+          </div>
+        </div>
+        <div class="ep-model-bar">
+          <div class="ep-model-slot">
+            <span class="ms-label">文本</span>
+            <ModelPicker :groups="textGroups" :model-value="resolvedText" placeholder="选择文本模型" compact align="right" @update:model-value="setEpTextModel" />
+          </div>
+          <div class="ep-model-slot">
+            <span class="ms-label">图片</span>
+            <ModelPicker :groups="imageGroups" :model-value="resolvedImage" placeholder="选择图片模型" compact align="right" @update:model-value="setEpImageModel" />
+          </div>
+          <div class="ep-model-slot">
+            <span class="ms-label">视频</span>
+            <ModelPicker :groups="videoGroups" :model-value="resolvedVideo" placeholder="选择视频模型" compact align="right" @update:model-value="setEpVideoModel" />
+          </div>
+        </div>
+      </header>
+
+      <!-- 主体：左侧 5 步导航 + 右侧工作区 -->
+      <div class="ep-body">
+        <aside class="ep-rail">
+          <div class="rail-group">
+            <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('source') && stepDone('rewrite') }"><Check :size="10" /></span> 剧本</div>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'source' }" @click="goStep('source')">
+              <span class="ri-dot" :class="{ ok: stepDone('source') }"><Check :size="10" /></span>
+              <span>原始内容</span>
+            </button>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'rewrite' }" @click="goStep('rewrite')">
+              <span class="ri-dot" :class="{ ok: stepDone('rewrite') }"><Check :size="10" /></span>
+              <span>AI 改写</span>
+            </button>
+          </div>
+
+          <div class="rail-group">
+            <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('assets') && stepDone('video') }"><Check :size="10" /></span> 制作</div>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'assets' }" @click="goStep('assets')">
+              <span class="ri-dot" :class="{ ok: stepDone('assets') }"><Check :size="10" /></span>
+              <span>资产制作</span>
+              <em v-if="activeDrama.assets.length">{{ activeDrama.assets.length }}</em>
+            </button>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'video' }" @click="goStep('video')">
+              <span class="ri-dot" :class="{ ok: stepDone('video') }"><Check :size="10" /></span>
+              <span>视频制作</span>
+              <em v-if="activeEpisode.shots.length">{{ activeEpisode.shots.length }}</em>
+            </button>
+          </div>
+
+          <div class="rail-group">
+            <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('export') }"><Check :size="10" /></span> 导出</div>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'export' }" @click="goStep('export')">
+              <span class="ri-dot" :class="{ ok: stepDone('export') }"><Download :size="10" /></span>
+              <span>拼接导出</span>
+            </button>
+          </div>
+        </aside>
+
+        <section class="ep-main">
+          <!-- ==================== 01 原始内容 ==================== -->
+          <div v-if="activeEpisode.step === 'source'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">01</span>
+                <h2>原始内容</h2>
+              </div>
+              <div class="sh-right">
+                <button class="btn btn-sm" @click="sourceFileInput?.click()"><Upload :size="13" /> 导入 txt / md</button>
+                <input ref="sourceFileInput" type="file" accept=".txt,.md,.text" hidden @change="onSourceFile" />
+                <button class="btn btn-dark btn-sm" @click="goStep('rewrite')">下一步：AI 改写 →</button>
+              </div>
+            </div>
+
+            <div class="style-strip">
+              <label>
+                <span>全局画风</span>
+                <select :value="activeDrama.styleId" class="input sm" @change="onStylePresetChange($event.target.value)">
+                  <option v-for="p in DRAMA_STYLE_PRESETS" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </label>
+              <label class="grow">
+                <span>画风锁提示词</span>
+                <input v-model="activeDrama.stylePrompt" class="input sm" placeholder="将注入改写、资产出图与视频生成全流程…" />
+              </label>
+              <label>
+                <span>画幅</span>
+                <select v-model="activeDrama.aspect" class="input sm">
+                  <option value="9:16">9:16</option>
+                  <option value="16:9">16:9</option>
+                  <option value="1:1">1:1</option>
+                  <option value="3:4">3:4</option>
+                  <option value="4:3">4:3</option>
+                </select>
+              </label>
+              <label>
+                <span>单镜 ≤ 秒</span>
+                <input v-model.number="activeDrama.maxShotSeconds" type="number" min="3" max="30" class="input sm num" />
+              </label>
+            </div>
+
+            <textarea
+              v-model="activeEpisode.sourceText"
+              class="script-editor"
+              placeholder="在此粘贴小说原文、故事梗概、分场大纲或镜头想法……&#10;&#10;提示：写完后点击右上角「下一步：AI 改写」，可选择「多模态音画分镜 (H3 格式)」或「标准分场剧本」Skill 自动生成专业脚本。"
+            ></textarea>
+            <div class="stage-foot">
+              <span>字数：{{ (activeEpisode.sourceText || '').length }}</span>
+              <button class="btn btn-dark btn-sm" @click="goStep('rewrite'); doRewrite()">
+                <Sparkles :size="13" /> 直接去 AI 改写
+              </button>
+            </div>
+          </div>
+
+          <!-- ==================== 02 AI 改写（截图核心区） ==================== -->
+          <div v-else-if="activeEpisode.step === 'rewrite'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">02</span>
+                <h2>AI 改写</h2>
+              </div>
+              <div class="sh-right">
+                <select v-model="activeEpisode.rewriteSkillId" class="input sm skill-select" title="选择改写 Skill">
+                  <option v-for="s in rewriteSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
+                  <option v-if="!rewriteSkills.length" value="drama-minimax-h3">多模态音画分镜 (H3)</option>
+                </select>
+                <button class="btn btn-sm" title="在技能工坊编辑当前 SKILL.md" @click="openSkillInWorkshop(activeEpisode.rewriteSkillId)">
+                  <Edit3 :size="13" /> 编辑 Skill
+                </button>
+                <button class="btn btn-dark btn-sm" :disabled="rewriting" @click="doRewrite">
+                  <Loader2 v-if="rewriting" :size="13" class="spin" />
+                  <Sparkles v-else :size="13" />
+                  {{ rewriting ? '改写中…' : 'AI 改写' }}
+                </button>
+                <button class="btn btn-sm" :disabled="!activeEpisode.rewrittenScript" @click="copyText(activeEpisode.rewrittenScript, '已复制改写剧本')">
+                  <Copy :size="13" /> 复制
+                </button>
+                <button class="btn btn-sm" @click="goStep('assets')">下一步：资产制作 →</button>
+              </div>
+            </div>
+
+            <textarea
+              v-model="activeEpisode.rewrittenScript"
+              class="script-editor rewrite-editor"
+              placeholder="点击右上角「AI 改写」，由选中的 SKILL.md 技能自动改写为标准分场剧本或 MiniMax H3 多模态分镜格式（integrated_multimodal_description / overall_soundscape / non_diegetic_music）……&#10;&#10;你也可以直接在此手动编辑或粘贴已有剧本。"
+            ></textarea>
+            <div class="stage-foot">
+              <span>字数：{{ (activeEpisode.rewrittenScript || '').length }} · 约 {{ countScriptParagraphs(activeEpisode.rewrittenScript) }} 段落/镜头</span>
+              <div class="foot-btns">
+                <button class="btn btn-sm" @click="goStep('assets')">去资产制作</button>
+                <button class="btn btn-dark btn-sm" @click="goStep('video'); quickParseShotTags()">直接按 [Shot] 进视频制作 →</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== 03 资产制作 ==================== -->
+          <div v-else-if="activeEpisode.step === 'assets'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">03</span>
+                <h2>资产制作</h2>
+                <div class="mini-tabs">
+                  <button v-for="t in [{id:'all',l:'全部'},{id:'character',l:'角色'},{id:'scene',l:'场景'},{id:'prop',l:'道具'}]" :key="t.id" :class="{ active: assetFilter === t.id }" @click="assetFilter = t.id">{{ t.l }}</button>
+                </div>
+              </div>
+              <div class="sh-right">
+                <select v-model="activeEpisode.extractSkillId" class="input sm skill-select">
+                  <option v-for="s in extractSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
+                </select>
+                <button class="btn btn-sm" @click="openSkillInWorkshop(activeEpisode.extractSkillId)"><Edit3 :size="13" /> 编辑 Skill</button>
+                <button class="btn btn-dark btn-sm" :disabled="extracting" @click="doExtractAssets">
+                  <Loader2 v-if="extracting" :size="13" class="spin" />
+                  <Users v-else :size="13" />
+                  {{ extracting ? '提取中…' : 'AI 提取资产' }}
+                </button>
+                <button class="btn btn-sm" :disabled="batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
+                  <Loader2 v-if="batchAssetRunning" :size="13" class="spin" />
+                  <ImageIcon v-else :size="13" />
+                  {{ batchAssetRunning ? '并发生成中…' : '批量并发生定妆图' }}
+                </button>
+                <button class="btn btn-sm" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
+              </div>
+            </div>
+
+            <div class="stage-scroll">
+              <div v-if="!filteredAssets.length" class="inner-empty">
+                <Users :size="28" />
+                <strong>还没有资产</strong>
+                <p>点击右上角「AI 提取资产」自动从剧本中提取角色、场景和道具，并批量生成一致性定妆参考图。</p>
+              </div>
+              <div v-else class="asset-grid">
+                <article v-for="a in filteredAssets" :key="a.id" class="asset-card">
+                  <div class="ac-thumb" @click="srcOf(a) && openLightbox({ kind: 'image', src: srcOf(a), prompt: a.imagePrompt })">
+                    <img v-if="srcOf(a)" :src="srcOf(a)" :alt="a.name" />
+                    <div v-else class="ac-placeholder">
+                      <ImageIcon :size="24" />
+                      <span>待生成定妆图</span>
+                    </div>
+                    <span class="ac-type" :class="a.type">{{ assetTypeLabel(a.type) }}</span>
+                  </div>
+                  <div class="ac-body">
+                    <div class="ac-title-row">
+                      <input v-model="a.name" class="ac-name-input" placeholder="资产名称" />
+                      <select v-model="a.type" class="ac-type-sel">
+                        <option value="character">角色</option>
+                        <option value="scene">场景</option>
+                        <option value="prop">道具</option>
+                      </select>
+                      <button class="icon-btn sm" title="删除" @click="removeDramaAsset(a.id)"><Trash2 :size="13" /></button>
+                    </div>
+                    <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
+                    <div class="ac-model-row">
+                      <ModelPicker :groups="imageGroups" :model-value="resolveAssetImageChoice(a)" placeholder="跟随顶栏图片模型" compact @update:model-value="setAssetImageModel(a, $event)" />
+                    </div>
+                    <div class="ac-actions">
+                      <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id]" @click="generateAssetImage(a)">
+                        <Loader2 v-if="assetBusyMap[a.id]" :size="12" class="spin" />
+                        <Sparkles v-else :size="12" />
+                        {{ srcOf(a) ? '重绘' : '生成定妆图' }}
+                      </button>
+                      <button class="btn btn-xs" @click="triggerAssetUpload(a)"><Upload :size="12" /> 上传</button>
+                      <button class="btn btn-xs" @click="galleryPickerFor = a"><FolderOpen :size="12" /> 素材库</button>
+                      <button class="btn btn-xs" @click="pickOutfitForAsset(a)"><Shirt :size="12" /> 穿戴服饰</button>
+                    </div>
+                  </div>
+                </article>
+              </div>
+            </div>
+            <input ref="assetFileInput" type="file" accept="image/*" hidden @change="onAssetFileSelected" />
+          </div>
+
+          <!-- ==================== 04 视频制作 ==================== -->
+          <div v-else-if="activeEpisode.step === 'video'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">04</span>
+                <h2>视频制作</h2>
+              </div>
+              <div class="sh-right">
+                <select v-model="activeEpisode.storyboardSkillId" class="input sm skill-select">
+                  <option v-for="s in storyboardSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
+                </select>
+                <button class="btn btn-sm" @click="openSkillInWorkshop(activeEpisode.storyboardSkillId)"><Edit3 :size="13" /> 编辑 Skill</button>
+                <button class="btn btn-dark btn-sm" :disabled="breaking" @click="doBreakStoryboards">
+                  <Loader2 v-if="breaking" :size="13" class="spin" />
+                  <Scissors v-else :size="13" />
+                  {{ breaking ? '拆镜中…' : 'AI 拆解分镜' }}
+                </button>
+                <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
+                <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">
+                  <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" @change="toggleAutoChain" />
+                  <span>同场景自动尾帧接戏</span>
+                </label>
+                <button class="btn btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
+                  <Loader2 v-if="batchKeyframeRunning" :size="13" class="spin" />
+                  <ImageIcon v-else :size="13" />
+                  {{ batchKeyframeRunning ? '生首帧中…' : '批量并发生首帧' }}
+                </button>
+                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="!activeEpisode.shots.length" title="独立镜头并发执行，接戏镜头自动串行等待尾帧" @click="batchGenerateVideos">
+                  <Play :size="13" /> 批量并发生视频
+                </button>
+                <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> 停止批量</button>
+                <button class="btn btn-sm" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
+              </div>
+            </div>
+
+            <div class="stage-scroll">
+              <div v-if="!activeEpisode.shots.length" class="inner-empty">
+                <Video :size="28" />
+                <strong>还没有分镜</strong>
+                <p>点击「AI 拆解分镜」让分镜 Skill 自动按单镜时长拆分镜头；若你的改写剧本已包含 <code>[Shot 1]</code> 标记，也可点「按 [Shot] 秒拆」。</p>
+              </div>
+              <div v-else class="shot-list">
+                <article v-for="(s, idx) in activeEpisode.shots" :key="s.id" class="shot-card" :class="s.status">
+                  <div class="sc-head">
+                    <div class="sc-title-row">
+                      <span class="shot-idx">#{{ idx + 1 }}</span>
+                      <input v-model="s.title" class="sc-title-input" placeholder="镜头标题" />
+                      <span class="pill">{{ s.shotSize }}</span>
+                      <span class="pill">{{ s.cameraMove }}</span>
+                      <label class="dur-chip">时长 <input v-model.number="s.duration" type="number" min="3" max="30" /> s</label>
+                      <select v-model="s.driveMode" class="mode-sel" title="画面驱动方式">
+                        <option value="reference">资产多图参考</option>
+                        <option value="keyframe">先出首帧图 → I2V</option>
+                        <option value="prev_frame" :disabled="idx === 0">上一镜尾帧接戏</option>
+                      </select>
+                    </div>
+                    <div class="sc-head-btns">
+                      <button class="icon-btn sm" :disabled="idx === 0" @click="moveShot(idx, -1)"><ChevronUp :size="13" /></button>
+                      <button class="icon-btn sm" :disabled="idx === activeEpisode.shots.length - 1" @click="moveShot(idx, 1)"><ChevronDown :size="13" /></button>
+                      <button class="icon-btn sm" @click="removeShot(s.id)"><Trash2 :size="13" /></button>
+                    </div>
+                  </div>
+
+                  <div class="sc-model-row">
+                    <div class="sc-model-slot">
+                      <span>首帧模型</span>
+                      <ModelPicker :groups="imageGroups" :model-value="resolveShotImageChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotImageModel(s, $event)" />
+                    </div>
+                    <div class="sc-model-slot">
+                      <span>视频模型</span>
+                      <ModelPicker :groups="videoGroups" :model-value="resolveShotVideoChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotVideoModel(s, $event)" />
+                    </div>
+                  </div>
+
+                  <div class="sc-body">
+                    <div class="sc-left">
+                      <div v-if="s.driveMode === 'keyframe'" class="sc-field">
+                        <div class="sc-field-head">
+                          <span>分镜首帧图提示词（先出图锁构图）</span>
+                          <button class="tiny-btn" :disabled="shotBusyMap[`kf_${s.id}`]" @click="generateShotKeyframe(s, idx)">
+                            <Loader2 v-if="shotBusyMap[`kf_${s.id}`]" :size="11" class="spin" />
+                            <ImageIcon v-else :size="11" />
+                            {{ (s.keyframeAssetId || s.keyframeSrc) ? '重绘首帧' : '生成首帧图' }}
+                          </button>
+                        </div>
+                        <textarea v-model="s.keyframePrompt" rows="2" class="sc-textarea"></textarea>
+                      </div>
+
+                      <div class="sc-field">
+                        <div class="sc-field-head">
+                          <span>视频提示词（支持 @角色名 自动映射参考图）</span>
+                          <button class="tiny-btn" :disabled="shotBusyMap[`opt_${s.id}`]" @click="optimizeShotPrompt(s, idx)">
+                            <Loader2 v-if="shotBusyMap[`opt_${s.id}`]" :size="11" class="spin" />
+                            <Wand2 v-else :size="11" />
+                            Skill 优化提示词
+                          </button>
+                        </div>
+                        <textarea v-model="s.videoPrompt" rows="3" class="sc-textarea"></textarea>
+                      </div>
+
+                      <div class="sc-refs-box">
+                        <span class="sc-refs-label">本镜引用图（{{ getShotInputPreviews(s, idx).length }}）</span>
+                        <div v-if="getShotInputPreviews(s, idx).length" class="sc-refs-strip">
+                          <button
+                            v-for="img in getShotInputPreviews(s, idx)"
+                            :key="img.key"
+                            type="button"
+                            class="sc-ref-thumb"
+                            :class="img.tone"
+                            :title="`${img.title}（点击放大确认）`"
+                            @click="openLightbox({ kind: 'image', src: img.src, prompt: img.title })"
+                          >
+                            <img :src="img.src" :alt="img.badge" />
+                            <span>{{ img.badge }}</span>
+                          </button>
+                        </div>
+                        <span v-else class="sc-refs-empty">
+                          {{ s.driveMode === 'prev_frame' && idx > 0 ? '待上一镜生成并抽尾帧后显示；' : '' }}在提示词中写 <code>@角色名</code> 可自动关联资产定妆图
+                        </span>
+                      </div>
+
+                      <div v-if="s.error" class="sc-err"><AlertCircle :size="13" /> {{ s.error }}</div>
+                      <div v-if="s.progressText" class="sc-prog"><Loader2 :size="12" class="spin" /> {{ s.progressText }}</div>
+                    </div>
+
+                    <div class="sc-right">
+                      <div class="sc-video-box">
+                        <video v-if="s.videoUrl" :src="s.videoUrl" controls playsinline preload="metadata"></video>
+                        <div v-else class="sc-video-empty">
+                          <Video :size="22" />
+                          <span>待生成视频</span>
+                        </div>
+                      </div>
+                      <div v-if="(s.keyframeAssetId || s.keyframeSrc) || s.lastFrameUrl" class="sc-frames-row">
+                        <div
+                          v-if="s.keyframeAssetId || s.keyframeSrc"
+                          class="sc-frame-card"
+                          title="点击放大查看首帧图"
+                          @click="openLightbox({ kind: 'image', src: srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc }), prompt: `镜头 #${idx + 1} 首帧图：${s.keyframePrompt || ''}` })"
+                        >
+                          <img :src="srcOf({ assetId: s.keyframeAssetId, src: s.keyframeSrc })" alt="首帧图" />
+                          <span>首帧图</span>
+                        </div>
+                        <div
+                          v-if="s.lastFrameUrl"
+                          class="sc-frame-card last"
+                          title="点击放大确认抽取的尾帧（供下一镜接戏）"
+                          @click="openLightbox({ kind: 'image', src: s.lastFrameUrl, prompt: `镜头 #${idx + 1} 抽取尾帧` })"
+                        >
+                          <img :src="s.lastFrameUrl" alt="抽取尾帧" />
+                          <span><Link2 :size="9" /> 尾帧</span>
+                          <button
+                            type="button"
+                            class="sc-frame-re"
+                            title="重新抽取尾帧"
+                            :disabled="shotBusyMap[`ext_${s.id}`]"
+                            @click.stop="manualExtractLastFrame(s, idx)"
+                          >
+                            <Loader2 v-if="shotBusyMap[`ext_${s.id}`]" :size="10" class="spin" />
+                            <RefreshCw v-else :size="10" />
+                          </button>
+                        </div>
+                      </div>
+                      <div class="sc-vid-actions">
+                        <button class="btn btn-dark btn-xs full" :disabled="shotBusyMap[`vid_${s.id}`]" @click="generateShotVideo(s, idx)">
+                          <Loader2 v-if="shotBusyMap[`vid_${s.id}`]" :size="12" class="spin" />
+                          <Play v-else :size="12" />
+                          {{ s.videoUrl ? '重新生成视频' : '生成本镜视频' }}
+                        </button>
+                        <button
+                          v-if="s.videoUrl && !s.lastFrameUrl"
+                          type="button"
+                          class="btn btn-xs"
+                          :disabled="shotBusyMap[`ext_${s.id}`]"
+                          title="使用 FFmpeg 抽取本镜最后一帧"
+                          @click="manualExtractLastFrame(s, idx)"
+                        >
+                          <Loader2 v-if="shotBusyMap[`ext_${s.id}`]" :size="11" class="spin" />
+                          抽尾帧
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== 05 拼接导出 ==================== -->
+          <div v-else-if="activeEpisode.step === 'export'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">05</span>
+                <h2>拼接导出</h2>
+              </div>
+              <div class="sh-right">
+                <span class="ff-pill" :class="{ ok: state.server.ffmpeg }">FFmpeg {{ state.server.ffmpeg ? '就绪' : '未检测到' }}</span>
+                <button class="btn btn-dark btn-sm" :disabled="exporting || !exportableShots.length" @click="doExportEpisode">
+                  <Loader2 v-if="exporting" :size="13" class="spin" />
+                  <Download v-else :size="13" />
+                  {{ exporting ? '拼接中…' : `拼接导出 (${exportableShots.filter((s) => s.includeExport !== false).length} 段)` }}
+                </button>
+              </div>
+            </div>
+
+            <div class="export-layout">
+              <div class="export-list">
+                <h3>已出片镜头（勾选参与拼接）</h3>
+                <div v-if="!exportableShots.length" class="inner-empty">
+                  <Film :size="26" />
+                  <strong>还没有可导出的分镜视频</strong>
+                  <p>请先到「04 视频制作」生成至少 1 个镜头的视频。</p>
+                </div>
+                <label v-for="(s, i) in exportableShots" :key="s.id" class="exp-item">
+                  <input v-model="s.includeExport" type="checkbox" />
+                  <video :src="s.videoUrl" muted preload="metadata"></video>
+                  <div class="exp-info">
+                    <strong>#{{ i + 1 }} {{ s.title }}</strong>
+                    <span>{{ s.duration }}s · {{ s.shotSize }}</span>
+                  </div>
+                </label>
+              </div>
+
+              <div class="export-preview">
+                <h3>整集成片预览</h3>
+                <div v-if="activeEpisode.exportedUrl" class="exp-player">
+                  <video :src="activeEpisode.exportedUrl" controls playsinline></video>
+                  <div class="exp-actions">
+                    <button class="btn btn-dark btn-sm" @click="downloadCurrent(activeEpisode.exportedUrl, `${activeDrama.title}-${activeEpisode.title}`)">
+                      <Download :size="13" /> 下载成片
+                    </button>
+                    <button class="btn btn-sm" @click="sendExportToGallery"><Layers :size="13" /> 存到素材库</button>
+                    <button class="btn btn-sm" @click="sendExportToCanvas"><Film :size="13" /> 发送到画布</button>
+                  </div>
+                </div>
+                <div v-else class="inner-empty">
+                  <Play :size="26" />
+                  <strong>尚未导出成片</strong>
+                  <p>点击右上角「拼接导出」，将由本机 FFmpeg 按 {{ activeDrama.aspect }} 画幅统一转码并无缝拼接。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- 素材库选图弹窗 -->
+    <div v-if="galleryPickerFor" class="modal-mask" @click.self="galleryPickerFor = null">
+      <div class="modal-box">
+        <div class="modal-head">
+          <strong>为「{{ galleryPickerFor.name }}」选择参考图</strong>
+          <button class="btn btn-xs" @click="galleryPickerFor = null">关闭</button>
+        </div>
+        <div class="modal-gallery">
+          <button
+            v-for="g in state.gallery.filter((x) => x.kind !== 'video')"
+            :key="g.id"
+            class="mg-item"
+            @click="pickGalleryImage(g)"
+          >
+            <img :src="srcOf(g)" alt="" />
+          </button>
+          <div v-if="!state.gallery.filter((x) => x.kind !== 'video').length" class="inner-empty">素材库暂无图片</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.drama-root { height: 100%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--ink); }
+
+/* 项目列表 */
+.drama-projects { flex: 1; overflow-y: auto; padding: 24px 28px; max-width: 1200px; width: 100%; margin: 0 auto; }
+.dp-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.dp-title { font-size: 22px; font-weight: 700; margin: 0 0 6px; }
+.dp-sub { font-size: 13px; color: var(--muted); margin: 0; }
+.dp-sub code { background: var(--panel-soft); padding: 1px 6px; border-radius: 5px; font-size: 12px; }
+.dp-head-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+.dp-create-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 20px; }
+.dp-form-grid { display: grid; grid-template-columns: 2fr 1.4fr 1fr 0.9fr; gap: 12px; }
+.dp-form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+.dp-create-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+.dp-empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 16px; padding: 56px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--muted); }
+.dp-empty h3 { margin: 0; color: var(--ink); font-size: 16px; }
+.dp-empty p { margin: 0 0 8px; font-size: 13px; max-width: 480px; }
+
+.dp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.dp-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.dp-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.dp-card-top h3 { margin: 0 0 6px; font-size: 15px; }
+.dp-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel-soft); color: var(--ink-2); }
+.dp-ep-list { display: flex; flex-direction: column; gap: 6px; }
+.dp-ep-btn { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; text-align: left; transition: .15s; }
+.dp-ep-btn:hover { border-color: var(--accent-border); background: var(--panel-soft); }
+.ep-tag { font-size: 13px; font-weight: 600; color: var(--ink); }
+.ep-info { font-size: 11.5px; color: var(--muted); }
+.dp-ep-add { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); background: transparent; border: none; cursor: pointer; padding: 4px 6px; }
+.dp-ep-add:hover { color: var(--ink); }
+
+/* 单集 5 步工作台 */
+.ep-shell { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.ep-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-shrink: 0; flex-wrap: wrap; }
+.ep-top-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.ep-back { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); font-size: 12.5px; cursor: pointer; }
+.ep-back:hover { background: var(--panel-soft); }
+.ep-title-block { display: flex; flex-direction: column; gap: 3px; }
+.ep-title-row { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.ep-badge-green { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: rgba(34, 197, 94, .14); color: #15803d; font-weight: 600; }
+.ep-sub-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; }
+.ep-stage-pill { padding: 1px 8px; border-radius: 999px; background: rgba(34, 197, 94, .12); color: #166534; }
+.ep-stat-pill { padding: 1px 6px; border-radius: 6px; background: rgba(234, 179, 8, .18); color: #854d0e; font-weight: 600; }
+.ep-stat-text { color: var(--muted); }
+
+.ep-model-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ep-model-slot { display: flex; align-items: center; gap: 6px; width: 205px; }
+.ms-label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+
+.ep-body { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+.ep-rail { width: 196px; flex-shrink: 0; border-right: 1px solid var(--line); background: var(--panel); padding: 14px 10px; display: flex; flex-direction: column; gap: 16px; overflow-y: auto; }
+.rail-group { display: flex; flex-direction: column; gap: 4px; }
+.rail-g-head { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 8px 6px; }
+.rail-g-head .dot, .ri-dot { width: 16px; height: 16px; border-radius: 999px; border: 1px solid var(--line); display: grid; place-items: center; color: transparent; flex-shrink: 0; }
+.rail-g-head .dot.ok, .ri-dot.ok { border-color: #22c55e; background: rgba(34, 197, 94, .14); color: #16a34a; }
+.rail-item { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border-radius: 10px; border: none; background: transparent; color: var(--ink-2); font-size: 13px; cursor: pointer; text-align: left; transition: .14s; }
+.rail-item:hover { background: var(--panel-soft); color: var(--ink); }
+.rail-item.active { background: var(--panel-soft); color: var(--ink); font-weight: 600; box-shadow: inset 0 0 0 1px var(--line); }
+.rail-item.active .ri-dot { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.rail-item em { margin-left: auto; font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: var(--bg); color: var(--muted); }
+
+.ep-main { flex: 1; min-width: 0; padding: 16px; overflow: hidden; display: flex; flex-direction: column; }
+.stage-card { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+.stage-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.sh-left { display: flex; align-items: center; gap: 10px; }
+.step-num { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: rgba(34, 197, 94, .14); color: #15803d; }
+.sh-left h2 { margin: 0; font-size: 15px; font-weight: 700; }
+.sh-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.skill-select { max-width: 220px; }
+
+.style-strip { display: flex; align-items: flex-end; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--bg); flex-wrap: wrap; }
+.style-strip label { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted); }
+.style-strip label.grow { flex: 1; min-width: 220px; }
+.input.sm { height: 32px; font-size: 12.5px; padding: 0 9px; }
+.input.sm.num { width: 70px; }
+
+.script-editor { flex: 1; min-height: 0; width: 100%; border: none; outline: none; resize: none; padding: 18px 22px; font-size: 14.5px; line-height: 1.85; background: var(--panel); color: var(--ink); font-family: inherit; }
+.stage-foot { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); background: var(--bg); }
+.foot-btns { display: flex; gap: 8px; }
+
+.stage-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px; }
+.inner-empty { padding: 48px 20px; text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.inner-empty strong { color: var(--ink); font-size: 14px; }
+.inner-empty p { margin: 0; font-size: 12.5px; max-width: 440px; }
+
+/* 03 资产卡片 */
+.mini-tabs { display: flex; gap: 4px; margin-left: 8px; }
+.mini-tabs button { border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 8px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
+.mini-tabs button.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+
+.asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px; }
+.asset-card { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--bg); display: flex; flex-direction: column; }
+.ac-thumb { position: relative; aspect-ratio: 4 / 3; background: var(--panel-soft); cursor: pointer; overflow: hidden; }
+.ac-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.ac-placeholder { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.ac-type { position: absolute; top: 8px; left: 8px; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(0, 0, 0, .62); color: #fff; }
+.ac-body { padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.ac-title-row { display: flex; align-items: center; gap: 6px; }
+.ac-name-input { flex: 1; min-width: 0; height: 28px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; font-size: 13px; font-weight: 600; background: var(--panel); color: var(--ink); }
+.ac-type-sel { height: 28px; border: 1px solid var(--line); border-radius: 7px; font-size: 11.5px; background: var(--panel); color: var(--ink); }
+.ac-prompt { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 7px 8px; font-size: 12px; line-height: 1.5; resize: vertical; background: var(--panel); color: var(--ink); font-family: inherit; }
+.ac-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* 04 分镜列表 */
+.shot-list { display: flex; flex-direction: column; gap: 12px; }
+.shot-card { border: 1px solid var(--line); border-radius: 12px; background: var(--bg); padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.shot-card.running { border-color: var(--accent-border); }
+.shot-card.failed { border-color: rgba(239, 68, 68, .45); }
+.sc-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.sc-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; flex: 1; }
+.shot-idx { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: var(--ink); color: var(--bg); }
+.sc-title-input { height: 28px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; font-size: 13px; font-weight: 600; background: var(--panel); color: var(--ink); width: 150px; }
+.dur-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 2px 7px; }
+.dur-chip input { width: 36px; border: none; background: transparent; color: var(--ink); font-size: 12px; text-align: center; }
+.mode-sel { height: 28px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; font-size: 12px; background: var(--panel); color: var(--ink); }
+.sc-head-btns { display: flex; gap: 4px; }
+
+.sc-body { display: grid; grid-template-columns: 1fr 270px; gap: 14px; }
+.sc-model-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 0; }
+.sc-model-slot { display: flex; align-items: center; gap: 6px; width: 230px; }
+.sc-model-slot > span { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.ac-model-row { width: 100%; }
+.sc-left { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.sc-field { display: flex; flex-direction: column; gap: 4px; }
+.sc-field-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); }
+.sc-textarea { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.55; background: var(--panel); color: var(--ink); font-family: inherit; resize: vertical; }
+.tiny-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+.tiny-btn:hover { background: var(--panel-soft); }
+.sc-err { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #dc2626; background: rgba(239, 68, 68, .08); padding: 6px 10px; border-radius: 8px; }
+.sc-prog { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--accent); }
+
+.sc-right { display: flex; flex-direction: column; gap: 8px; }
+.sc-refs-box { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: 9px; border: 1px dashed var(--line); background: var(--panel); }
+.sc-refs-label { font-size: 11px; font-weight: 600; color: var(--muted); }
+.sc-refs-empty { font-size: 11px; color: var(--muted); }
+.sc-refs-empty code { background: var(--panel-soft); padding: 0 4px; border-radius: 4px; }
+.sc-refs-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+.sc-ref-thumb { position: relative; width: 68px; height: 68px; padding: 0; border-radius: 8px; overflow: hidden; border: 1.5px solid var(--line); background: var(--panel-soft); cursor: pointer; flex-shrink: 0; transition: transform .12s, border-color .12s; }
+.sc-ref-thumb:hover { transform: translateY(-1px); border-color: var(--accent, #ff6a3d); }
+.sc-ref-thumb.chain { border-color: #16a34a; }
+.sc-ref-thumb.kf { border-color: #2563eb; }
+.sc-ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sc-ref-thumb span { position: absolute; left: 0; right: 0; bottom: 0; font-size: 9.5px; line-height: 1.3; padding: 2px 3px; background: rgba(0, 0, 0, .68); color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+
+.sc-frames-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 6px; }
+.sc-frame-card { position: relative; height: 74px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); background: var(--panel-soft); cursor: pointer; }
+.sc-frame-card.last { border-color: rgba(22, 163, 74, .55); }
+.sc-frame-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sc-frame-card > span { position: absolute; left: 5px; bottom: 5px; display: inline-flex; align-items: center; gap: 3px; font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(0, 0, 0, .68); color: #fff; }
+.sc-frame-re { position: absolute; top: 4px; right: 4px; width: 20px; height: 20px; border-radius: 999px; border: none; background: rgba(0, 0, 0, .6); color: #fff; display: grid; place-items: center; cursor: pointer; }
+.sc-frame-re:hover { background: var(--accent, #ff6a3d); }
+.sc-video-box { aspect-ratio: 16 / 10; border-radius: 9px; overflow: hidden; background: #0d0f14; border: 1px solid var(--line); display: flex; align-items: center; justify-content: center; }
+.sc-video-box video { width: 100%; height: 100%; object-fit: contain; }
+.sc-video-empty { display: flex; flex-direction: column; align-items: center; gap: 5px; color: #71717a; font-size: 12px; }
+.sc-vid-actions { display: flex; align-items: center; gap: 6px; }
+.chain-ok { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: #16a34a; white-space: nowrap; }
+.chain-toggle { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-size: 12px; color: var(--ink); cursor: pointer; user-select: none; }
+.chain-toggle input { accent-color: #16a34a; cursor: pointer; }
+
+/* 05 导出 */
+.ff-pill { font-size: 11.5px; padding: 3px 9px; border-radius: 999px; background: rgba(239, 68, 68, .12); color: #dc2626; }
+.ff-pill.ok { background: rgba(34, 197, 94, .14); color: #15803d; }
+.export-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px 1fr; overflow: hidden; }
+.export-list { border-right: 1px solid var(--line); padding: 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.export-list h3, .export-preview h3 { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.exp-item { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); cursor: pointer; }
+.exp-item video { width: 64px; height: 42px; object-fit: cover; border-radius: 6px; background: #000; }
+.exp-info { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; }
+.exp-info span { font-size: 11px; color: var(--muted); }
+.export-preview { padding: 16px; overflow-y: auto; display: flex; flex-direction: column; }
+.exp-player { display: flex; flex-direction: column; gap: 12px; max-width: 720px; }
+.exp-player video { width: 100%; max-height: 460px; border-radius: 12px; background: #000; }
+.exp-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* 通用按钮微调 */
+.btn-xs { height: 28px; padding: 0 9px; font-size: 12px; }
+.btn-xs.full { flex: 1; justify-content: center; }
+.btn-accent { background: var(--accent, #ff6a3d); color: #fff; border-color: transparent; }
+.btn.danger { color: #dc2626; border-color: rgba(239, 68, 68, .4); }
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* 素材库选图弹窗 */
+.modal-mask { position: fixed; inset: 0; z-index: 300; background: rgba(0, 0, 0, .5); display: grid; place-items: center; padding: 20px; }
+.modal-box { width: min(680px, 94vw); max-height: 80vh; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.modal-gallery { padding: 14px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
+.mg-item { border: 1px solid var(--line); border-radius: 9px; overflow: hidden; aspect-ratio: 1; padding: 0; cursor: pointer; background: var(--bg); }
+.mg-item img { width: 100%; height: 100%; object-fit: cover; }
+
+@media (max-width: 960px) {
+  .ep-rail { width: 148px; }
+  .sc-body { grid-template-columns: 1fr; }
+  .export-layout { grid-template-columns: 1fr; }
+  .dp-form-grid { grid-template-columns: 1fr 1fr; }
+}
+</style>
