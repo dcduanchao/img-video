@@ -3,11 +3,11 @@ import { computed, ref } from 'vue'
 import {
   ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
-  ChevronUp, ChevronDown, Scissors, FolderOpen, Layers, AlertCircle, Link2,
+  ChevronUp, ChevronDown, Scissors, FolderOpen, Layers, AlertCircle, Link2, Shirt,
 } from 'lucide-vue-next'
 import ModelPicker from './ModelPicker.vue'
 import {
-  state, uid, nowIso, toast, srcOf, openLightbox, downloadCurrent,
+  state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
@@ -273,8 +273,8 @@ function removeDramaAsset(id) {
 async function generateAssetImage(asset) {
   const drama = activeDrama.value
   if (!drama || !asset) return
-  const choice = resolvedImage.value
-  if (!choice.channelId || !choice.model) { toast('请先在顶栏选择图片模型', 'error'); return }
+  const choice = resolveAssetImageChoice(asset)
+  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
   assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
   try {
     const ratio = asset.type === 'scene' ? (drama.aspect || '16:9') : '3:4'
@@ -306,6 +306,28 @@ async function generateAssetImage(asset) {
   }
 }
 
+function resolveShotImageChoice(shot) {
+  if (shot?.imageModel?.channelId && shot?.imageModel?.model) {
+    return resolveChoice(imageGroups.value, shot.imageModel, resolvedImage.value)
+  }
+  return resolvedImage.value
+}
+function resolveShotVideoChoice(shot) {
+  if (shot?.videoModel?.channelId && shot?.videoModel?.model) {
+    return resolveChoice(videoGroups.value, shot.videoModel, resolvedVideo.value)
+  }
+  return resolvedVideo.value
+}
+function setShotImageModel(shot, v) { shot.imageModel = v; persistDramas() }
+function setShotVideoModel(shot, v) { shot.videoModel = v; persistDramas() }
+function setAssetImageModel(asset, v) { asset.imageModel = v; persistDramas() }
+function resolveAssetImageChoice(asset) {
+  if (asset?.imageModel?.channelId && asset?.imageModel?.model) {
+    return resolveChoice(imageGroups.value, asset.imageModel, resolvedImage.value)
+  }
+  return resolvedImage.value
+}
+
 async function batchGenerateAssets() {
   const drama = activeDrama.value
   if (!drama || batchAssetRunning.value) return
@@ -314,11 +336,12 @@ async function batchGenerateAssets() {
   batchAssetRunning.value = true
   let ok = 0
   try {
-    for (const a of targets) {
+    // 并发派发：实际同时请求数由 store.js 按各渠道 maxConcurrent 与多 ComfyUI 地址池自动限流
+    await Promise.all(targets.map(async (a) => {
       await generateAssetImage(a)
       if (a.assetId || a.src) ok++
-    }
-    toast(`批量生成完成：成功 ${ok}/${targets.length}`, 'success')
+    }))
+    toast(`批量并发生成完成：成功 ${ok}/${targets.length}`, 'success')
   } finally {
     batchAssetRunning.value = false
   }
@@ -350,6 +373,21 @@ function pickGalleryImage(item) {
   galleryPickerFor.value = null
   persistDramas()
   toast('已从素材库选定参考图', 'success', 1400)
+}
+function pickOutfitForAsset(asset) {
+  openOutfitPicker({
+    max: 1,
+    initialTab: asset?.type === 'character' ? 'portrait' : 'costume',
+    title: `为「${asset?.name || '资产'}」选择参考图`,
+    onSelect: (picked) => {
+      const r = picked?.[0]
+      if (!r || !asset) return
+      asset.assetId = ''
+      asset.src = r.imageSrc || r.src
+      persistDramas()
+      toast(`已为「${asset.name}」选定穿戴服饰参考图`, 'success', 1400)
+    },
+  })
 }
 
 /* ------------------------------ 04 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
@@ -527,8 +565,8 @@ async function optimizeShotPrompt(shot, idx) {
 async function generateShotKeyframe(shot, idx) {
   const drama = activeDrama.value
   if (!drama || !shot) return
-  const choice = resolvedImage.value
-  if (!choice.channelId || !choice.model) { toast('请先在顶栏选择图片模型', 'error'); return }
+  const choice = resolveShotImageChoice(shot)
+  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
   shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
   try {
     const { references } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
@@ -563,9 +601,9 @@ async function generateShotVideo(shot, idx) {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || !shot) return false
-  const choice = resolvedVideo.value
+  const choice = resolveShotVideoChoice(shot)
   if (!choice.channelId || !choice.model) {
-    toast('请先在顶栏选择视频模型（或在设置中配置视频渠道）', 'error')
+    toast('请先选择视频模型（或在设置中配置视频渠道）', 'error')
     return false
   }
   shot.status = 'running'
@@ -657,25 +695,67 @@ async function generateShotVideo(shot, idx) {
   }
 }
 
+const batchKeyframeRunning = ref(false)
+async function batchGenerateKeyframes() {
+  const ep = activeEpisode.value
+  if (!ep || batchKeyframeRunning.value) return
+  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.keyframeAssetId && !s.keyframeSrc)
+  if (!targets.length) { toast('所有镜头都已有首帧图', 'info'); return }
+  batchKeyframeRunning.value = true
+  let ok = 0
+  try {
+    await Promise.all(targets.map(async ({ s, i }) => {
+      await generateShotKeyframe(s, i)
+      if (s.keyframeAssetId || s.keyframeSrc) ok++
+    }))
+    toast(`批量首帧图完成：成功 ${ok}/${targets.length}`, 'success')
+  } finally {
+    batchKeyframeRunning.value = false
+  }
+}
+
 async function batchGenerateVideos() {
   const ep = activeEpisode.value
   if (!ep || batchVideoRunning.value) return
-  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
-  if (!targets.length) { toast('所有镜头均已出片', 'info'); return }
+  const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
+  if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
   batchVideoRunning.value = true
   stopBatchFlag.value = false
+
+  // 智能链式分组：prev_frame 接戏镜头留在同一串行链内，独立镜头 / 不同场景分成多条链并行执行！
+  const chains = []
+  let currentChain = []
+  for (let i = 0; i < ep.shots.length; i++) {
+    const s = ep.shots[i]
+    const startsNew = i === 0 || s.driveMode !== 'prev_frame'
+    if (startsNew && currentChain.length) {
+      chains.push(currentChain)
+      currentChain = []
+    }
+    if (!s.videoUrl) currentChain.push({ s, i })
+  }
+  if (currentChain.length) chains.push(currentChain)
+
   let ok = 0
-  try {
-    for (const { s, i } of targets) {
-      if (stopBatchFlag.value) { toast('已停止批量生成', 'info'); break }
+  const runChain = async (chain) => {
+    for (const { s, i } of chain) {
+      if (stopBatchFlag.value) break
       const success = await generateShotVideo(s, i)
       if (success) ok++
       else {
-        toast(`镜头 ${i + 1} 未出片，批量链已暂停（可单镜重试后继续）`, 'error', 4000)
+        toast(`镜头 #${i + 1} 失败，该接戏链已暂停（其他独立链继续并发执行）`, 'error', 3600)
         break
       }
     }
-    if (ok > 0) toast(`本批完成 ${ok}/${targets.length} 个镜头`, 'success')
+  }
+
+  try {
+    if (chains.length > 1) {
+      toast(`已拆分为 ${chains.length} 条独立链并发执行（由各渠道并发上限与 ComfyUI 地址池调度）`, 'info', 2600)
+    }
+    await Promise.all(chains.map(runChain))
+    if (stopBatchFlag.value) toast('已停止批量生成', 'info')
+    else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
   } finally {
     batchVideoRunning.value = false
   }
@@ -1063,7 +1143,7 @@ function sendExportToCanvas() {
                 <button class="btn btn-sm" :disabled="batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
                   <Loader2 v-if="batchAssetRunning" :size="13" class="spin" />
                   <ImageIcon v-else :size="13" />
-                  批量生定妆图
+                  {{ batchAssetRunning ? '并发生成中…' : '批量并发生定妆图' }}
                 </button>
                 <button class="btn btn-sm" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
               </div>
@@ -1096,6 +1176,9 @@ function sendExportToCanvas() {
                       <button class="icon-btn sm" title="删除" @click="removeDramaAsset(a.id)"><Trash2 :size="13" /></button>
                     </div>
                     <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
+                    <div class="ac-model-row">
+                      <ModelPicker :groups="imageGroups" :model-value="resolveAssetImageChoice(a)" placeholder="跟随顶栏图片模型" compact @update:model-value="setAssetImageModel(a, $event)" />
+                    </div>
                     <div class="ac-actions">
                       <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id]" @click="generateAssetImage(a)">
                         <Loader2 v-if="assetBusyMap[a.id]" :size="12" class="spin" />
@@ -1104,6 +1187,7 @@ function sendExportToCanvas() {
                       </button>
                       <button class="btn btn-xs" @click="triggerAssetUpload(a)"><Upload :size="12" /> 上传</button>
                       <button class="btn btn-xs" @click="galleryPickerFor = a"><FolderOpen :size="12" /> 素材库</button>
+                      <button class="btn btn-xs" @click="pickOutfitForAsset(a)"><Shirt :size="12" /> 穿戴服饰</button>
                     </div>
                   </div>
                 </article>
@@ -1134,8 +1218,13 @@ function sendExportToCanvas() {
                   <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" @change="toggleAutoChain" />
                   <span>同场景自动尾帧接戏</span>
                 </label>
-                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="!activeEpisode.shots.length" @click="batchGenerateVideos">
-                  <Play :size="13" /> 批量顺序生视频
+                <button class="btn btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
+                  <Loader2 v-if="batchKeyframeRunning" :size="13" class="spin" />
+                  <ImageIcon v-else :size="13" />
+                  {{ batchKeyframeRunning ? '生首帧中…' : '批量并发生首帧' }}
+                </button>
+                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="!activeEpisode.shots.length" title="独立镜头并发执行，接戏镜头自动串行等待尾帧" @click="batchGenerateVideos">
+                  <Play :size="13" /> 批量并发生视频
                 </button>
                 <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> 停止批量</button>
                 <button class="btn btn-sm" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
@@ -1167,6 +1256,17 @@ function sendExportToCanvas() {
                       <button class="icon-btn sm" :disabled="idx === 0" @click="moveShot(idx, -1)"><ChevronUp :size="13" /></button>
                       <button class="icon-btn sm" :disabled="idx === activeEpisode.shots.length - 1" @click="moveShot(idx, 1)"><ChevronDown :size="13" /></button>
                       <button class="icon-btn sm" @click="removeShot(s.id)"><Trash2 :size="13" /></button>
+                    </div>
+                  </div>
+
+                  <div class="sc-model-row">
+                    <div class="sc-model-slot">
+                      <span>首帧模型</span>
+                      <ModelPicker :groups="imageGroups" :model-value="resolveShotImageChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotImageModel(s, $event)" />
+                    </div>
+                    <div class="sc-model-slot">
+                      <span>视频模型</span>
+                      <ModelPicker :groups="videoGroups" :model-value="resolveShotVideoChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotVideoModel(s, $event)" />
                     </div>
                   </div>
 
@@ -1487,6 +1587,10 @@ function sendExportToCanvas() {
 .sc-head-btns { display: flex; gap: 4px; }
 
 .sc-body { display: grid; grid-template-columns: 1fr 270px; gap: 14px; }
+.sc-model-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 2px 0; }
+.sc-model-slot { display: flex; align-items: center; gap: 6px; width: 230px; }
+.sc-model-slot > span { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.ac-model-row { width: 100%; }
 .sc-left { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .sc-field { display: flex; flex-direction: column; gap: 4px; }
 .sc-field-head { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; color: var(--muted); }

@@ -25,7 +25,7 @@ const baseCommands = computed(() => [
     run: () => { createCanvas('未命名画布'); state.view = 'canvas' },
   },
   {
-    id: 'act-templates', group: '快捷操作', title: '打开提示词模板库', hint: '3774 条', icon: LibraryBig,
+    id: 'act-templates', group: '快捷操作', title: '打开提示词模板库', hint: '自建模板', icon: LibraryBig,
     run: () => { state.ui.templateDrawer = true },
   },
   {

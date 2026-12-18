@@ -957,10 +957,28 @@ export async function fetchComfyUserdataWorkflow(apiUrl, relPath) {
   throw new Error(`无法读取 ComfyUI 文件：${cleanRel}`)
 }
 
+function safeComfyFilename(ref) {
+  const mime = String(ref?.blob?.type || '').toLowerCase().split(';')[0].trim()
+  const extByMime = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/bmp': '.bmp',
+  }
+  const orig = String(ref?.name || '').trim()
+  const extMatch = orig.match(/\.(png|jpe?g|webp|gif|bmp)$/i)
+  const ext = extByMime[mime] || (extMatch ? `.${extMatch[1].toLowerCase().replace('jpeg', 'jpg')}` : '.png')
+  // 使用纯 ASCII 安全文件名 + 正确扩展名，避免中文/全角符号或无后缀导致 ComfyUI LoadImage 校验失败
+  return `wx_ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}${ext}`
+}
+
 /** 上传参考图到 ComfyUI（POST /upload/image） */
 async function uploadComfyImage(base, ref) {
   const fd = new FormData()
-  fd.append('image', ref.blob, ref.name || 'reference.png')
+  const filename = safeComfyFilename(ref)
+  fd.append('image', ref.blob, filename)
   fd.append('overwrite', 'true')
   const r = await proxied(`${base}/upload/image`, { method: 'POST', binaryBody: fd, timeoutMs: 30000 })
   if (!r.ok) throw new Error(`上传参考图到 ComfyUI 失败 (HTTP ${r.status})：${r.bodyText?.slice(0, 160)}`)

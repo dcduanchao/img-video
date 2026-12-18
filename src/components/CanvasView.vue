@@ -13,13 +13,13 @@ import '@vue-flow/node-resizer/dist/style.css'
 import {
   MousePointer2, Hand, Type, Sparkles, Clapperboard, Image as ImageIcon, Video,
   FolderOpen, Plus, ChevronDown, Trash2, Undo2, Redo2, Maximize, LayoutGrid,
-  Map as MapIcon, Film, Loader2, Pencil, Check, Eraser, MessageSquare, Send, X,
+  Map as MapIcon, Film, Loader2, Pencil, Check, Eraser, MessageSquare, Send, X, Shirt,
 } from 'lucide-vue-next'
 import {
   state, activeCanvas, createCanvas, deleteCanvas, setActiveCanvas, persistCanvases,
   uid, nowIso, srcOf, resolveChoice, imageGroups, videoGroups, textGroups, findChannel,
-  runImageGeneration, runVideoGeneration, registerAsset, storeDataUrl, openLightbox,
-  downloadCurrent, toast, uploadBlobToServer, pushGalleryItem,
+  getActiveSystemPrompt, runImageGeneration, runVideoGeneration, registerAsset, storeDataUrl,
+  openLightbox, openOutfitPicker, downloadCurrent, toast, uploadBlobToServer, pushGalleryItem,
 } from '../store.js'
 import { chatCompletion } from '../lib/api.js'
 import ModelPicker from './ModelPicker.vue'
@@ -539,6 +539,23 @@ async function importImageList(files, at = null) {
 }
 
 async function onImageFile(e) { await importImageList(e.target.files); e.target.value = '' }
+function pickOutfitToCanvas() {
+  openOutfitPicker({
+    max: 6,
+    onSelect: (picked) => {
+      if (!picked?.length) return
+      const base = centerPos(280, 260)
+      picked.forEach((r, idx) => {
+        addNode({
+          type: 'image', x: base.x + idx * 32, y: base.y + idx * 32, w: 280, h: 320,
+          title: r.name || '穿戴服饰素材', src: r.imageSrc || r.src, status: 'done',
+          meta: { source: 'outfit', galleryKey: r.galleryKey },
+        })
+      })
+      toast(`已添加 ${picked.length} 张穿戴服饰素材到画布`, 'success', 1400)
+    },
+  })
+}
 async function onVideoFile(e) {
   const file = e.target.files?.[0]; e.target.value = ''
   if (!file) return
@@ -673,11 +690,24 @@ const nodeActions = {
 const chatOpen = ref(false)
 const chatModel = ref({ ...(state.settings.promptEnhance || { channelId: '', model: '' }) })
 const resolvedChatModel = computed(() => resolveChoice(textGroups.value, chatModel.value, state.settings.promptEnhance))
+const allSysPrompts = computed(() => state.settings.promptEnhance?.systemPrompts || [])
+const activeSysPrompt = computed(() => getActiveSystemPrompt())
+function setActiveSysPromptId(id) {
+  const pe = state.settings.promptEnhance
+  if (!pe) return
+  pe.activeSystemPromptId = id
+  pe.systemPromptEnabled = Boolean(id)
+}
 const chatInput = ref('')
 const chatBusy = ref(false)
-const chatMessages = ref([
-  { id: 'sys0', role: 'assistant', text: '我是你的画布 AI 助手。告诉我你想生成什么画面或视频，或先在画布上选中参考图节点让我帮你写改图提示词；回复可一键生成文本节点或自动连线的 AI 生图节点。' },
-])
+const INITIAL_CHAT_MSG = { id: 'sys0', role: 'assistant', text: '我是你的画布 AI 助手。告诉我你想生成什么画面或视频，或先在画布上选中参考图节点让我帮你写改图提示词；回复可一键生成文本节点或自动连线的 AI 生图节点。' }
+const chatMessages = ref([INITIAL_CHAT_MSG])
+function resetChat() {
+  if (chatBusy.value) return
+  chatMessages.value = [INITIAL_CHAT_MSG]
+  chatInput.value = ''
+  toast('已清空并开启新会话', 'info', 1200)
+}
 
 const selectedImageNodes = computed(() => {
   const c = canvas.value
@@ -711,12 +741,13 @@ async function sendChat() {
   chatInput.value = ''
   chatBusy.value = true
   try {
-    const history = chatMessages.value.slice(-8).map((m) => ({ role: m.role, content: m.text }))
+    const history = chatMessages.value.filter((m) => m.id !== 'sys0').slice(-8).map((m) => ({ role: m.role, content: m.text }))
     history[history.length - 1] = { role: 'user', content: q + refHint + editHint }
-    const reply = await chatCompletion(channel, choice.model, [
-      { role: 'system', content: '你是专业的 AI 绘画与视频节点工作流提示词顾问。请根据用户的想法（以及选中的图1/图2参考图数量或原节点内容），直接给出高质量、可直接用于生图或生视频的中文提示词正文，简洁精准，不要说多余客套话。' },
-      ...history,
-    ], { temperature: 0.7, maxTokens: 1024 })
+    const enabledSys = getActiveSystemPrompt()
+    const payloadMessages = enabledSys?.prompt
+      ? [{ role: 'system', content: enabledSys.prompt }, ...history]
+      : history
+    const reply = await chatCompletion(channel, choice.model, payloadMessages, { temperature: 0.7, maxTokens: 2048 })
     chatMessages.value.push({ id: uid('m'), role: 'assistant', text: String(reply || '').trim() })
   } catch (err) {
     toast('对话失败：' + (err.message || err), 'error', 3600)
@@ -863,11 +894,23 @@ function onKeyDown(e) {
         <div class="chat-head">
           <strong>AI 视觉助手</strong>
           <div style="display: flex; align-items: center; gap: 4px">
-            <div style="width: 150px">
+            <div style="width: 140px">
               <ModelPicker v-model="chatModel" :groups="textGroups" placeholder="文本模型" compact align="right" />
             </div>
-            <button class="vf-tbtn" @click="chatOpen = false"><X :size="15" /></button>
+            <button class="vf-tbtn" title="清空并开启新会话" :disabled="chatBusy || chatMessages.length <= 1" @click="resetChat"><Eraser :size="14" /></button>
+            <button class="vf-tbtn" title="关闭" @click="chatOpen = false"><X :size="15" /></button>
           </div>
+        </div>
+        <div v-if="allSysPrompts.length" class="chat-ref-bar" style="display: flex; align-items: center; gap: 6px; color: #7c3aed; background: rgba(139, 92, 246, 0.08)">
+          <span style="white-space: nowrap">系统提示词：</span>
+          <select
+            :value="activeSysPrompt?.id || ''"
+            class="chat-sys-sel"
+            @change="setActiveSysPromptId($event.target.value)"
+          >
+            <option value="">未开启</option>
+            <option v-for="p in allSysPrompts" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
         </div>
         <div v-if="selectedImageNodes.length" class="chat-ref-bar">
           <span>已关联 {{ selectedImageNodes.length }} 张选中参考图</span>
@@ -942,6 +985,7 @@ function onKeyDown(e) {
       <button class="dock-btn label" @click="imageInput?.click()"><ImageIcon :size="15" /><span>传图</span></button>
       <button class="dock-btn label" @click="videoInput?.click()"><Video :size="15" /><span>传视频</span></button>
       <button class="dock-btn label" @click="dialog = { type: 'imagePicker' }"><FolderOpen :size="15" /><span>素材库</span></button>
+      <button class="dock-btn label" @click="pickOutfitToCanvas"><Shirt :size="15" /><span>穿戴服饰</span></button>
       <template v-if="selectedVideos.length >= 2">
         <span class="vf-sep"></span>
         <button class="dock-btn label accent" :disabled="composing" @click="composeSelected">
@@ -1209,6 +1253,7 @@ function onKeyDown(e) {
 }
 .chat-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .chat-ref-bar { padding: 5px 12px; font-size: 11px; color: #2563eb; background: rgba(59, 130, 246, 0.08); border-bottom: 1px solid var(--line); }
+.chat-sys-sel { flex: 1; min-width: 0; height: 24px; border: 1px solid rgba(139, 92, 246, 0.3); border-radius: 6px; background: var(--panel); color: var(--ink); font-size: 11px; padding: 0 6px; outline: none; }
 .chat-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
 .chat-msg { max-width: 94%; padding: 8px 11px; border-radius: 11px; font-size: 12.5px; line-height: 1.55; }
 .chat-msg p { margin: 0; white-space: pre-wrap; }

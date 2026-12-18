@@ -13,6 +13,7 @@ import {
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
+import { acquireLane, acquireComfyHost, parseComfyEndpoints, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -112,14 +113,22 @@ function sanitizeSettings(raw) {
     const videoModels = (Array.isArray(c.videoModels) ? c.videoModels : []).filter((m) => m && !isDemoModel(m))
     const textModels = (Array.isArray(c.textModels) ? c.textModels : []).filter((m) => m && !isDemoModel(m))
     if (!models.length && !videoModels.length && !textModels.length) return null
-    return { ...c, protocol: c.protocol === 'demo' ? 'auto' : (c.protocol || 'auto'), models, videoModels, textModels }
+    return {
+      ...c,
+      protocol: c.protocol === 'demo' ? 'auto' : (c.protocol || 'auto'),
+      maxConcurrent: Math.max(1, Math.min(32, Math.floor(Number(c.maxConcurrent) || 3))),
+      models, videoModels, textModels,
+    }
   }
   s.channels = (Array.isArray(s.channels) ? s.channels : []).map(cleanChannel).filter(Boolean)
   if (!s.channels.length) s.channels = JSON.parse(JSON.stringify(DEFAULT_CHANNELS))
   const rawComfy = s.comfyui && typeof s.comfyui === 'object' ? s.comfyui : defaultComfyui()
+  const rawComfyEps = parseComfyEndpoints(rawComfy)
   s.comfyui = {
     enabled: rawComfy.enabled !== false,
-    apiUrl: typeof rawComfy.apiUrl === 'string' && rawComfy.apiUrl.trim() ? rawComfy.apiUrl.trim() : 'http://127.0.0.1:8188',
+    apiUrl: rawComfyEps[0]?.url || 'http://127.0.0.1:8188',
+    apiUrls: rawComfyEps.map((e) => e.raw),
+    perHostConcurrent: Math.max(1, Math.min(8, Math.floor(Number(rawComfy.perHostConcurrent) || 1))),
     workflows: Array.isArray(rawComfy.workflows)
       ? rawComfy.workflows
         .filter((w) => w && typeof w === 'object' && typeof w.jsonText === 'string')
@@ -136,13 +145,18 @@ function sanitizeSettings(raw) {
   }
   const comfyEnabledImgModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && !isComfyVideoWorkflow(w)).map((w) => w.name) : []
   const comfyEnabledVidModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && isComfyVideoWorkflow(w)).map((w) => w.name) : []
+  const comfyIds = rawComfyEps.length > 1 ? rawComfyEps.map((e) => e.id) : [COMFY_CHANNEL_ID]
+  if (rawComfyEps.length > 1) {
+    if (s.defaultImage?.channelId === COMFY_CHANNEL_ID) s.defaultImage.channelId = rawComfyEps[0].id
+    if (s.defaultVideo?.channelId === COMFY_CHANNEL_ID) s.defaultVideo.channelId = rawComfyEps[0].id
+  }
   const imageChannels = [
     ...s.channels.filter((c) => c.enabled !== false && c.models.length),
-    ...(comfyEnabledImgModels.length ? [{ id: COMFY_CHANNEL_ID, models: comfyEnabledImgModels }] : []),
+    ...(comfyEnabledImgModels.length ? comfyIds.map((id) => ({ id, models: comfyEnabledImgModels })) : []),
   ]
   const videoChannels = [
     ...s.channels.filter((c) => c.enabled !== false && c.videoModels.length),
-    ...(comfyEnabledVidModels.length ? [{ id: COMFY_CHANNEL_ID, videoModels: comfyEnabledVidModels }] : []),
+    ...(comfyEnabledVidModels.length ? comfyIds.map((id) => ({ id, videoModels: comfyEnabledVidModels })) : []),
   ]
   const valid = (choice, list, field) => choice && list.some((c) => c.id === choice.channelId && c[field].includes(choice.model))
   if (!valid(s.defaultImage, imageChannels, 'models')) {
@@ -203,7 +217,7 @@ function sanitizeSettings(raw) {
 function freshStudioDraft() {
   const defaults = defaultSettings()
   return {
-    mode: 'text', prompt: '', refs: [], ratio: '1:1', quality: '1k', count: 1, detail: 'auto', compare: false, compareModels: [],
+    mode: 'text', prompt: '', refs: [], ratio: '1:1', quality: '1k', count: 1, detail: 'auto', compare: false, compareModels: [], customParams: [],
     imageChannelId: defaults.defaultImage.channelId, imageModel: defaults.defaultImage.model,
     videoPrompt: '', videoMode: 'text', videoRefs: [], firstFrame: null, lastFrame: null, seconds: 5, vResolution: '720p', vAspect: '16:9',
     vChannelId: defaults.defaultVideo.channelId, vModel: defaults.defaultVideo.model, directorPlan: true, videoPlan: null,
@@ -224,16 +238,19 @@ function normalizeStudioDraft(draft, settings) {
   if (!Array.isArray(d.compareModels)) d.compareModels = []
   d.compareModels = d.compareModels.filter((k) => !String(k).includes('demo-channel') && !String(k).includes('tuantuan-demo'))
   if (!Array.isArray(d.refs)) d.refs = []
+  if (!Array.isArray(d.customParams)) d.customParams = []
   if (!Array.isArray(d.videoRefs)) d.videoRefs = []
   if (typeof d.directorPlan !== 'boolean') d.directorPlan = true
   return d
 }
 
 const initialSettings = sanitizeSettings(load(LS.settings, null) || load(LEGACY_SETTINGS_KEY, null) || defaultSettings())
+const initialStudio = normalizeStudioDraft(load(LS.studio, null), initialSettings)
 
 export const state = reactive({
   ready: false,
   view: 'studio',
+  studioTab: ['text', 'edit', 'video'].includes(initialStudio.mode) ? initialStudio.mode : 'text',
   mobileSidebar: false,
   mobileInspector: false,
   assets: {},
@@ -254,9 +271,9 @@ export const state = reactive({
   activeDramaId: load(LS.activeDrama, ''),
   activeEpisodeId: load(LS.activeEpisode, ''),
   skillEditorId: '',
-  studio: normalizeStudioDraft(load(LS.studio, null), initialSettings),
+  studio: initialStudio,
   ui: {
-    templateDrawer: false, templateSource: 'all', settingsTab: 'channels',
+    templateDrawer: false, templateSource: 'all', settingsTab: 'channels', outfitPicker: null,
     lightbox: null, lightboxList: [], confirm: null, posterEditor: null, stageOpen: null,
     shortcutHelp: false, commandOpen: false,
     theme: load(LS.theme, 'light'),
@@ -282,6 +299,15 @@ export function isComfyVideoWorkflow(wf) {
   }
 }
 
+function buildComfyGroups(comfy, models) {
+  if (!models.length) return []
+  const eps = parseComfyEndpoints(comfy)
+  if (eps.length <= 1) {
+    return [{ id: COMFY_CHANNEL_ID, name: eps[0] ? `ComfyUI · ${eps[0].name}` : 'ComfyUI 本地', models }]
+  }
+  return eps.map((ep) => ({ id: ep.id, name: `ComfyUI #${ep.index + 1} · ${ep.name}`, models }))
+}
+
 export const imageGroups = computed(() => {
   const groups = state.settings.channels
     .filter((c) => c.enabled !== false && Array.isArray(c.models) && c.models.length)
@@ -289,7 +315,7 @@ export const imageGroups = computed(() => {
   const comfy = state.settings.comfyui
   if (comfy?.enabled && Array.isArray(comfy.workflows)) {
     const models = comfy.workflows.filter((w) => w.enabled !== false && w.name && !isComfyVideoWorkflow(w)).map((w) => w.name)
-    if (models.length) groups.push({ id: COMFY_CHANNEL_ID, name: 'ComfyUI 本地', models })
+    groups.push(...buildComfyGroups(comfy, models))
   }
   return groups
 })
@@ -301,7 +327,7 @@ export const videoGroups = computed(() => {
   const comfy = state.settings.comfyui
   if (comfy?.enabled && Array.isArray(comfy.workflows)) {
     const models = comfy.workflows.filter((w) => w.enabled !== false && w.name && isComfyVideoWorkflow(w)).map((w) => w.name)
-    if (models.length) groups.push({ id: COMFY_CHANNEL_ID, name: 'ComfyUI 本地', models })
+    groups.push(...buildComfyGroups(comfy, models))
   }
   return groups
 })
@@ -324,12 +350,16 @@ export function resolveChoice(groups, value, fallback) {
 }
 
 export function findChannel(id) {
-  if (id === COMFY_CHANNEL_ID) {
+  if (isComfyChannelId(id)) {
     const c = state.settings.comfyui || defaultComfyui()
+    const eps = parseComfyEndpoints(c)
+    const idx = comfyEndpointIndexOf(id)
+    const pinned = idx >= 0 ? (eps[idx] || eps[0]) : null
     return {
-      id: COMFY_CHANNEL_ID,
-      name: 'ComfyUI 本地',
-      apiUrl: c.apiUrl || 'http://127.0.0.1:8188',
+      id: pinned ? pinned.id : COMFY_CHANNEL_ID,
+      name: pinned ? `ComfyUI #${pinned.index + 1} · ${pinned.name}` : (eps.length > 1 ? `ComfyUI 自动 (${eps.length}台)` : `ComfyUI · ${eps[0]?.name || '本地'}`),
+      apiUrl: pinned ? pinned.url : (eps[0]?.url || 'http://127.0.0.1:8188'),
+      pinnedComfyUrl: pinned ? pinned.url : '',
       apiKey: '',
       protocol: 'comfyui',
       refLimit: 9,
@@ -390,6 +420,10 @@ export function persistGallery() { persist('gallery', () => state.gallery, 250) 
 export function persistStudio() { persist('studio', () => state.studio, 400) }
 export function persistUsage() { save(LS.usage, state.usage) }
 watch(() => state.studio, () => persistStudio(), { deep: true })
+watch(() => state.studioTab, (tab) => {
+  const mode = tab === 'video' ? 'video' : (tab === 'edit' ? 'edit' : 'text')
+  if (state.studio.mode !== mode) state.studio.mode = mode
+})
 watch(() => state.settings, () => persist('settings', () => state.settings, 300), { deep: true })
 watch(() => state.gallery, () => persistGallery(), { deep: true })
 watch(() => state.history, () => persistHistory(), { deep: true })
@@ -679,7 +713,7 @@ export function updateGalleryTags(item, tags) { item.tags = tags; save(LS.galler
 
 /* ------------------------------ 图像生成 ------------------------------ */
 
-export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null }) {
+export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null, extraParams = null, onProgress = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入画面描述')
   if (clean.length > 4000) throw new Error('提示词超过 4000 字符，请精简描述')
@@ -695,24 +729,51 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
   try {
     const payloadRefs = await Promise.all(refs.map(refToPayload))
     let results = []
-    if (channelId === COMFY_CHANNEL_ID) {
+    let usedChannelName = channel.name
+    if (isComfyChannelId(channelId)) {
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
       if (!wf) throw new Error(`未找到已启用的 ComfyUI 工作流「${model}」`)
+      const poolCfg = channel.pinnedComfyUrl ? { ...comfy, apiUrl: channel.pinnedComfyUrl, apiUrls: [channel.pinnedComfyUrl] } : comfy
+      const eps = parseComfyEndpoints(comfy)
+      const labelOf = (u) => {
+        const hit = eps.find((e) => e.url === u)
+        return hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : u
+      }
       const hasBatchMap = Boolean(wf.mapping?.batchSizePath || String(wf.jsonText || '').includes('{{batch_size}}'))
-      if (hasBatchMap || count === 1) {
-        results = await requestComfyImages(comfy, wf, clean, { ratio, quality, count, detail, comfyOverrides }, payloadRefs)
-      } else {
-        for (let i = 0; i < count; i++) {
-          const part = await requestComfyImages(comfy, wf, clean, { ratio, quality, count: 1, detail, comfyOverrides }, payloadRefs)
-          results.push(...part)
+      const runOneComfy = async (n) => {
+        const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
+          onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
+        })
+        try {
+          usedChannelName = labelOf(slot.url)
+          onProgress?.(`已分配 ${usedChannelName}，正在生图…`)
+          return await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides }, payloadRefs)
+        } finally {
+          slot.release()
         }
+      }
+      if (hasBatchMap || count === 1) {
+        results = await runOneComfy(count)
+      } else {
+        const parts = await Promise.all(Array.from({ length: count }, () => runOneComfy(1)))
+        results = parts.flat()
       }
     } else {
       if (!apiKey && !/127\.0\.0\.1|localhost/.test(channel.apiUrl)) throw new Error(`请先在设置中填写渠道「${channel.name}」的 API Key`)
-      const reqs = []
-      for (let i = 0; i < count; i++) reqs.push(requestImages(channel, model, clean, { ratio, quality, count: 1, detail }, payloadRefs).then((arr) => arr[0]))
-      results = await Promise.all(reqs)
+      const maxConc = Math.max(1, Number(channel.maxConcurrent) || 3)
+      const runOneCloud = async () => {
+        const release = await acquireLane(`img:${channel.id}`, maxConc, (pos) => {
+          onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
+        })
+        try {
+          const arr = await requestImages(channel, model, clean, { ratio, quality, count: 1, detail, extraParams }, payloadRefs)
+          return arr[0]
+        } finally {
+          release()
+        }
+      }
+      results = await Promise.all(Array.from({ length: count }, () => runOneCloud()))
     }
     const items = []
     for (const res of results) {
@@ -730,7 +791,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
       }
       const item = pushHistory({
         id: uid('h'), kind: 'image', assetId, src, prompt: clean, enhancedPrompt: label || undefined, model,
-        channelName: channel.name, ratio: ratio === 'auto' ? '1:1' : ratio, width, height, createdAt: nowIso(), mode,
+        channelName: usedChannelName, ratio: ratio === 'auto' ? '1:1' : ratio, width, height, createdAt: nowIso(), mode,
         status: 'done', refsCount: refs.length,
       })
       if (gallery) addHistoryToGallery(item)
@@ -756,6 +817,19 @@ async function imageDim(assetId, which) {
   const img = new Image()
   await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url })
   return which === 'w' ? img.naturalWidth : img.naturalHeight
+}
+
+/** 获取「设置 → 系统提示词」中当前已开启的系统提示词（未开启则返回 null）。 */
+export function getActiveSystemPrompt() {
+  const cfg = state.settings.promptEnhance
+  if (!cfg?.activeSystemPromptId || !Array.isArray(cfg?.systemPrompts)) return null
+  const item = cfg.systemPrompts.find((p) => p.id === cfg.activeSystemPromptId && p.prompt?.trim())
+  if (!item) return null
+  return {
+    id: item.id,
+    name: item.name || '系统提示词',
+    prompt: item.prompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH),
+  }
 }
 
 export async function enhancePromptText(prompt, override = null) {
@@ -806,20 +880,41 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
     if (firstFrame) refs.first = await refToPayload(firstFrame)
     if (lastFrame) refs.last = await refToPayload(lastFrame)
     if (references.length) refs.references = await Promise.all(references.map(refToPayload))
-    onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
     let res
-    if (channelId === COMFY_CHANNEL_ID) {
+    let usedVidChannelName = channel.name
+    if (isComfyChannelId(channelId)) {
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
       if (!wf) throw new Error(`未找到已启用的 ComfyUI 视频工作流「${model}」`)
-      res = await requestComfyVideo(comfy, wf, clean, { seconds, resolution, aspect }, refs)
+      const poolCfg = channel.pinnedComfyUrl ? { ...comfy, apiUrl: channel.pinnedComfyUrl, apiUrls: [channel.pinnedComfyUrl] } : comfy
+      const eps = parseComfyEndpoints(comfy)
+      const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
+        onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
+      })
+      try {
+        const hit = eps.find((e) => e.url === slot.url)
+        usedVidChannelName = hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : slot.url
+        onProgress?.(`已分配 ${usedVidChannelName}，等待渲染（可能需要数分钟）…`)
+        res = await requestComfyVideo({ ...comfy, apiUrl: slot.url }, wf, clean, { seconds, resolution, aspect }, refs)
+      } finally {
+        slot.release()
+      }
     } else {
-      res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
+      const maxConc = Math.max(1, Number(channel.maxConcurrent) || 3)
+      const release = await acquireLane(`vid:${channel.id}`, maxConc, (pos) => {
+        onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
+      })
+      try {
+        onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
+        res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
+      } finally {
+        release()
+      }
     }
     const url = await persistRemoteVideo(res.url)
     const duration = res.duration || seconds
     const item = pushHistory({
-      id: uid('h'), kind: 'video', src: url, prompt: clean, model, channelName: channel.name, ratio: aspect,
+      id: uid('h'), kind: 'video', src: url, prompt: clean, model, channelName: usedVidChannelName, ratio: aspect,
       createdAt: nowIso(), mode, status: 'done', duration, resolution,
     })
     if (gallery) addHistoryToGallery(item)
@@ -897,19 +992,35 @@ export function addAssetObjectToCanvas(obj = {}) {
 }
 
 export function applyTemplateToPrompt(prompt, mode = 'replace') {
+  const text = String(prompt ?? '')
   if (state.view !== 'studio') state.view = 'studio'
-  if (state.studio.mode === 'video') {
-    state.studio.videoPrompt = mode === 'append' && state.studio.videoPrompt ? `${state.studio.videoPrompt}\n${prompt}` : prompt
+  const activeTab = ['text', 'edit', 'video'].includes(state.studioTab) ? state.studioTab : 'text'
+  if (state.studioTab !== activeTab) state.studioTab = activeTab
+  const isVideo = activeTab === 'video'
+  if (state.studio.mode !== activeTab) state.studio.mode = activeTab
+  if (isVideo) {
+    state.studio.videoPrompt = mode === 'append' && state.studio.videoPrompt ? `${state.studio.videoPrompt}\n${text}` : text
     state.studio.videoPlan = null
   } else {
-    state.studio.prompt = mode === 'append' && state.studio.prompt ? `${state.studio.prompt}\n${prompt}` : prompt
+    state.studio.prompt = mode === 'append' && state.studio.prompt ? `${state.studio.prompt}\n${text}` : text
   }
-  const entry = { id: uid('tpl'), title: prompt.slice(0, 40), prompt, usedAt: Date.now() }
-  state.templatesRecent = [entry, ...state.templatesRecent.filter((x) => x.prompt !== prompt)].slice(0, 24)
-  toast('提示词已填入工作台')
+  const targetLabel = isVideo ? '视频工作台' : '生图工作台'
+  toast(mode === 'append' ? `提示词已追加到${targetLabel}` : `提示词已替换到${targetLabel}`)
 }
 
 /* ------------------------------ 全局操作 ------------------------------ */
+
+export function openOutfitPicker(opts = {}) {
+  state.ui.outfitPicker = {
+    max: Math.max(1, Number(opts.max || 1)),
+    initialTab: opts.initialTab || 'costume',
+    title: opts.title || '穿戴服饰 · 参考素材图库',
+    onSelect: typeof opts.onSelect === 'function' ? opts.onSelect : null,
+  }
+}
+export function closeOutfitPicker() {
+  state.ui.outfitPicker = null
+}
 
 export function openLightbox(item, list = null) {
   if (!item) return
@@ -945,7 +1056,8 @@ export function clearAllData() {
   state.gallery = []
   state.canvases = []
   state.activeCanvasId = ''
-  state.studio = freshStudioDraft()
+  Object.assign(state.studio, freshStudioDraft())
+  state.studioTab = 'text'
   state.templatesRecent = []
   state.usage = { images: 0, videos: 0, byDay: {} }
   state.skills = []

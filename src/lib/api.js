@@ -142,10 +142,25 @@ async function parseImageResponse(r) {
  * 发起一次图像生成。refs: [{ dataUrl, blob, name }]
  * 返回 [{ dataUrl?, url? }]
  */
+function mergeExtraParams(body, extra) {
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return body
+  for (const [k, v] of Object.entries(extra)) {
+    const key = String(k || '').trim()
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype' || v === undefined) continue
+    if (v && typeof v === 'object' && !Array.isArray(v) && body[key] && typeof body[key] === 'object' && !Array.isArray(body[key])) {
+      body[key] = { ...body[key], ...v }
+    } else {
+      body[key] = v
+    }
+  }
+  return body
+}
+
 export async function requestImages(channel, model, prompt, opts = {}, refs = []) {
   const proto = imageProtocol(channel, model)
   const ratio = opts.ratio && opts.ratio !== 'auto' ? opts.ratio : '1:1'
   const count = Number(opts.count || 1)
+  const extra = opts.extraParams && typeof opts.extraParams === 'object' ? opts.extraParams : null
   const api = base(channel)
   const headers = authHeaders(channel)
   let r
@@ -154,6 +169,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
     const size = opts.quality === '4k' ? '4K' : opts.quality === '2k' ? '2K' : '1K'
     const body = { model, prompt, n: count, size, ratio }
     if (refs.length) body.extra_body = { image: refs.map((x) => x.dataUrl), response_format: 'b64_json' }
+    mergeExtraParams(body, extra)
     r = await proxied(`${api}/images/generations`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
     return parseImageResponse(r)
   }
@@ -163,6 +179,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
     const content = refs.map((x) => ({ image: x.dataUrl }))
     content.push({ text: prompt })
     const body = { model, input: { messages: [{ role: 'user', content }] }, parameters: { n: count, size: `${w}*${h}`, watermark: false } }
+    mergeExtraParams(body, extra)
     r = await proxied(`${api}/services/aigc/multimodal-generation/generation`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
     return parseImageResponse(r)
   }
@@ -171,6 +188,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
     const parts = refs.map((x) => ({ inline_data: { mime_type: x.mimeType || 'image/png', data: x.dataUrl.split(',')[1] } }))
     parts.push({ text: prompt })
     const body = { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['IMAGE'], candidateCount: 1 } }
+    mergeExtraParams(body, extra)
     r = await proxied(`${api}/models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
     const imgs = await parseImageResponse(r)
     // 多张通过重复请求补齐
@@ -186,6 +204,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
   if (proto === 'minimax') {
     const aspect = ['1:1', '16:9', '4:3', '3:2', '2:3', '3:4', '9:16', '21:9'].includes(ratio) ? ratio : '1:1'
     const body = { model, prompt, aspect_ratio: aspect, n: Math.min(count, 9), response_format: 'base64', prompt_optimizer: true }
+    mergeExtraParams(body, extra)
     r = await proxied(`${api}/image_generation`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
     return parseImageResponse(r)
   }
@@ -195,6 +214,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
     if (opts.quality === 'auto' || !opts.quality) body.size = opts.quality && opts.quality !== '1k' ? opts.quality.toUpperCase() : '2K'
     else body.size = IMAGE_SIZES[ratio] || '2048x2048'
     if (refs.length) body.image = refs.length === 1 ? refs[0].dataUrl : refs.map((x) => x.dataUrl)
+    mergeExtraParams(body, extra)
     r = await proxied(`${api}/images/generations`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
     return parseImageResponse(r)
   }
@@ -210,6 +230,13 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
     if (quality) fd.append('quality', quality)
     if (refs.length === 1) fd.append('image', refs[0].blob, refs[0].name || 'reference.png')
     else refs.forEach((x) => fd.append('image[]', x.blob, x.name || 'reference.png'))
+    if (extra) {
+      for (const [k, v] of Object.entries(extra)) {
+        const key = String(k || '').trim()
+        if (!key || v === undefined) continue
+        fd.set(key, typeof v === 'object' && v !== null ? JSON.stringify(v) : String(v))
+      }
+    }
     // 不能手动设置 multipart 的 Content-Type（需要 boundary）
     const headersNoCT = { ...headers }
     delete headersNoCT['Content-Type']
@@ -219,6 +246,7 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
   const body = { model, prompt, n: count, size: IMAGE_SIZES[ratio] || '1024x1024' }
   if (quality) body.quality = quality
   if (!/^gpt-image|^chatgpt-image/.test(model)) body.response_format = 'b64_json'
+  mergeExtraParams(body, extra)
   r = await proxied(`${api}/images/generations`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body })
   return parseImageResponse(r)
 }

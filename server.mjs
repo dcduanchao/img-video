@@ -407,6 +407,32 @@ function listLocalSkills() {
 }
 
 const DRAMAS_FILE = path.join(STORAGE, 'dramas.json')
+const TEMPLATES_FILE = path.join(STORAGE, 'templates.json')
+
+function handleTemplatesGet(req, res) {
+  try {
+    if (!fs.existsSync(TEMPLATES_FILE)) return sendJson(res, 200, { categories: [], items: [] })
+    const data = JSON.parse(fs.readFileSync(TEMPLATES_FILE, 'utf8'))
+    sendJson(res, 200, {
+      categories: Array.isArray(data?.categories) ? data.categories : [],
+      items: Array.isArray(data?.items) ? data.items : [],
+    })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleTemplatesPut(req, res) {
+  try {
+    const payload = await readJson(req)
+    const categories = Array.isArray(payload?.categories) ? payload.categories : []
+    const items = Array.isArray(payload?.items) ? payload.items : []
+    fs.writeFileSync(TEMPLATES_FILE, JSON.stringify({ categories, items, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
+    sendJson(res, 200, { ok: true, count: items.length })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
 
 function handleDramasGet(req, res) {
   try {
@@ -620,6 +646,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/skills' && req.method === 'GET') return handleSkillsList(req, res)
     if (p === '/api/dramas' && req.method === 'GET') return handleDramasGet(req, res)
     if (p === '/api/dramas' && req.method === 'PUT') return handleDramasPut(req, res)
+    if (p === '/api/templates' && req.method === 'GET') return handleTemplatesGet(req, res)
+    if (p === '/api/templates' && req.method === 'PUT') return handleTemplatesPut(req, res)
     if (p === '/api/skills/import' && req.method === 'POST') return handleSkillImport(req, res)
     if (p.startsWith('/api/skills/')) {
       const skillId = decodeURIComponent(p.slice('/api/skills/'.length))

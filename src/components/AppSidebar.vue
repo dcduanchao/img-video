@@ -80,9 +80,6 @@ const active = (name) => state.view === name
         <button :class="{ active: active('canvas') }" title="无限画布" @click="go('canvas')">
           <Workflow :size="16" /><span v-if="!collapsed">无限画布</span><span v-if="!collapsed" class="count-pill">{{ state.canvases.length }}</span>
         </button>
-        <button :class="{ active: active('canvas2') }" title="无限画布 2（自由设计板 · LeaferJS）" @click="go('canvas2')">
-          <LayoutGrid :size="16" /><span v-if="!collapsed">无限画布 2</span><span v-if="!collapsed" class="mini-badge">自由</span>
-        </button>
         <button :class="{ active: active('gallery') }" title="素材库" @click="go('gallery')">
           <Images :size="16" /><span v-if="!collapsed">素材库</span><span v-if="!collapsed" class="count-pill">{{ state.gallery.length }}</span>
         </button>
@@ -91,8 +88,8 @@ const active = (name) => state.view === name
       <div v-if="!collapsed" class="side-label" style="margin-top: 18px">工具箱</div>
       <div v-else class="rail-divider"></div>
       <nav class="side-nav compact">
-        <button :class="{ active: state.ui.templateDrawer }" title="提示词模板库 (3774)" @click="state.ui.templateDrawer = true">
-          <LibraryBig :size="15" /><span v-if="!collapsed">提示词模板库</span><span v-if="!collapsed" class="mini-badge">3774</span>
+        <button :class="{ active: state.ui.templateDrawer }" title="我的提示词模板库" @click="state.ui.templateDrawer = true">
+          <LibraryBig :size="15" /><span v-if="!collapsed">提示词模板库</span><span v-if="!collapsed" class="mini-badge">自建</span>
         </button>
         <button :class="{ active: active('skills') }" title="技能工坊" @click="go('skills')">
           <Wand2 :size="15" /><span v-if="!collapsed">技能工坊</span>
