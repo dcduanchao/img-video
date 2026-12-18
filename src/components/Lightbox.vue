@@ -202,6 +202,7 @@ function fmt(iso) {
             <div><span>模型</span><strong>{{ item.model || '—' }}</strong></div>
             <div><span>渠道</span><strong>{{ item.channelName || '—' }}</strong></div>
             <div><span>比例</span><strong>{{ item.ratio || '—' }}</strong></div>
+            <div v-if="item.width && item.height"><span>尺寸</span><strong>{{ item.width }} × {{ item.height }}</strong></div>
             <div><span>时间</span><strong>{{ fmt(item.createdAt) }}</strong></div>
             <div v-if="item.duration"><span>时长</span><strong>{{ item.duration }} 秒</strong></div>
           </div>

@@ -122,7 +122,7 @@ const active = (name) => state.view === name
             </div>
             <div class="recent-info">
               <div class="recent-prompt">{{ item.prompt }}</div>
-              <div class="recent-meta">{{ item.kind === 'video' ? '视频' : '图片' }} · {{ item.model }}</div>
+              <div class="recent-meta">{{ item.kind === 'video' ? '视频' : '图片' }}<template v-if="item.ratio"> · {{ item.ratio }}</template><template v-if="item.width && item.height"> · {{ item.width }}×{{ item.height }}</template> · {{ item.model }}</div>
             </div>
           </button>
           <div v-if="!recent.length" class="recent-empty">还没有作品，开始第一次创作吧</div>

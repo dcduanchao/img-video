@@ -182,6 +182,14 @@ function fmtTime(iso) {
   return `${d.getMonth() + 1}/${d.getDate()} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
 }
 function ratioLabel(r) { return RATIOS.find((x) => x.id === r)?.id || r || '1:1' }
+function specLabel(item) {
+  if (!item) return ''
+  const parts = []
+  if (item.ratio && item.ratio !== 'auto') parts.push(item.ratio)
+  if (item.width && item.height) parts.push(`${item.width}×${item.height}`)
+  else if (item.resolution) parts.push(item.resolution)
+  return parts.join(' · ')
+}
 
 function ratioBoxStyle(id) {
   const parts = String(id || '1:1').split(':').map(Number)
@@ -985,7 +993,9 @@ onMounted(() => {
                 <div class="result-meta">
                   <p class="result-prompt">{{ itemOfSlot(slot).prompt }}</p>
                   <div class="result-tags">
-                    <span>{{ ratioLabel(itemOfSlot(slot).ratio) }}</span><span>{{ itemOfSlot(slot).mode === 'edit' ? '图生图' : '文生图' }}</span>
+                    <span>{{ ratioLabel(itemOfSlot(slot).ratio) }}</span>
+                    <span v-if="itemOfSlot(slot).width && itemOfSlot(slot).height">{{ itemOfSlot(slot).width }}×{{ itemOfSlot(slot).height }}</span>
+                    <span>{{ itemOfSlot(slot).mode === 'edit' ? '图生图' : '文生图' }}</span>
                     <button class="meta-link" @click="useResultAsPrompt(itemOfSlot(slot))">复用提示词</button>
                     <button class="meta-link" @click="addHistoryToCanvas(itemOfSlot(slot))">加入画布</button>
                   </div>
@@ -1130,6 +1140,7 @@ onMounted(() => {
           </button>
           <div class="h-body">
             <button class="h-prompt" @click="openLightbox(item, filteredHistory)">{{ item.prompt }}</button>
+            <div v-if="specLabel(item)" class="h-spec"><span>{{ specLabel(item) }}</span></div>
             <div class="h-meta">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }} · {{ item.model }} · {{ fmtTime(item.createdAt) }}</div>
             <div class="h-actions">
               <button @click="restoreHistory(item)"><RotateCcw :size="11" /> 恢复</button>
@@ -1407,6 +1418,8 @@ onMounted(() => {
 .h-body { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .h-prompt { font-size: 11.5px; color: var(--ink-2); line-height: 1.45; text-align: left; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 33px; }
 .h-prompt:hover { color: var(--ink); }
+.h-spec { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
+.h-spec span { font-size: 9.5px; font-weight: 600; color: var(--ink-2); background: var(--panel-hover); border-radius: 4px; padding: 0 5px; line-height: 15px; font-variant-numeric: tabular-nums; }
 .h-meta { font-size: 9.5px; color: var(--muted-2); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .h-actions { display: flex; align-items: center; gap: 3px; margin-top: 4px; opacity: .35; transition: .15s; }
 .history-card:hover .h-actions, .history-card.selected .h-actions { opacity: 1; }

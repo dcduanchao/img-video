@@ -12,15 +12,44 @@ import crypto from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
+import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.PORT || 8787)
-const STORAGE = path.join(ROOT, 'storage')
-const SKILLS_DIR = path.join(ROOT, 'skills')
+const HOST = String(process.env.HOST || '0.0.0.0').trim() || '0.0.0.0'
+const STORAGE = path.resolve(String(process.env.STORAGE_DIR || path.join(ROOT, 'storage')))
+const SKILLS_DIR = path.resolve(String(process.env.SKILLS_DIR || path.join(ROOT, 'skills')))
+const SKILLS_BUILTIN_DIR = path.join(ROOT, 'skills-builtin')
+const DB_PATH = path.resolve(String(process.env.DB_PATH || path.join(STORAGE, 'wanxiang.db')))
 const DIST = path.join(ROOT, 'dist')
 const OUTFIT_CACHE = path.join(STORAGE, 'outfit')
+const ACCESS_TOKEN = String(process.env.ACCESS_TOKEN || '').trim()
+const SESSION_COOKIE = 'wx_session'
+const SESSION_TTL_SEC = Math.max(3600, Number(process.env.SESSION_TTL_DAYS || 30) * 86400)
+
 for (const dir of ['uploads', 'videos', 'tmp', 'outfit']) fs.mkdirSync(path.join(STORAGE, dir), { recursive: true })
 fs.mkdirSync(SKILLS_DIR, { recursive: true })
+
+// Docker 挂载空 skills 卷时，从内置技能种子补齐默认 SKILL.md（不覆盖用户已有修改）
+if (fs.existsSync(SKILLS_BUILTIN_DIR)) {
+  try {
+    for (const ent of fs.readdirSync(SKILLS_BUILTIN_DIR, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue
+      const srcFile = path.join(SKILLS_BUILTIN_DIR, ent.name, 'SKILL.md')
+      const dstDir = path.join(SKILLS_DIR, ent.name)
+      const dstFile = path.join(dstDir, 'SKILL.md')
+      if (fs.existsSync(srcFile) && !fs.existsSync(dstFile)) {
+        fs.mkdirSync(dstDir, { recursive: true })
+        fs.copyFileSync(srcFile, dstFile)
+      }
+    }
+  } catch (err) {
+    console.warn('[skills] 初始化内置技能失败:', err.message)
+  }
+}
+
+const dbStore = createDatabase(DB_PATH, STORAGE)
+const SESSION_SECRET = dbStore.getOrCreateSessionSecret()
 
 function resolveMediaBin(name, envKey) {
   const fromEnv = String(process.env[envKey] || '').trim()
@@ -191,8 +220,8 @@ function readBody(req, limit = 80 * 1024 * 1024) {
   })
 }
 
-async function readJson(req) {
-  const raw = await readBody(req)
+async function readJson(req, limit) {
+  const raw = await readBody(req, limit)
   if (!raw.length) return {}
   return JSON.parse(raw.toString('utf8'))
 }
@@ -406,13 +435,237 @@ function listLocalSkills() {
   return list
 }
 
-const DRAMAS_FILE = path.join(STORAGE, 'dramas.json')
-const TEMPLATES_FILE = path.join(STORAGE, 'templates.json')
+/* ---------------------------------------------------------------------------
+ * 单用户访问鉴权（通过环境变量 ACCESS_TOKEN 开启）
+ * ------------------------------------------------------------------------- */
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8')
+  const bb = Buffer.from(String(b || ''), 'utf8')
+  if (ba.length !== bb.length) return false
+  return crypto.timingSafeEqual(ba, bb)
+}
+
+function parseCookies(req) {
+  const header = String(req.headers.cookie || '')
+  const out = {}
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=')
+    if (idx <= 0) continue
+    const k = part.slice(0, idx).trim()
+    const v = part.slice(idx + 1).trim()
+    try { out[k] = decodeURIComponent(v) } catch { out[k] = v }
+  }
+  return out
+}
+
+function signSession(expSec) {
+  const payload = `v1.${expSec}`
+  const sig = crypto.createHmac('sha256', `${SESSION_SECRET}:${ACCESS_TOKEN}`).update(payload).digest('base64url')
+  return `${payload}.${sig}`
+}
+
+function verifySession(token) {
+  if (!token || typeof token !== 'string') return false
+  const parts = token.split('.')
+  if (parts.length !== 3 || parts[0] !== 'v1') return false
+  const expSec = Number(parts[1])
+  if (!Number.isFinite(expSec) || expSec <= Math.floor(Date.now() / 1000)) return false
+  const expected = signSession(expSec)
+  return safeEqual(token, expected)
+}
+
+function isAuthenticated(req) {
+  if (!ACCESS_TOKEN) return true
+  const auth = String(req.headers.authorization || '')
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const bearer = auth.slice(7).trim()
+    if (safeEqual(bearer, ACCESS_TOKEN)) return true
+  }
+  const cookies = parseCookies(req)
+  return verifySession(cookies[SESSION_COOKIE])
+}
+
+function shouldUseSecureCookie(req) {
+  const cfg = String(process.env.COOKIE_SECURE || 'auto').toLowerCase()
+  if (cfg === 'true' || cfg === '1') return true
+  if (cfg === 'false' || cfg === '0') return false
+  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https'
+}
+
+function handleAuthStatus(req, res) {
+  sendJson(res, 200, {
+    authRequired: Boolean(ACCESS_TOKEN),
+    authenticated: isAuthenticated(req),
+  })
+}
+
+async function handleAuthLogin(req, res) {
+  if (!ACCESS_TOKEN) {
+    return sendJson(res, 200, { ok: true, authRequired: false, authenticated: true })
+  }
+  try {
+    const payload = await readJson(req, 16 * 1024)
+    const candidate = String(payload?.password ?? payload?.token ?? '').trim()
+    if (!candidate || !safeEqual(candidate, ACCESS_TOKEN)) {
+      return sendJson(res, 401, { error: '访问密码错误' })
+    }
+    const expSec = Math.floor(Date.now() / 1000) + SESSION_TTL_SEC
+    const cookieVal = signSession(expSec)
+    const flags = [
+      `${SESSION_COOKIE}=${encodeURIComponent(cookieVal)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${SESSION_TTL_SEC}`,
+      ...(shouldUseSecureCookie(req) ? ['Secure'] : []),
+    ]
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Set-Cookie': flags.join('; '),
+    })
+    res.end(JSON.stringify({ ok: true, authRequired: true, authenticated: true }))
+  } catch (err) {
+    sendJson(res, 400, { error: String(err.message || err) })
+  }
+}
+
+function handleAuthLogout(req, res) {
+  const flags = [
+    `${SESSION_COOKIE}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+    ...(shouldUseSecureCookie(req) ? ['Secure'] : []),
+  ]
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Set-Cookie': flags.join('; '),
+  })
+  res.end(JSON.stringify({ ok: true }))
+}
+
+/* ---------------------------------------------------------------------------
+ * SQLite 状态与资产接口
+ * ------------------------------------------------------------------------- */
+function handleStateBootstrap(req, res) {
+  try {
+    sendJson(res, 200, dbStore.getBootstrap())
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleStateKvPut(req, res, key) {
+  try {
+    if (!ALLOWED_KV_KEYS.has(key)) return sendJson(res, 400, { error: `不支持的配置键：${key}` })
+    const payload = await readJson(req)
+    dbStore.setKv(key, payload?.value ?? null)
+    sendJson(res, 200, { ok: true, key })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleStateCollectionPut(req, res, name) {
+  try {
+    if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
+    const payload = await readJson(req)
+    const items = Array.isArray(payload?.items) ? payload.items : []
+    const count = dbStore.replaceCollection(name, items)
+    sendJson(res, 200, { ok: true, name, count })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleStateClear(req, res) {
+  try {
+    dbStore.clearAll()
+    sendJson(res, 200, { ok: true })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleAssetsList(req, res) {
+  try {
+    sendJson(res, 200, { assets: dbStore.listAssets() })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleAssetCreate(req, res) {
+  try {
+    const body = await readBody(req)
+    const type = String(req.headers['content-type'] || 'application/octet-stream').split(';')[0].trim()
+    const extFromType = {
+      'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
+      'image/avif': '.avif', 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov',
+    }[type]
+    const origName = decodeURIComponent(String(req.headers['x-filename'] || 'asset'))
+    const rawId = decodeURIComponent(String(req.headers['x-asset-id'] || '')).trim()
+    const id = /^[a-z0-9][a-z0-9_-]{1,80}$/i.test(rawId) ? rawId : `asset_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`
+    const ext = extFromType || (path.extname(origName).toLowerCase().replace(/[^a-z0-9.]/g, '') || '.bin')
+    const fileName = `${id}${ext}`
+    const relPath = `uploads/${fileName}`
+    const absPath = safeStoragePath(relPath)
+    if (!absPath) return sendJson(res, 400, { error: '无效的资产路径' })
+    fs.writeFileSync(absPath, body)
+    const kind = type.startsWith('video/') || ['.mp4', '.webm', '.mov'].includes(ext)
+      ? 'video'
+      : (type.startsWith('image/') ? 'image' : 'file')
+    const rec = dbStore.putAssetRecord({
+      id,
+      kind,
+      relPath,
+      mime: type,
+      name: origName,
+      size: body.length,
+    })
+    sendJson(res, 200, { asset: rec })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleAssetDelete(req, res, id) {
+  try {
+    const removed = dbStore.deleteAssetRecord(id)
+    if (removed?.relPath) {
+      const abs = safeStoragePath(removed.relPath)
+      if (abs && fs.existsSync(abs)) {
+        try { fs.unlinkSync(abs) } catch {}
+      }
+    }
+    sendJson(res, 200, { ok: true, id })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleBackupDb(req, res) {
+  try {
+    const stamp = new Date().toISOString().slice(0, 10)
+    const tmpBackup = path.join(STORAGE, 'tmp', `wanxiang-${crypto.randomUUID()}.db`)
+    dbStore.db.exec(`VACUUM INTO '${tmpBackup.replace(/'/g, "''")}'`)
+    const buf = fs.readFileSync(tmpBackup)
+    try { fs.unlinkSync(tmpBackup) } catch {}
+    res.writeHead(200, {
+      'Content-Type': 'application/x-sqlite3',
+      'Content-Length': buf.length,
+      'Content-Disposition': `attachment; filename="wanxiang-${stamp}.db"`,
+    })
+    res.end(buf)
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
 
 function handleTemplatesGet(req, res) {
   try {
-    if (!fs.existsSync(TEMPLATES_FILE)) return sendJson(res, 200, { categories: [], items: [] })
-    const data = JSON.parse(fs.readFileSync(TEMPLATES_FILE, 'utf8'))
+    const data = dbStore.getKv('templates', { categories: [], items: [] }) || { categories: [], items: [] }
     sendJson(res, 200, {
       categories: Array.isArray(data?.categories) ? data.categories : [],
       items: Array.isArray(data?.items) ? data.items : [],
@@ -427,7 +680,7 @@ async function handleTemplatesPut(req, res) {
     const payload = await readJson(req)
     const categories = Array.isArray(payload?.categories) ? payload.categories : []
     const items = Array.isArray(payload?.items) ? payload.items : []
-    fs.writeFileSync(TEMPLATES_FILE, JSON.stringify({ categories, items, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
+    dbStore.setKv('templates', { categories, items, updatedAt: new Date().toISOString() })
     sendJson(res, 200, { ok: true, count: items.length })
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) })
@@ -436,10 +689,7 @@ async function handleTemplatesPut(req, res) {
 
 function handleDramasGet(req, res) {
   try {
-    if (!fs.existsSync(DRAMAS_FILE)) return sendJson(res, 200, { dramas: [] })
-    const raw = fs.readFileSync(DRAMAS_FILE, 'utf8')
-    const data = JSON.parse(raw)
-    sendJson(res, 200, { dramas: Array.isArray(data?.dramas) ? data.dramas : (Array.isArray(data) ? data : []) })
+    sendJson(res, 200, { dramas: dbStore.listCollection('dramas') })
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) })
   }
@@ -449,8 +699,8 @@ async function handleDramasPut(req, res) {
   try {
     const payload = await readJson(req)
     const dramas = Array.isArray(payload?.dramas) ? payload.dramas : []
-    fs.writeFileSync(DRAMAS_FILE, JSON.stringify({ dramas, updatedAt: new Date().toISOString() }, null, 2), 'utf8')
-    sendJson(res, 200, { ok: true, count: dramas.length })
+    const count = dbStore.replaceCollection('dramas', dramas)
+    sendJson(res, 200, { ok: true, count })
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) })
   }
@@ -636,8 +886,48 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS' }); res.end(); return }
     if (p === '/api/health') {
       const probe = spawnSync(FFMPEG_BIN, ['-version'], { encoding: 'utf8' })
-      return sendJson(res, 200, { ok: true, ffmpeg: probe.status === 0, ffmpegBin: probe.status === 0 ? FFMPEG_BIN : '', version: '1.0.0', time: Date.now() })
+      return sendJson(res, 200, {
+        ok: true,
+        ffmpeg: probe.status === 0,
+        ffmpegBin: probe.status === 0 ? FFMPEG_BIN : '',
+        db: true,
+        authRequired: Boolean(ACCESS_TOKEN),
+        authenticated: isAuthenticated(req),
+        version: '1.0.0',
+        time: Date.now(),
+      })
     }
+    if (p === '/api/auth/status' && req.method === 'GET') return handleAuthStatus(req, res)
+    if (p === '/api/auth/login' && req.method === 'POST') return handleAuthLogin(req, res)
+    if (p === '/api/auth/logout' && req.method === 'POST') return handleAuthLogout(req, res)
+
+    // 除公开健康检查与登录接口外，其余 /api/* 与 /storage/* 均需通过鉴权（仅在配置 ACCESS_TOKEN 时生效）
+    if ((p.startsWith('/api/') || p.startsWith('/storage/')) && !isAuthenticated(req)) {
+      if (p.startsWith('/storage/')) {
+        res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Unauthorized')
+        return
+      }
+      return sendJson(res, 401, { error: '未登录或会话已过期', authRequired: true })
+    }
+
+    if (p === '/api/state/bootstrap' && req.method === 'GET') return handleStateBootstrap(req, res)
+    if (p === '/api/state/clear' && req.method === 'POST') return handleStateClear(req, res)
+    if (p.startsWith('/api/state/kv/') && req.method === 'PUT') {
+      const key = decodeURIComponent(p.slice('/api/state/kv/'.length))
+      return handleStateKvPut(req, res, key)
+    }
+    if (p.startsWith('/api/state/collection/') && req.method === 'PUT') {
+      const name = decodeURIComponent(p.slice('/api/state/collection/'.length))
+      return handleStateCollectionPut(req, res, name)
+    }
+    if (p === '/api/assets' && req.method === 'GET') return handleAssetsList(req, res)
+    if (p === '/api/assets' && req.method === 'POST') return handleAssetCreate(req, res)
+    if (p.startsWith('/api/assets/') && req.method === 'DELETE') {
+      const assetId = decodeURIComponent(p.slice('/api/assets/'.length))
+      return handleAssetDelete(req, res, assetId)
+    }
+    if (p === '/api/backup/db' && req.method === 'GET') return handleBackupDb(req, res)
     if (p === '/api/proxy' && req.method === 'POST') return handleProxy(req, res)
     if (p === '/api/download' && req.method === 'GET') return handleDownload(req, res, urlObj)
     if (p === '/api/upload' && req.method === 'POST') return handleUpload(req, res)
@@ -676,6 +966,18 @@ const server = http.createServer(async (req, res) => {
   }
 })
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`[wanxiang] API + storage ready on http://127.0.0.1:${PORT}`)
+server.listen(PORT, HOST, () => {
+  console.log(`[wanxiang] API + SQLite ready on http://${HOST}:${PORT}`)
+  console.log(`[wanxiang] storage=${STORAGE} db=${DB_PATH} auth=${ACCESS_TOKEN ? 'ENABLED' : 'OFF'}`)
 })
+
+function shutdown(signal) {
+  console.log(`[wanxiang] received ${signal}, shutting down...`)
+  server.close(() => {
+    try { dbStore.close() } catch {}
+    process.exit(0)
+  })
+  setTimeout(() => process.exit(0), 5000).unref()
+}
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))

@@ -20,6 +20,7 @@ import Lightbox from './components/Lightbox.vue'
 import ToastHost from './components/ToastHost.vue'
 import ShortcutHelp from './components/ShortcutHelp.vue'
 import CommandPalette from './components/CommandPalette.vue'
+import LoginGate from './components/LoginGate.vue'
 
 const views = {
   studio: StudioView, gallery: GalleryView, canvas: CanvasView, drama: DramaView, ecommerce: EcommerceView, outfit: OutfitView,
@@ -53,7 +54,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 </script>
 
 <template>
-  <div class="app-shell">
+  <LoginGate v-if="state.auth.required && !state.auth.authenticated && state.ready" />
+  <div v-else class="app-shell">
     <div v-if="state.mobileSidebar" class="mobile-scrim" @click="state.mobileSidebar = false"></div>
     <AppSidebar />
     <div class="main-shell">

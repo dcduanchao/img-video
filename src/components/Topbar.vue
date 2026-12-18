@@ -1,9 +1,9 @@
 <script setup>
 import {
   Menu, LibraryBig, Keyboard, Sparkles, Images, Workflow, ShoppingBag, Shirt, Presentation, Flame,
-  Search, Sun, Moon, PanelLeftClose, PanelLeftOpen, Settings, Film,
+  Search, Sun, Moon, PanelLeftClose, PanelLeftOpen, Settings, Film, LogOut,
 } from 'lucide-vue-next'
-import { state, toggleTheme, toggleSidebar } from '../store.js'
+import { state, toggleTheme, toggleSidebar, logoutSession } from '../store.js'
 
 const items = [
   { id: 'studio', label: '影像创作', icon: Sparkles },
@@ -62,6 +62,7 @@ const active = (id) => state.view === id
         <Moon v-else :size="16" />
       </button>
       <button class="icon-btn" title="快捷键 (?)" @click="state.ui.shortcutHelp = true"><Keyboard :size="16" /></button>
+      <button v-if="state.auth.required && state.auth.authenticated" class="icon-btn" title="退出登录" @click="logoutSession"><LogOut :size="16" /></button>
       <button
         class="conn-pill"
         :class="{ ok: state.server.ok }"

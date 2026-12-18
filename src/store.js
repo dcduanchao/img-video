@@ -281,7 +281,8 @@ export const state = reactive({
     historyCollapsed: !!load(LS.historyCollapsed, false),
   },
   toast: null,
-  server: { ok: false, ffmpeg: false },
+  server: { ok: false, ffmpeg: false, db: false },
+  auth: { checked: false, required: false, authenticated: true },
 })
 
 /* ------------------------------ 计算属性 ------------------------------ */
@@ -376,27 +377,72 @@ export function srcOf(item) {
   return ''
 }
 
-/* ------------------------------ 本地持久化 ------------------------------ */
+/* ------------------------------ 本地 + SQLite 持久化 ------------------------------ */
+
+let hydrating = false
+const canSyncServer = () => !hydrating && state.server.ok && state.server.db && state.auth.authenticated
+const kvTimers = {}
+const colTimers = {}
+
+function handlePossible401(res) {
+  if (res && res.status === 401 && state.auth.required) {
+    state.auth.authenticated = false
+  }
+}
+
+function syncKvToServer(key, value, delay = 350) {
+  if (!canSyncServer()) return
+  clearTimeout(kvTimers[key])
+  const run = async () => {
+    if (!canSyncServer()) return
+    try {
+      const r = await fetch(`/api/state/kv/${encodeURIComponent(key)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ value: typeof value === 'function' ? value() : value }),
+      })
+      handlePossible401(r)
+    } catch {}
+  }
+  if (delay <= 0) run()
+  else kvTimers[key] = setTimeout(run, delay)
+}
+
+function syncCollectionToServer(name, items, delay = 450) {
+  if (!canSyncServer()) return
+  clearTimeout(colTimers[name])
+  const run = async () => {
+    if (!canSyncServer()) return
+    try {
+      const r = await fetch(`/api/state/collection/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: typeof items === 'function' ? items() : items }),
+      })
+      handlePossible401(r)
+    } catch {}
+  }
+  if (delay <= 0) run()
+  else colTimers[name] = setTimeout(run, delay)
+}
 
 const timers = {}
 function persist(key, value, delay = 250) {
+  if (hydrating) return
   clearTimeout(timers[key])
   const storageKey = LS[key] || key
-  timers[key] = setTimeout(() => save(storageKey, typeof value === 'function' ? value() : value), delay)
-}
-let dramaDiskTimer = null
-function syncDramasToDisk() {
-  clearTimeout(dramaDiskTimer)
-  dramaDiskTimer = setTimeout(() => {
-    if (!state.server.ok) return
-    fetch('/api/dramas', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dramas: state.dramas }),
-    }).catch(() => {})
-  }, 600)
+  timers[key] = setTimeout(() => {
+    const val = typeof value === 'function' ? value() : value
+    save(storageKey, val)
+    if (['history', 'gallery', 'canvases', 'dramas'].includes(key)) {
+      syncCollectionToServer(key, val, 0)
+    } else if (['settings', 'studio', 'usage', 'templatesRecent', 'skills', 'activeCanvas', 'activeDrama', 'activeEpisode'].includes(key)) {
+      syncKvToServer(key, val, 0)
+    }
+  }, delay)
 }
 export function persistAll(immediate = false) {
+  if (hydrating) return
   save(LS.settings, state.settings)
   save(LS.history, state.history)
   save(LS.gallery, state.gallery)
@@ -409,16 +455,36 @@ export function persistAll(immediate = false) {
   save(LS.dramas, state.dramas)
   save(LS.activeDrama, state.activeDramaId)
   save(LS.activeEpisode, state.activeEpisodeId)
+  if (canSyncServer()) {
+    const d = immediate ? 0 : 120
+    syncKvToServer('settings', state.settings, d)
+    syncKvToServer('studio', state.studio, d)
+    syncKvToServer('usage', state.usage, d)
+    syncKvToServer('templatesRecent', state.templatesRecent, d)
+    syncKvToServer('skills', state.skills, d)
+    syncKvToServer('activeCanvas', state.activeCanvasId, d)
+    syncKvToServer('activeDrama', state.activeDramaId, d)
+    syncKvToServer('activeEpisode', state.activeEpisodeId, d)
+    syncCollectionToServer('history', state.history, d)
+    syncCollectionToServer('gallery', state.gallery, d)
+    syncCollectionToServer('canvases', state.canvases, d)
+    syncCollectionToServer('dramas', state.dramas, d)
+  }
 }
 export function persistDramas() {
+  if (hydrating) return
   save(LS.dramas, state.dramas)
-  syncDramasToDisk()
+  syncCollectionToServer('dramas', () => state.dramas, 500)
 }
 export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
 export function persistHistory() { persist('history', () => state.history, 250) }
 export function persistGallery() { persist('gallery', () => state.gallery, 250) }
 export function persistStudio() { persist('studio', () => state.studio, 400) }
-export function persistUsage() { save(LS.usage, state.usage) }
+export function persistUsage() {
+  if (hydrating) return
+  save(LS.usage, state.usage)
+  syncKvToServer('usage', () => state.usage, 250)
+}
 watch(() => state.studio, () => persistStudio(), { deep: true })
 watch(() => state.studioTab, (tab) => {
   const mode = tab === 'video' ? 'video' : (tab === 'edit' ? 'edit' : 'text')
@@ -429,9 +495,10 @@ watch(() => state.gallery, () => persistGallery(), { deep: true })
 watch(() => state.history, () => persistHistory(), { deep: true })
 watch(() => state.canvases, () => persistCanvases(), { deep: true })
 watch(() => state.dramas, () => persistDramas(), { deep: true })
-watch(() => state.activeDramaId, (v) => save(LS.activeDrama, v))
-watch(() => state.activeEpisodeId, (v) => save(LS.activeEpisode, v))
-watch(() => state.templatesRecent, () => save(LS.templatesRecent, state.templatesRecent), { deep: true })
+watch(() => state.activeCanvasId, (v) => { if (!hydrating) { save(LS.activeCanvas, v); syncKvToServer('activeCanvas', v, 200) } })
+watch(() => state.activeDramaId, (v) => { if (!hydrating) { save(LS.activeDrama, v); syncKvToServer('activeDrama', v, 200) } })
+watch(() => state.activeEpisodeId, (v) => { if (!hydrating) { save(LS.activeEpisode, v); syncKvToServer('activeEpisode', v, 200) } })
+watch(() => state.templatesRecent, () => { if (!hydrating) { save(LS.templatesRecent, state.templatesRecent); syncKvToServer('templatesRecent', state.templatesRecent, 300) } }, { deep: true })
 
 /* ------------------------------ 启动与资产 ------------------------------ */
 
@@ -453,36 +520,167 @@ export function toggleHistoryPanel() {
   save(LS.historyCollapsed, state.ui.historyCollapsed)
 }
 
+async function uploadAssetBlob(id, blob, meta = {}) {
+  const r = await fetch('/api/assets', {
+    method: 'POST',
+    headers: {
+      'Content-Type': blob.type || meta.mime || 'application/octet-stream',
+      'X-Asset-Id': encodeURIComponent(id),
+      'X-Filename': encodeURIComponent(meta.name || `${id}.png`),
+    },
+    body: blob,
+  })
+  handlePossible401(r)
+  if (!r.ok) throw new Error(`上传资产失败 (${r.status})`)
+  const j = await r.json()
+  return j.asset
+}
+
+async function migrateLocalToServer(localAssets) {
+  try {
+    for (const a of localAssets || []) {
+      if (!a?.id || !a?.blob) continue
+      try {
+        const rec = await uploadAssetBlob(a.id, a.blob, { name: a.name, mime: a.mime })
+        if (rec) state.assets[a.id] = { url: rec.url, blob: a.blob, mime: rec.mime, name: rec.name }
+      } catch {}
+    }
+    const pushKv = (k, v) => fetch(`/api/state/kv/${encodeURIComponent(k)}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ value: v }),
+    }).catch(() => {})
+    const pushCol = (c, items) => fetch(`/api/state/collection/${encodeURIComponent(c)}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ items }),
+    }).catch(() => {})
+    await Promise.all([
+      pushKv('settings', state.settings),
+      pushKv('studio', state.studio),
+      pushKv('usage', state.usage),
+      pushKv('templatesRecent', state.templatesRecent),
+      pushKv('skills', state.skills),
+      pushKv('activeCanvas', state.activeCanvasId),
+      pushKv('activeDrama', state.activeDramaId),
+      pushKv('activeEpisode', state.activeEpisodeId),
+      pushCol('history', state.history),
+      pushCol('gallery', state.gallery),
+      pushCol('canvases', state.canvases),
+      pushCol('dramas', state.dramas),
+    ])
+    toast('已将当前浏览器本地数据自动迁移至服务端 SQLite', 'info', 3600)
+  } catch (e) {
+    console.warn('[migrate] failed', e)
+  }
+}
+
+async function hydrateFromServer() {
+  let localAssets = []
+  try {
+    localAssets = await loadAllAssets()
+    for (const a of localAssets) state.assets[a.id] = { url: URL.createObjectURL(a.blob), blob: a.blob, mime: a.mime, name: a.name }
+  } catch (e) { console.warn('load assets failed', e) }
+
+  if (state.server.ok && state.server.db && state.auth.authenticated) {
+    try {
+      const br = await fetch('/api/state/bootstrap')
+      if (br.status === 401) {
+        state.auth.authenticated = false
+        return
+      }
+      if (br.ok) {
+        const boot = await br.json()
+        const hasLocalData = Boolean(
+          localStorage.getItem(LS.settings)
+          || state.history.length
+          || state.gallery.length
+          || state.canvases.length
+          || state.dramas.length
+          || localAssets.length,
+        )
+        if (boot.hasData) {
+          hydrating = true
+          try {
+            const kv = boot.kv || {}
+            if (kv.settings) state.settings = sanitizeSettings(kv.settings)
+            if (kv.studio) Object.assign(state.studio, normalizeStudioDraft(kv.studio, state.settings))
+            state.studioTab = ['text', 'edit', 'video'].includes(state.studio.mode) ? state.studio.mode : 'text'
+            if (kv.usage) state.usage = kv.usage
+            if (Array.isArray(kv.templatesRecent)) state.templatesRecent = kv.templatesRecent
+            if (Array.isArray(kv.skills)) state.skills = kv.skills
+            if (typeof kv.activeCanvas === 'string') state.activeCanvasId = kv.activeCanvas
+            if (typeof kv.activeDrama === 'string') state.activeDramaId = kv.activeDrama
+            if (typeof kv.activeEpisode === 'string') state.activeEpisodeId = kv.activeEpisode
+            state.history = Array.isArray(boot.history) ? boot.history : []
+            state.gallery = Array.isArray(boot.gallery) ? boot.gallery : []
+            state.canvases = Array.isArray(boot.canvases) ? boot.canvases : []
+            state.dramas = Array.isArray(boot.dramas) ? boot.dramas : []
+            for (const a of boot.assets || []) {
+              const prev = state.assets[a.id]
+              state.assets[a.id] = { url: a.url, blob: prev?.blob || null, mime: a.mime || prev?.mime || '', name: a.name || prev?.name || '' }
+            }
+          } finally {
+            hydrating = false
+          }
+          // 同步刷新一份 localStorage 缓存用于离线兜底
+          save(LS.settings, state.settings)
+          save(LS.history, state.history)
+          save(LS.gallery, state.gallery)
+          save(LS.canvases, state.canvases)
+          save(LS.dramas, state.dramas)
+          save(LS.usage, state.usage)
+          save(LS.studio, state.studio)
+        } else if (hasLocalData) {
+          await migrateLocalToServer(localAssets)
+        }
+      }
+    } catch (e) {
+      console.warn('[bootstrap] failed', e)
+    }
+  }
+
+  await refreshLocalSkills()
+  if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
+}
+
+export async function loginWithPassword(password) {
+  const r = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  const j = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(j.error || '访问密码错误')
+  state.auth.authenticated = true
+  state.ready = false
+  await hydrateFromServer()
+  state.ready = true
+  return true
+}
+
+export async function logoutSession() {
+  try { await fetch('/api/auth/logout', { method: 'POST' }) } catch {}
+  state.auth.authenticated = false
+}
+
+let unloadBound = false
 export async function initStore() {
   document.documentElement.setAttribute('data-theme', state.ui.theme === 'dark' ? 'dark' : 'light')
   try {
-    const assets = await loadAllAssets()
-    for (const a of assets) state.assets[a.id] = { url: URL.createObjectURL(a.blob), blob: a.blob, mime: a.mime, name: a.name }
-  } catch (e) { console.warn('load assets failed', e) }
-  try {
     const r = await fetch('/api/health')
     const j = await r.json()
-    state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg }
-  } catch { state.server = { ok: false, ffmpeg: false } }
-  await refreshLocalSkills()
-  // 从磁盘备份恢复/同步短剧数据（防止浏览器缓存清理或超限丢失）
-  if (state.server.ok) {
-    try {
-      const dr = await fetch('/api/dramas')
-      if (dr.ok) {
-        const dj = await dr.json()
-        const diskDramas = Array.isArray(dj?.dramas) ? dj.dramas : []
-        if (!state.dramas.length && diskDramas.length) {
-          state.dramas = diskDramas
-          save(LS.dramas, state.dramas)
-        } else if (state.dramas.length && !diskDramas.length) {
-          syncDramasToDisk()
-        }
-      }
-    } catch {}
+    state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg, db: !!j.db }
+    state.auth = { checked: true, required: !!j.authRequired, authenticated: !j.authRequired || !!j.authenticated }
+  } catch {
+    state.server = { ok: false, ffmpeg: false, db: false }
+    state.auth = { checked: true, required: false, authenticated: true }
   }
-  if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
-  if (typeof window !== 'undefined') {
+
+  if (state.auth.required && !state.auth.authenticated) {
+    state.ready = true
+    return
+  }
+
+  await hydrateFromServer()
+  if (typeof window !== 'undefined' && !unloadBound) {
+    unloadBound = true
     window.addEventListener('beforeunload', () => {
       try { persistAll(true) } catch {}
     })
@@ -566,6 +764,18 @@ export function openSkillInWorkshop(skillId) {
 
 export async function registerAsset(blob, meta = {}) {
   const id = uid('asset')
+  if (state.server.ok && state.server.db && state.auth.authenticated) {
+    try {
+      const rec = await uploadAssetBlob(id, blob, meta)
+      if (rec?.url) {
+        state.assets[id] = { url: rec.url, blob, mime: rec.mime || blob.type || meta.mime || '', name: rec.name || meta.name || '' }
+        putAsset(id, blob, meta).catch(() => {})
+        return id
+      }
+    } catch (e) {
+      console.warn('[registerAsset] server upload failed, fallback to IndexedDB:', e)
+    }
+  }
   await putAsset(id, blob, meta)
   state.assets[id] = { url: URL.createObjectURL(blob), blob, mime: blob.type || meta.mime || '', name: meta.name || '' }
   return id
@@ -579,7 +789,13 @@ export async function storeDataUrl(dataUrl, meta = {}) {
 async function refToPayload(ref) {
   let blob = null, dataUrl = ref.dataUrl || ''
   if (ref.assetId && state.assets[ref.assetId]) {
-    blob = state.assets[ref.assetId].blob
+    blob = state.assets[ref.assetId].blob || null
+    if (!blob && state.assets[ref.assetId].url) {
+      const r = await fetch(state.assets[ref.assetId].url)
+      if (!r.ok) throw new Error(`读取参考图失败：${ref.name || ref.assetId}`)
+      blob = await r.blob()
+      state.assets[ref.assetId].blob = blob
+    }
   } else if (ref.imageSrc || ref.src) {
     // 图库素材：缩略图用于界面预览，提交生成时读取高分辨率原图
     const source = ref.imageSrc || ref.src
@@ -789,9 +1005,10 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
           try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
         } catch { src = res.url }
       }
+      const finalRatio = ratio && ratio !== 'auto' ? ratio : inferRatioFromWH(width, height)
       const item = pushHistory({
         id: uid('h'), kind: 'image', assetId, src, prompt: clean, enhancedPrompt: label || undefined, model,
-        channelName: usedChannelName, ratio: ratio === 'auto' ? '1:1' : ratio, width, height, createdAt: nowIso(), mode,
+        channelName: usedChannelName, ratio: finalRatio, width, height, createdAt: nowIso(), mode,
         status: 'done', refsCount: refs.length,
       })
       if (gallery) addHistoryToGallery(item)
@@ -808,6 +1025,21 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
     if (task) { task.status = 'failed'; task.error = String(e.message || e); task.finishedAt = Date.now() }
     throw e
   }
+}
+
+function inferRatioFromWH(w, h) {
+  if (!w || !h) return '1:1'
+  const val = w / h
+  const known = [
+    ['1:1', 1], ['3:4', 3 / 4], ['4:3', 4 / 3], ['2:3', 2 / 3], ['3:2', 3 / 2],
+    ['9:16', 9 / 16], ['16:9', 16 / 9], ['21:9', 21 / 9],
+  ]
+  for (const [label, target] of known) {
+    if (Math.abs(val - target) / target < 0.04) return label
+  }
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a)
+  const g = gcd(Math.round(w), Math.round(h))
+  return `${Math.round(w / g)}:${Math.round(h / g)}`
 }
 
 async function imageDim(assetId, which) {
@@ -1069,8 +1301,12 @@ export function clearAllData() {
   state.assets = {}
   clearAssets().catch(() => {})
   for (const key of Object.keys(localStorage)) if (key.startsWith('wanxiang.') || key.startsWith('tuantuan.')) localStorage.removeItem(key)
-  persistAll()
-  toast('已清空全部本地数据')
+  if (state.server.ok && state.server.db && state.auth.authenticated) {
+    fetch('/api/state/clear', { method: 'POST' }).catch(() => {}).finally(() => persistAll(true))
+  } else {
+    persistAll()
+  }
+  toast('已清空全部数据')
 }
 
 export { RATIOS, nowIso }

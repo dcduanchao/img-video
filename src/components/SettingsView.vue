@@ -1116,6 +1116,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <div class="data-card-head"><div><h3>本地数据</h3><p>共 {{ state.history.length }} 条历史 · {{ state.gallery.length }} 件素材 · {{ state.canvases.length }} 张画布</p></div><Database :size="18" /></div>
               <div class="data-actions">
                 <button class="btn" @click="exportData"><Download :size="14" /> 导出 JSON 备份</button>
+                <a v-if="state.server.db" class="btn" style="text-decoration: none" href="/api/backup/db" download><Database :size="14" /> 下载 SQLite 数据库</a>
                 <button class="btn" @click="resetConfirm = true"><RotateCcw :size="14" /> 清空全部数据</button>
               </div>
               <div class="data-stat-row"><div><span>历史记录</span><strong>{{ state.history.length }}</strong></div><div><span>素材库</span><strong>{{ state.gallery.length }}</strong></div><div><span>画布</span><strong>{{ state.canvases.length }}</strong></div><div><span>已用资产</span><strong>{{ Object.keys(state.assets).length }}</strong></div></div>
