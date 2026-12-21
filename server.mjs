@@ -24,6 +24,13 @@ const DB_PATH = path.resolve(String(process.env.DB_PATH || path.join(STORAGE, 'w
 const DIST = path.join(ROOT, 'dist')
 const OUTFIT_CACHE = path.join(STORAGE, 'outfit')
 const ACCESS_TOKEN = String(process.env.ACCESS_TOKEN || '').trim()
+const COMFYUI_BASIC_AUTH = ['true', '1', 'yes'].includes(String(process.env.COMFYUI_BASIC_AUTH || '').trim().toLowerCase())
+const COMFYUI_AUTH_USER = String(process.env.COMFYUI_AUTH_USER || '').trim()
+const COMFYUI_AUTH_PASS = String(process.env.COMFYUI_AUTH_PASS || '')
+const COMFYUI_AUTH_ENABLED = COMFYUI_BASIC_AUTH && Boolean(COMFYUI_AUTH_USER || COMFYUI_AUTH_PASS)
+const COMFYUI_AUTH_HEADER = COMFYUI_AUTH_ENABLED
+  ? `Basic ${Buffer.from(`${COMFYUI_AUTH_USER}:${COMFYUI_AUTH_PASS}`, 'utf8').toString('base64')}`
+  : ''
 const SESSION_COOKIE = 'wx_session'
 const SESSION_TTL_SEC = Math.max(3600, Number(process.env.SESSION_TTL_DAYS || 30) * 86400)
 
@@ -265,6 +272,51 @@ function safeStoragePath(rel) {
   return abs
 }
 
+const COMFY_PATH_RE = /^\/(?:system_stats|prompt|history(?:\/|$)|view(?:\/|$)|upload\/image|free|queue|object_info|api\/manager\/|api\/userdata\/|userdata\/)/i
+
+function isConfiguredComfyOrigin(origin) {
+  try {
+    const settings = dbStore.getKv('settings', null)
+    const comfy = settings?.comfyui
+    if (!comfy) return false
+    const rawList = []
+    if (Array.isArray(comfy.apiUrls)) rawList.push(...comfy.apiUrls)
+    else if (typeof comfy.apiUrls === 'string') rawList.push(...comfy.apiUrls.split(/[\r\n,]+/))
+    if (comfy.apiUrl) rawList.push(comfy.apiUrl)
+    for (const item of rawList) {
+      const line = String(item || '').trim()
+      if (!line) continue
+      const sep = line.search(/[|｜]/)
+      const urlPart = sep > 0 ? line.slice(sep + 1).trim() : line
+      try {
+        if (new URL(urlPart).origin === origin) return true
+      } catch {}
+    }
+  } catch {}
+  return false
+}
+
+/** 提取 URL 内嵌的 user:pass 或按 .env COMFYUI_BASIC_AUTH 开关自动附带 HTTP Basic Authorization 头。 */
+function prepareUpstreamFetch(parsed, headers = {}) {
+  const outHeaders = { ...headers }
+  const cleanUrl = new URL(parsed.toString())
+  const hasAuth = Object.keys(outHeaders).some((k) => k.toLowerCase() === 'authorization')
+  if (cleanUrl.username || cleanUrl.password) {
+    if (!hasAuth) {
+      const user = decodeURIComponent(cleanUrl.username)
+      const pass = decodeURIComponent(cleanUrl.password)
+      outHeaders.Authorization = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`
+    }
+    cleanUrl.username = ''
+    cleanUrl.password = ''
+  } else if (COMFYUI_AUTH_ENABLED && !hasAuth) {
+    if (COMFY_PATH_RE.test(cleanUrl.pathname) || isConfiguredComfyOrigin(cleanUrl.origin)) {
+      outHeaders.Authorization = COMFYUI_AUTH_HEADER
+    }
+  }
+  return { url: cleanUrl.toString(), headers: outHeaders }
+}
+
 async function handleProxy(req, res) {
   try {
     const payload = await readJson(req)
@@ -282,9 +334,10 @@ async function handleProxy(req, res) {
     else if (payload.body !== undefined && payload.body !== null) body = typeof payload.body === 'string' ? payload.body : JSON.stringify(payload.body)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), Number(payload.timeoutMs || 300000))
+    const up = prepareUpstreamFetch(parsed, headers)
     let upstream
     try {
-      upstream = await fetch(parsed.toString(), { method: payload.method || 'GET', headers, body, signal: controller.signal })
+      upstream = await fetch(up.url, { method: payload.method || 'GET', headers: up.headers, body, signal: controller.signal })
     } finally { clearTimeout(timer) }
     const buf = Buffer.from(await upstream.arrayBuffer())
     const contentType = upstream.headers.get('content-type') || ''
@@ -312,7 +365,8 @@ async function handleDownload(req, res, urlObj) {
   let parsed
   try { parsed = new URL(target) } catch { res.writeHead(400); res.end('bad url'); return }
   try {
-    const upstream = await fetch(parsed.toString())
+    const up = prepareUpstreamFetch(parsed)
+    const upstream = await fetch(up.url, { headers: up.headers })
     if (!upstream.ok) { res.writeHead(upstream.status); res.end('upstream error'); return }
     const buf = Buffer.from(await upstream.arrayBuffer())
     const type = upstream.headers.get('content-type') || 'application/octet-stream'
@@ -373,7 +427,8 @@ async function resolveClip(clip, tmpDir, index) {
   let parsed
   try { parsed = new URL(input) } catch { throw new Error(`第 ${index + 1} 段地址无效`) }
   const out = path.join(tmpDir, `input-${index}${path.extname(parsed.pathname) || '.mp4'}`)
-  const upstream = await fetch(parsed.toString())
+  const up = prepareUpstreamFetch(parsed)
+  const upstream = await fetch(up.url, { headers: up.headers })
   if (!upstream.ok) throw new Error(`第 ${index + 1} 段下载失败 (${upstream.status})`)
   fs.writeFileSync(out, Buffer.from(await upstream.arrayBuffer()))
   return out
@@ -891,6 +946,7 @@ const server = http.createServer(async (req, res) => {
         ffmpeg: probe.status === 0,
         ffmpegBin: probe.status === 0 ? FFMPEG_BIN : '',
         db: true,
+        comfyAuth: COMFYUI_AUTH_ENABLED,
         authRequired: Boolean(ACCESS_TOKEN),
         authenticated: isAuthenticated(req),
         version: '1.0.0',
@@ -968,7 +1024,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`[wanxiang] API + SQLite ready on http://${HOST}:${PORT}`)
-  console.log(`[wanxiang] storage=${STORAGE} db=${DB_PATH} auth=${ACCESS_TOKEN ? 'ENABLED' : 'OFF'}`)
+  console.log(`[wanxiang] storage=${STORAGE} db=${DB_PATH} auth=${ACCESS_TOKEN ? 'ENABLED' : 'OFF'} comfyAuth=${COMFYUI_AUTH_ENABLED ? 'ON' : 'OFF'}`)
 })
 
 function shutdown(signal) {

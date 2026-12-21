@@ -18,6 +18,9 @@ services:
       - ACCESS_TOKEN=${ACCESS_TOKEN:-}
       - SESSION_TTL_DAYS=${SESSION_TTL_DAYS:-30}
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+      - COMFYUI_BASIC_AUTH=${COMFYUI_BASIC_AUTH:-false}
+      - COMFYUI_AUTH_USER=${COMFYUI_AUTH_USER:-}
+      - COMFYUI_AUTH_PASS=${COMFYUI_AUTH_PASS:-}
     volumes:
       # 持久化 SQLite 数据库 (wanxiang.db) 与所有上传/生成的图片、视频
       - ./data/storage:/app/storage
