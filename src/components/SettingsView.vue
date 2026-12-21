@@ -1891,11 +1891,16 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 @keyframes rot { to { transform: rotate(360deg); } }
 @media (max-width: 1100px) { .default-grid, .data-grid, .enhance-card { grid-template-columns: 1fr; } }
 @media (max-width: 900px) {
-  .settings-layout { padding: 0 14px 18px; flex-direction: column; overflow-y: auto; }
-  .set-tabs { width: 100%; display: flex; gap: 4px; overflow-x: auto; padding: 7px; flex-shrink: 0; }
-  .set-tabs > button { width: auto; white-space: nowrap; flex-shrink: 0; margin: 0; }
+  .settings-layout { padding: 0 12px calc(18px + env(safe-area-inset-bottom, 0px)); flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch; gap: 12px; }
+  .set-tabs { width: 100%; display: flex; gap: 4px; overflow-x: auto; padding: 6px; flex-shrink: 0; }
+  .set-tabs > button { width: auto; white-space: nowrap; flex-shrink: 0; margin: 0; height: 35px; font-size: 12px; }
   .set-tabs .chev, .set-help, .set-server { display: none; }
-  .set-main { overflow: visible; flex: none; }
+  .set-main { overflow: visible; flex: none; padding: 0; }
+  .sec-head { flex-wrap: wrap; gap: 10px; }
+  .channel-grid, .sp-grid { grid-template-columns: 1fr; }
+  .data-stat-row { grid-template-columns: repeat(2, 1fr); }
   .preset-grid, .form-grid.two { grid-template-columns: 1fr; }
+  .modal-scrim { padding: 10px; }
+  .modal-head, .modal-body, .modal-foot { padding-left: 14px; padding-right: 14px; }
 }
 </style>

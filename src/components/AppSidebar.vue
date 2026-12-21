@@ -2,13 +2,12 @@
 import { computed } from 'vue'
 import {
   Plus, Sparkles, Clapperboard, Workflow, Images, LibraryBig, Wand2, ShoppingBag, Shirt,
-  Presentation, Flame, Settings, Gauge, Video, LayoutGrid, ChevronRight, Film,
+  Presentation, Flame, Settings, Gauge, LayoutGrid, ChevronRight, Film, X,
 } from 'lucide-vue-next'
-import { state, srcOf, openLightbox, createCanvas, setActiveCanvas } from '../store.js'
+import { state, createCanvas, setActiveCanvas } from '../store.js'
 
-const recent = computed(() => state.history.slice(0, 3))
 const totalCreated = computed(() => state.usage.images + state.usage.videos)
-const collapsed = computed(() => state.ui.sidebarCollapsed)
+const collapsed = computed(() => state.ui.sidebarCollapsed && !state.mobileSidebar)
 
 function go(view, opts = {}) {
   state.view = view
@@ -58,6 +57,7 @@ const active = (name) => state.view === name
         </div>
       </div>
       <span v-if="!collapsed" class="vue-tag">Vue 3</span>
+      <button v-if="state.mobileSidebar" class="icon-btn mobile-close" title="关闭导航" @click="state.mobileSidebar = false"><X :size="17" /></button>
     </div>
 
     <button class="new-btn" :title="collapsed ? '开始新创作' : ''" @click="newCreation">
@@ -109,25 +109,6 @@ const active = (name) => state.view === name
       </nav>
 
       <template v-if="!collapsed">
-        <div class="side-label recent-label">
-          <span>最近生成</span>
-          <button class="link-btn" @click="go('studio', { tab: 'text' })">全部</button>
-        </div>
-        <div class="recent-list">
-          <button v-for="item in recent" :key="item.id" class="recent-item" @click="openLightbox(item, state.history)">
-            <div class="recent-thumb">
-              <video v-if="item.kind === 'video'" :src="srcOf(item)" muted />
-              <img v-else :src="srcOf(item)" alt="" loading="lazy" />
-              <span v-if="item.kind === 'video'" class="thumb-play"><Video :size="11" /></span>
-            </div>
-            <div class="recent-info">
-              <div class="recent-prompt">{{ item.prompt }}</div>
-              <div class="recent-meta">{{ item.kind === 'video' ? '视频' : '图片' }}<template v-if="item.ratio"> · {{ item.ratio }}</template><template v-if="item.width && item.height"> · {{ item.width }}×{{ item.height }}</template> · {{ item.model }}</div>
-            </div>
-          </button>
-          <div v-if="!recent.length" class="recent-empty">还没有作品，开始第一次创作吧</div>
-        </div>
-
         <div class="side-label" style="margin-top: 16px">我的画布</div>
         <div class="canvas-quick">
           <button v-for="c in state.canvases.slice(0, 3)" :key="c.id" class="canvas-mini" :class="{ active: c.id === state.activeCanvasId }" @click="setActiveCanvas(c.id); go('canvas')">
@@ -200,19 +181,7 @@ const active = (name) => state.view === name
 .chev { margin-left: auto; opacity: .35; }
 .count-pill { margin-left: auto; font-size: 11px; background: var(--panel-hover); color: var(--muted); border-radius: 99px; padding: 1px 7px; font-weight: 600; }
 .mini-badge { margin-left: auto; font-size: 10px; font-weight: 600; color: var(--muted); background: var(--panel-hover); border-radius: 5px; padding: 0 5px; line-height: 17px; }
-.recent-label { display: flex; align-items: center; justify-content: space-between; margin-top: 18px; }
-.link-btn { font-size: 11px; color: var(--muted); font-weight: 500; padding: 0 2px; }
-.link-btn:hover { color: var(--accent-deep); }
-.recent-list { display: flex; flex-direction: column; gap: 4px; }
-.recent-item { display: flex; align-items: center; gap: 9px; padding: 5px 6px; border-radius: 9px; text-align: left; transition: .15s; }
-.recent-item:hover { background: var(--panel-hover); }
-.recent-thumb { width: 38px; height: 38px; border-radius: 7px; overflow: hidden; background: var(--panel-soft); flex-shrink: 0; position: relative; }
-.recent-thumb img, .recent-thumb video { width: 100%; height: 100%; object-fit: cover; }
-.thumb-play { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; background: rgba(0,0,0,.28); }
-.recent-info { min-width: 0; }
-.recent-prompt { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
-.recent-meta { font-size: 10.5px; color: var(--muted-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; margin-top: 1px; }
-.recent-empty { font-size: 12px; color: var(--muted-2); padding: 8px 8px 2px; }
+.mobile-close { display: none; width: 30px; height: 30px; }
 .canvas-quick { display: flex; flex-direction: column; gap: 2px; }
 .canvas-mini { display: flex; align-items: center; gap: 8px; padding: 6px 9px; border-radius: 8px; font-size: 12px; color: var(--ink-2); text-align: left; transition: .15s; }
 .canvas-mini:hover { background: var(--panel-hover); }
@@ -239,7 +208,9 @@ const active = (name) => state.view === name
 .server-state i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted-2); }
 .server-state.ok i { background: var(--green); box-shadow: 0 0 0 3px rgba(32, 177, 90, .14); }
 @media (max-width: 900px) {
-  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: 248px !important; transform: translateX(-102%); transition: transform .25s ease; box-shadow: var(--shadow-lg); z-index: 90; align-items: stretch !important; }
+  .sidebar { position: fixed; left: 0; top: 0; bottom: 0; width: min(276px, 82vw) !important; transform: translateX(-104%); transition: transform .25s ease; box-shadow: var(--shadow-lg); z-index: 90; align-items: stretch !important; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   .sidebar.open { transform: translateX(0); }
+  .vue-tag { display: none; }
+  .mobile-close { display: inline-flex; }
 }
 </style>

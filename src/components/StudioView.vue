@@ -1440,15 +1440,28 @@ onMounted(() => {
 @media (max-width: 1080px) {
   .history-panel, .history-rail { display: none; }
 }
+@media (hover: none), (max-width: 760px) {
+  .art-actions { opacity: 1; transform: none; }
+  .h-actions { opacity: 1; }
+}
 @media (max-width: 760px) {
   .starter-grid { grid-template-columns: 1fr; }
-  .studio { flex-direction: column; overflow-y: auto; height: 100%; }
-  .studio-left { width: 100%; flex-shrink: 0; }
-  .studio-stage { flex: 1; min-height: 520px; }
+  .studio { flex-direction: column; overflow-y: auto; -webkit-overflow-scrolling: touch; height: 100%; padding: 10px 10px calc(18px + env(safe-area-inset-bottom, 0px)); gap: 10px; }
+  .studio-left { width: 100%; flex-shrink: 0; overflow: visible; border-radius: 14px; }
+  .left-scroll { overflow: visible; padding: 12px; gap: 12px; }
+  .left-bottom { border-radius: 0 0 14px 14px; }
+  .studio-stage { flex: 0 0 auto; min-height: 360px; overflow: visible; border-radius: 14px; }
+  .stage-scroll { overflow: visible; padding: 14px 12px 18px; }
+  .stage-blank { min-height: 300px; padding: 18px 10px; }
+  .two-col, .frame-pair { grid-template-columns: 1fr; }
+  .comfy-num-grid { grid-template-columns: 1fr 1fr; }
+  .compare-list { grid-template-columns: 1fr; }
+  .gen-kbd { display: none; }
   .inspo-grid { grid-template-columns: 1fr 1fr; grid-auto-rows: 132px; }
   .inspo-card.tall { grid-row: span 1; }
   .video-inspo-grid, .results-grid { grid-template-columns: 1fr; }
   .video-info { flex-direction: column; align-items: flex-start; }
   .stage-head { flex-direction: column; }
+  .head-actions { width: 100%; justify-content: flex-start; }
 }
 </style>

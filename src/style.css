@@ -61,8 +61,8 @@
   color-scheme: dark;
 }
 
-* { box-sizing: border-box; }
-html, body, #app { height: 100%; margin: 0; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body, #app { height: 100%; height: 100dvh; margin: 0; }
 body {
   font-family: var(--sans);
   color: var(--ink);
@@ -183,6 +183,12 @@ img, video { display: block; max-width: 100%; }
 :root[data-theme="dark"] select option { background: var(--panel-elev); color: var(--ink); }
 
 @media (max-width: 900px) {
-  .page-head { padding: 16px 16px 10px; }
-  .page-body { padding: 0 16px 20px; }
+  .page-head { padding: 14px 14px 10px; flex-wrap: wrap; gap: 10px; }
+  .page-title { font-size: 19px; }
+  .page-body { padding: 0 14px calc(20px + env(safe-area-inset-bottom, 0px)); -webkit-overflow-scrolling: touch; }
+}
+@media (max-width: 640px) {
+  .input, .textarea, .select { font-size: 15px; }
+  .page-head { padding: 12px 12px 8px; }
+  .page-body { padding: 0 12px calc(18px + env(safe-area-inset-bottom, 0px)); }
 }

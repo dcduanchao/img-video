@@ -489,4 +489,15 @@ const initials = (name) => String(name || '模').slice(0, 2)
 .tm-body label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
 .tm-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .tm-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); background: var(--bg); }
+@media (max-width: 760px) {
+  .tpl-drawer { width: 100vw !important; }
+  .tpl-resize { display: none; }
+  .tpl-head { flex-wrap: wrap; gap: 10px; padding: 12px; }
+  .tpl-title p { display: none; }
+  .tpl-search { order: 3; flex: 1 1 100%; max-width: none; margin-left: 0; }
+  .tpl-head-actions { margin-left: auto; }
+  .tpl-body { padding: 12px 12px calc(22px + env(safe-area-inset-bottom, 0px)); }
+  .tpl-grid { grid-template-columns: 1fr; }
+  .tm-row { grid-template-columns: 1fr; }
+}
 </style>

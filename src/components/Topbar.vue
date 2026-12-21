@@ -61,7 +61,7 @@ const active = (id) => state.view === id
         <Sun v-if="state.ui.theme === 'dark'" :size="16" />
         <Moon v-else :size="16" />
       </button>
-      <button class="icon-btn" title="快捷键 (?)" @click="state.ui.shortcutHelp = true"><Keyboard :size="16" /></button>
+      <button class="icon-btn shortcut-btn" title="快捷键 (?)" @click="state.ui.shortcutHelp = true"><Keyboard :size="16" /></button>
       <button v-if="state.auth.required && state.auth.authenticated" class="icon-btn" title="退出登录" @click="logoutSession"><LogOut :size="16" /></button>
       <button
         class="conn-pill"
@@ -152,11 +152,18 @@ const active = (id) => state.view === id
   .action-btn { width: 33px; padding: 0; justify-content: center; }
 }
 @media (max-width: 900px) {
-  .topbar { padding: 0 12px; gap: 6px; }
+  .topbar { height: 52px; padding: 0 10px; gap: 6px; }
   .menu-btn { display: inline-flex; }
   .collapse-btn { display: none; }
   .top-left { display: none; }
-  .top-nav { justify-content: flex-start; }
+  .top-nav { justify-content: flex-start; gap: 2px; }
+  .nav-pill { height: 30px; padding: 0 9px; font-size: 12px; }
   .conn-pill { display: none; }
+}
+@media (max-width: 640px) {
+  .shortcut-btn { display: none; }
+  .top-actions { gap: 3px; }
+  .cmd-trigger, .action-btn { width: 31px; height: 31px; }
+  .avatar { width: 29px; height: 29px; }
 }
 </style>
