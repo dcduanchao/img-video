@@ -7,7 +7,7 @@ import {
 } from 'lucide-vue-next'
 import {
   state, srcOf, openLightbox, toggleGalleryFavorite, removeGalleryItem, updateGalleryTags,
-  addHistoryToCanvas, downloadCurrent, srcOf as resolveSrc, toast,
+  addHistoryToCanvas, downloadCurrent, srcOf as resolveSrc, toast, formatElapsed,
 } from '../store.js'
 
 const search = ref('')
@@ -282,6 +282,7 @@ function removeTag(g, t) {
               <div><span>模型</span><strong>{{ detail.model }}</strong></div>
               <div><span>渠道</span><strong>{{ detail.channelName || '—' }}</strong></div>
               <div><span>比例</span><strong>{{ detail.ratio || '—' }}</strong></div>
+              <div v-if="detail.elapsedMs"><span>执行耗时</span><strong>{{ formatElapsed(detail.elapsedMs) }}</strong></div>
               <div><span>创建时间</span><strong>{{ fmtDate(detail.createdAt) }}</strong></div>
             </div>
             <div class="detail-tag-edit">

@@ -6,7 +6,7 @@ import {
   PanelRightOpen, PanelRightClose, Maximize,
 } from 'lucide-vue-next'
 import {
-  state, srcOf, closeLightbox, downloadCurrent, addHistoryToGallery, addHistoryToCanvas, toast,
+  state, srcOf, closeLightbox, downloadCurrent, addHistoryToGallery, addHistoryToCanvas, toast, formatElapsed,
 } from '../store.js'
 
 const item = computed(() => state.ui.lightbox)
@@ -215,6 +215,7 @@ function fmt(iso) {
             </span>
             <span v-if="list.length > 1 && currentIndex >= 0" class="lb-counter">{{ currentIndex + 1 }} / {{ list.length }}</span>
             <span v-if="displaySize" class="lb-meta-chip">{{ displaySize }}</span>
+            <span v-if="item.elapsedMs" class="lb-meta-chip">耗时 {{ formatElapsed(item.elapsedMs) }}</span>
             <span v-if="item.model" class="lb-meta-chip hide-sm">{{ item.model }}</span>
           </div>
           <div class="lb-top-right">
@@ -299,6 +300,7 @@ function fmt(iso) {
             <div><span>渠道</span><strong>{{ item.channelName || '—' }}</strong></div>
             <div><span>比例</span><strong>{{ item.ratio || '—' }}</strong></div>
             <div v-if="displaySize"><span>尺寸</span><strong>{{ displaySize }}</strong></div>
+            <div v-if="item.elapsedMs"><span>执行耗时</span><strong>{{ formatElapsed(item.elapsedMs) }}</strong></div>
             <div v-if="item.createdAt"><span>时间</span><strong>{{ fmt(item.createdAt) }}</strong></div>
             <div v-if="item.duration"><span>时长</span><strong>{{ item.duration }} 秒</strong></div>
           </div>

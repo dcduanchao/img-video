@@ -965,6 +965,17 @@ function trackUsage(kind, count = 1) {
 
 /* ------------------------------ 历史与画廊 ------------------------------ */
 
+export function formatElapsed(ms) {
+  const n = Number(ms || 0)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1000) return `${Math.round(n)}ms`
+  const sec = n / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const m = Math.floor(sec / 60)
+  const s = Math.round(sec % 60)
+  return s ? `${m}m${s}s` : `${m}m`
+}
+
 export function pushHistory(item) {
   state.history.unshift(item)
   if (state.history.length > 300) state.history.length = 300
@@ -993,6 +1004,7 @@ export function addHistoryToGallery(item) {
   const g = {
     id: uid('g'), kind: item.kind, src: item.src, assetId: item.assetId, prompt: item.prompt, model: item.model,
     channelName: item.channelName, ratio: item.ratio, width: item.width, height: item.height, duration: item.duration,
+    elapsedMs: item.elapsedMs || 0,
     tags: [], favorite: false, createdAt: nowIso(), historyId: item.id,
   }
   state.gallery.unshift(g)
@@ -1043,6 +1055,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
     const payloadRefs = await Promise.all(refs.map(refToPayload))
     let results = []
     let usedChannelName = channel.name
+    let execStart = Date.now()
     if (isComfyChannelId(channelId)) {
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
@@ -1059,6 +1072,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
           onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
         })
         try {
+          execStart = Date.now()
           usedChannelName = labelOf(slot.url)
           onProgress?.(`已分配 ${usedChannelName}，正在生图…`)
           return await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides }, payloadRefs)
@@ -1080,6 +1094,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
           onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
         })
         try {
+          execStart = Date.now()
           onProgress?.('正在生图…')
           const arr = await requestImages(channel, model, clean, { ratio, quality, count: 1, detail, extraParams }, payloadRefs)
           return arr[0]
@@ -1089,6 +1104,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
       }
       results = await Promise.all(Array.from({ length: count }, () => runOneCloud()))
     }
+    const elapsedMs = Math.max(1, Date.now() - execStart)
     const items = []
     for (const res of results) {
       let assetId = '', src = '', width = 0, height = 0
@@ -1111,15 +1127,15 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
       const item = pushHistory({
         id: uid('h'), kind: 'image', assetId, src, prompt: clean, enhancedPrompt: label || undefined, model,
         channelName: usedChannelName, ratio: finalRatio, width, height, createdAt: nowIso(), mode,
-        status: 'done', refsCount: refs.length,
+        status: 'done', refsCount: refs.length, elapsedMs,
       })
       if (gallery) addHistoryToGallery(item)
       items.push(item)
     }
     trackUsage('image', items.length)
     const task = state.tasks.find((t) => t.id === taskId)
-    if (task) { task.status = 'done'; task.finishedAt = Date.now() }
-    if (source === 'studio') toast(`已生成 ${items.length} 张图片`)
+    if (task) { task.status = 'done'; task.finishedAt = Date.now(); task.elapsedMs = elapsedMs }
+    if (source === 'studio') toast(`已生成 ${items.length} 张图片 · 耗时 ${formatElapsed(elapsedMs)}`)
     return items
   } catch (e) {
     pushDiagnostic({ kind: 'image', channel: channel.name, model, message: String(e.message || e) })
@@ -1195,6 +1211,7 @@ export async function enhancePromptText(prompt, override = null) {
   if (channel && model) {
     const active = getActiveSystemPrompt()
     const systemPrompt = active?.prompt || DEFAULT_ENHANCE_SYSTEM_PROMPT
+    const t0 = Date.now()
     // 严格单次无记忆请求：仅发送当前一条 system + user，不携带历史对话，并传 store: false
     const text = await chatCompletion(channel, model, [
       { role: 'system', content: systemPrompt },
@@ -1204,6 +1221,7 @@ export async function enhancePromptText(prompt, override = null) {
       prompt: text.trim().slice(0, 4000),
       source: `对话模型 · ${model}${active ? ` · ${active.name}` : ''}`,
       systemPromptSource: active ? 'custom' : 'default',
+      elapsedMs: Math.max(1, Date.now() - t0),
     }
   }
   const local = `${clean}，主体清晰突出，电影感构图，柔和而富有层次的光线，细腻材质与真实细节，高级视觉质感，高分辨率，画面干净克制。`
@@ -1230,6 +1248,7 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
     if (references.length) refs.references = await Promise.all(references.map(refToPayload))
     let res
     let usedVidChannelName = channel.name
+    let execStart = Date.now()
     if (isComfyChannelId(channelId)) {
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
@@ -1240,6 +1259,7 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
         onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
       })
       try {
+        execStart = Date.now()
         const hit = eps.find((e) => e.url === slot.url)
         usedVidChannelName = hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : slot.url
         onProgress?.(`已分配 ${usedVidChannelName}，等待渲染（可能需要数分钟）…`)
@@ -1253,22 +1273,24 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
         onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
       })
       try {
+        execStart = Date.now()
         onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
         res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
       } finally {
         release()
       }
     }
+    const elapsedMs = Math.max(1, Date.now() - execStart)
     const url = await persistRemoteVideo(res.url, { comfy: isComfyChannelId(channelId) })
     const duration = res.duration || seconds
     const item = pushHistory({
       id: uid('h'), kind: 'video', src: url, prompt: clean, model, channelName: usedVidChannelName, ratio: aspect,
-      createdAt: nowIso(), mode, status: 'done', duration, resolution,
+      createdAt: nowIso(), mode, status: 'done', duration, resolution, elapsedMs,
     })
     if (gallery) addHistoryToGallery(item)
     trackUsage('video', 1)
-    task.status = 'done'; task.finishedAt = Date.now()
-    if (source === 'studio') toast('视频已生成')
+    task.status = 'done'; task.finishedAt = Date.now(); task.elapsedMs = elapsedMs
+    if (source === 'studio') toast(`视频已生成 · 耗时 ${formatElapsed(elapsedMs)}`)
     return item
   } catch (e) {
     pushDiagnostic({ kind: 'video', channel: channel.name, model, message: String(e.message || e) })

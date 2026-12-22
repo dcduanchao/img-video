@@ -6,7 +6,7 @@ import {
   CheckCircle2, XCircle, Loader2, Settings2, History, Search, Download, RotateCcw, Play, Maximize2,
 } from 'lucide-vue-next'
 import {
-  state, srcOf, openLightbox, removeHistory, clearHistory, downloadCurrent, toast,
+  state, srcOf, openLightbox, removeHistory, clearHistory, downloadCurrent, toast, formatElapsed,
 } from '../store.js'
 
 const copied = ref(false)
@@ -181,6 +181,7 @@ function doClearAllHistory() {
                 <div class="hist-meta">
                   <span class="badge">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }}</span>
                   <span v-if="specText(item)" class="badge">{{ specText(item) }}</span>
+                  <span v-if="item.elapsedMs" class="badge badge-elapsed">耗时 {{ formatElapsed(item.elapsedMs) }}</span>
                   <span class="hist-model">{{ item.model || '未知模型' }}</span>
                   <span class="hist-time">{{ fmtDateTime(item.createdAt) }}</span>
                 </div>
@@ -395,6 +396,7 @@ function doClearAllHistory() {
 .diag-title time { margin-left: auto; color: var(--muted-2); font-size: 9.5px; }
 .diag-main p { margin: 4px 0 0; font-size: 11px; color: var(--red); line-height: 1.55; word-break: break-word; }
 .spin { animation: rot 1s linear infinite; }
+.badge-elapsed { background: rgba(24, 160, 88, .12); color: #19824a; border-color: rgba(24, 160, 88, .28); font-variant-numeric: tabular-nums; }
 @keyframes rot { to { transform: rotate(360deg); } }
 
 @media (max-width: 1100px) {

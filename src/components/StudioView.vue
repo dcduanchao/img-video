@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, reactive, onMounted, watch } from 'vue'
+import { computed, ref, reactive, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   Sparkles, Loader2, LibraryBig, Wand2, Download, Trash2, RefreshCw, Maximize2, Plus, X, Check,
   Image as ImageIcon, Video, Film, Clock, RotateCcw, FolderPlus, ChevronDown, Play, SlidersHorizontal,
@@ -8,7 +8,7 @@ import {
 import {
   state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, srcOf, runImageGeneration, runVideoGeneration,
   enhancePromptText, planVideo, addHistoryToGallery, removeHistory, clearHistory, openLightbox,
-  downloadCurrent, toast, addHistoryToCanvas, RATIOS, nowIso, registerAsset, toggleHistoryPanel, persistAll,
+  downloadCurrent, toast, addHistoryToCanvas, RATIOS, nowIso, registerAsset, toggleHistoryPanel, persistAll, formatElapsed,
 } from '../store.js'
 import {
   COMFY_CHANNEL_ID, COMFY_ASPECT_OPTIONS, COMFY_SIZE_GROUPS, COMFY_SIZE_FLAT, COMFY_SAMPLERS, COMFY_SCHEDULERS, extractComfyStudioParams,
@@ -24,6 +24,9 @@ const tab = computed({
 })
 const isVideo = computed(() => tab.value === 'video')
 const videoGenerating = ref(false)
+const videoStartedAt = ref(0)
+const nowTick = ref(Date.now())
+let tickTimer = null
 const error = ref('')
 const enhancing = ref(false)
 const planning = ref(false)
@@ -319,7 +322,8 @@ async function doEnhance(target = 'image') {
     rec.enhanced = res.prompt
     if (target === 'video') studio.videoPrompt = res.prompt
     else studio.prompt = res.prompt
-    toast(`提示词已增强 · ${res.source}`, 'success')
+    const cost = res.elapsedMs ? ` · 耗时 ${formatElapsed(res.elapsedMs)}` : ''
+    toast(`提示词已增强 · ${res.source}${cost}`, 'success')
   } catch (e) { toast(String(e.message || e), 'error') }
   finally { enhancing.value = false }
 }
@@ -392,16 +396,45 @@ function applySlotProgress(slot, msg) {
   if (/排队/.test(text)) {
     slot.status = 'queued'
     slot.progress = text
+    slot.execStartedAt = 0
   } else {
+    if (!slot.execStartedAt) slot.execStartedAt = Date.now()
     slot.status = 'loading'
     slot.progress = text || '正在生图…'
   }
 }
 
+function slotLiveElapsed(slot) {
+  if (!slot || slot.status !== 'loading') return ''
+  const start = slot.execStartedAt || slot.createdAt || 0
+  if (!start) return ''
+  return formatElapsed(Math.max(100, nowTick.value - start))
+}
+
+const videoLiveElapsed = computed(() => {
+  if (!videoGenerating.value || !videoStartedAt.value) return ''
+  return formatElapsed(Math.max(100, nowTick.value - videoStartedAt.value))
+})
+
+watch(() => slotActiveCount.value > 0 || videoGenerating.value, (active) => {
+  if (active && !tickTimer) {
+    nowTick.value = Date.now()
+    tickTimer = setInterval(() => { nowTick.value = Date.now() }, 500)
+  } else if (!active && tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+}, { immediate: true })
+
+onBeforeUnmount(() => {
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null }
+})
+
 async function runSlotTask(slot, { showDoneToast = true } = {}) {
   slot.status = 'loading'
   slot.error = ''
   slot.progress = '提交中…'
+  slot.execStartedAt = Date.now()
   try {
     const items = await runImageGeneration({
       prompt: slot.prompt, ratio: slot.ratio, quality: slot.quality, count: 1, detail: slot.detail,
@@ -414,7 +447,9 @@ async function runSlotTask(slot, { showDoneToast = true } = {}) {
       slot.status = 'done'
       slot.progress = ''
       slot.doneAt = Date.now()
-      if (showDoneToast) toast(`生成完成：${slot.model}`, 'success', 1600)
+      slot.elapsedMs = items[0].elapsedMs || 0
+      const cost = slot.elapsedMs ? ` · ${formatElapsed(slot.elapsedMs)}` : ''
+      if (showDoneToast) toast(`生成完成：${slot.model}${cost}`, 'success', 1800)
     } else {
       slot.status = 'error'
       slot.error = '上游未返回图片'
@@ -431,7 +466,8 @@ async function runSlotTask(slot, { showDoneToast = true } = {}) {
 async function runComfyBatchTask(slots) {
   if (!slots.length) return
   const head = slots[0]
-  for (const s of slots) { s.status = 'loading'; s.error = ''; s.progress = '提交中…' }
+  const now = Date.now()
+  for (const s of slots) { s.status = 'loading'; s.error = ''; s.progress = '提交中…'; s.execStartedAt = now }
   try {
     const items = await runImageGeneration({
       prompt: head.prompt, ratio: head.ratio, quality: head.quality, count: slots.length, detail: head.detail,
@@ -450,6 +486,7 @@ async function runComfyBatchTask(slots) {
         slots[idx].status = 'done'
         slots[idx].progress = ''
         slots[idx].doneAt = Date.now()
+        slots[idx].elapsedMs = it.elapsedMs || 0
       }
     })
     for (let i = list.length; i < slots.length; i++) {
@@ -457,7 +494,10 @@ async function runComfyBatchTask(slots) {
       slots[i].error = '上游未返回图片'
       slots[i].progress = ''
     }
-    if (list.length) toast(`生成完成：${head.model}（${list.length} 张）`, 'success', 1800)
+    if (list.length) {
+      const cost = list[0]?.elapsedMs ? ` · ${formatElapsed(list[0].elapsedMs)}` : ''
+      toast(`生成完成：${head.model}（${list.length} 张${cost}）`, 'success', 1800)
+    }
   } catch (e) {
     const msg = String(e?.message || e || '生成失败')
     for (const s of slots) {
@@ -564,6 +604,7 @@ async function generateVideo() {
   if (studio.videoMode === 'keyframe' && (!studio.firstFrame || !studio.lastFrame)) { toast('首尾帧模式需要同时上传首帧和尾帧', 'info'); return }
   if (studio.videoMode === 'reference' && !studio.videoRefs.length) { toast('多参考图模式需要至少 1 张参考图', 'info'); return }
   videoGenerating.value = true
+  videoStartedAt.value = Date.now()
   error.value = ''
   try {
     const item = await runVideoGeneration({
@@ -579,7 +620,7 @@ async function generateVideo() {
   } catch (e) {
     error.value = String(e.message || e)
     toast(error.value, 'error', 4800)
-  } finally { videoGenerating.value = false }
+  } finally { videoGenerating.value = false; videoStartedAt.value = 0 }
 }
 
 function addAllResultsToGallery() {
@@ -1000,7 +1041,7 @@ onMounted(() => {
         <div v-if="isVideo && videoGenerating" class="stage-section">
           <div class="stage-head">
             <div><h2>正在生成视频</h2><p>{{ state.ui.stageProgress || '视频渲染可能需要数分钟，可以先去逛逛素材库…' }}</p></div>
-            <span class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中</span>
+            <span class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中{{ videoLiveElapsed ? ` · ${videoLiveElapsed}` : '' }}</span>
           </div>
           <div class="video-loading">
             <div class="film-frame"><div class="film-bars"></div><Film :size="36" /><span>导演正在安排镜头…</span></div>
@@ -1053,6 +1094,7 @@ onMounted(() => {
                   <div class="result-tags">
                     <span>{{ ratioLabel(itemOfSlot(slot).ratio) }}</span>
                     <span v-if="itemOfSlot(slot).width && itemOfSlot(slot).height">{{ itemOfSlot(slot).width }}×{{ itemOfSlot(slot).height }}</span>
+                    <span v-if="itemOfSlot(slot).elapsedMs" class="elapsed-tag">耗时 {{ formatElapsed(itemOfSlot(slot).elapsedMs) }}</span>
                     <span>{{ itemOfSlot(slot).mode === 'edit' ? '图生图' : '文生图' }}</span>
                     <button class="meta-link" @click="useResultAsPrompt(itemOfSlot(slot))">复用提示词</button>
                     <button class="meta-link" @click="addHistoryToCanvas(itemOfSlot(slot))">加入画布</button>
@@ -1067,7 +1109,7 @@ onMounted(() => {
                   <div v-if="slot.status === 'loading'" class="shimmer"></div>
                   <div class="art-badges">
                     <span v-if="slot.status === 'queued'" class="badge badge-queued"><Clock :size="11" /> 排队中</span>
-                    <span v-else class="badge badge-running"><Loader2 :size="11" class="spin" /> 生成中</span>
+                    <span v-else class="badge badge-running"><Loader2 :size="11" class="spin" /> 生成中{{ slotLiveElapsed(slot) ? ` · ${slotLiveElapsed(slot)}` : '' }}</span>
                     <span class="badge">{{ slot.model }}</span>
                     <span v-if="slot.channelName" class="badge badge-ch">{{ slot.channelName }}</span>
                   </div>
@@ -1138,7 +1180,7 @@ onMounted(() => {
               <div class="video-info">
                 <div>
                   <p>{{ item.prompt }}</p>
-                  <div class="result-tags"><span>{{ item.model }}</span><span>{{ item.channelName }}</span></div>
+                  <div class="result-tags"><span>{{ item.model }}</span><span>{{ item.channelName }}</span><span v-if="item.elapsedMs" class="elapsed-tag">耗时 {{ formatElapsed(item.elapsedMs) }}</span></div>
                 </div>
                 <div class="video-actions">
                   <button class="btn btn-sm" @click="downloadCurrent(srcOf(item), 'wanxiang-video-' + item.id)"><Download :size="13" /> 下载</button>
@@ -1206,7 +1248,7 @@ onMounted(() => {
           <div class="h-body">
             <button class="h-prompt" @click="openLightbox(item, filteredHistory)">{{ item.prompt }}</button>
             <div v-if="specLabel(item)" class="h-spec"><span>{{ specLabel(item) }}</span></div>
-            <div class="h-meta">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }} · {{ item.model }} · {{ fmtTime(item.createdAt) }}</div>
+            <div class="h-meta">{{ item.kind === 'video' ? '视频' : (item.mode === 'edit' ? '图生图' : '文生图') }} · {{ item.model }}<template v-if="item.elapsedMs"> · 耗时 {{ formatElapsed(item.elapsedMs) }}</template> · {{ fmtTime(item.createdAt) }}</div>
             <div class="h-actions">
               <button @click="restoreHistory(item)"><RotateCcw :size="11" /> 恢复</button>
               <button @click="addHistoryToGallery(item)"><FolderPlus :size="11" /> 画廊</button>
@@ -1409,6 +1451,7 @@ onMounted(() => {
 .art-badges .badge-queued { background: rgba(245, 158, 11, .92); color: #fff; border-color: transparent; }
 .queued-card .skeleton-art { background: linear-gradient(135deg, #f8f5ee, #efe9dc); }
 .queued-icon { color: #b45309; }
+.elapsed-tag { color: #19824a; font-weight: 600; font-variant-numeric: tabular-nums; }
 .queue-state-txt { color: var(--accent-deep); font-weight: 500; margin-left: auto; }
 .gen-queue-pill { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 99px; background: rgba(255,255,255,.22); color: #fff; margin-left: 4px; }
 .art-actions { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 5px; opacity: 0; transform: translateY(5px); transition: .18s; }
