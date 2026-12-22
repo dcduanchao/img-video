@@ -5,6 +5,8 @@ import {
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
   ChevronUp, ChevronDown, Scissors, FolderOpen, Layers, AlertCircle, Link2, Shirt,
 } from 'lucide-vue-next'
+import { useDramaProduction } from '../lib/useDramaProduction.js'
+import DramaControls from './DramaControls.vue'
 import ModelPicker from './ModelPicker.vue'
 import {
   state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
@@ -78,6 +80,24 @@ const videoPromptSkills = computed(() => state.localSkills.filter((s) => s.stage
 const resolvedText = computed(() => resolveChoice(textGroups.value, activeEpisode.value?.textModel, state.settings.promptEnhance))
 const resolvedImage = computed(() => resolveChoice(imageGroups.value, activeEpisode.value?.imageModel, state.settings.defaultImage))
 const resolvedVideo = computed(() => resolveChoice(videoGroups.value, activeEpisode.value?.videoModel, state.settings.defaultVideo))
+
+const prod = useDramaProduction(activeDrama, activeEpisode, resolvedText, resolvedImage)
+const { hosts, jobs } = prod
+const characters = computed(() => (activeDrama.value?.assets || []).filter(a => a.type === 'character' && a.looks?.length))
+function working(owner) {
+  return prod.busy.has(owner.id) || !!assetBusyMap.value[owner.id] ||
+    ['vid_', 'kf_', 'opt_'].some(prefix => shotBusyMap.value[prefix + owner.id])
+}
+async function resumeAll() {
+  for (const owner of jobs.value) if (!working(owner)) await prod.resume(owner)
+}
+async function inspectAll() {
+  const ep = activeEpisode.value
+  for (const s of ep.shots) {
+    if (ep !== activeEpisode.value) break
+    if (s.videoUrl && !s.review && !working(s)) await prod.inspect(s)
+  }
+}
 
 function setEpTextModel(v) { if (activeEpisode.value) { activeEpisode.value.textModel = v; persistDramas() } }
 function setEpImageModel(v) { if (activeEpisode.value) { activeEpisode.value.imageModel = v; persistDramas() } }
@@ -267,8 +287,18 @@ function addManualAsset(type = 'character') {
   persistDramas()
 }
 
+function canEditTimeline(ep) {
+  if (batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(s => working(s) || s.pendingJob)) {
+    toast('请先完成或恢复任务，再调整分镜', 'info')
+    return false
+  }
+  return true
+}
+
 function removeDramaAsset(id) {
   if (!activeDrama.value) return
+  const asset = activeDrama.value.assets.find(a => a.id === id)
+  if (asset && (asset.pendingJob || working(asset))) return toast('请先完成或恢复资产任务', 'info')
   activeDrama.value.assets = activeDrama.value.assets.filter((a) => a.id !== id)
   persistDramas()
 }
@@ -276,11 +306,13 @@ function removeDramaAsset(id) {
 async function generateAssetImage(asset) {
   const drama = activeDrama.value
   if (!drama || !asset) return
-  const choice = resolveAssetImageChoice(asset)
-  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
+  if (working(asset) || asset.pendingJob) return toast('请先完成或恢复资产任务', 'info')
+
   assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
   try {
-    const ratio = asset.type === 'scene' ? (drama.aspect || '16:9') : '3:4'
+    const choice = prod.route(asset, resolveAssetImageChoice(asset), { count: 0 })
+    if (!choice?.model) throw new Error('请先选择图片模型')
+    const ratio = asset.type === 'scene' ? '16:9' : asset.type === 'prop' ? '1:1' : '3:4'
     const base = (asset.imagePrompt || asset.appearance || asset.name).trim()
     const basePrompt = asset.type === 'character' && asset.outfit && !base.includes(asset.outfit)
       ? `${base}，服装：${asset.outfit}` : base
@@ -288,6 +320,7 @@ async function generateAssetImage(asset) {
       ? `${basePrompt}，${drama.stylePrompt}`
       : basePrompt
     const items = await runImageGeneration({
+      onSubmitted: prod.checkpoint(asset, 'asset', choice),
       prompt: fullPrompt,
       ratio,
       count: 1,
@@ -297,8 +330,7 @@ async function generateAssetImage(asset) {
       label: `短剧资产 · ${asset.name}`,
     })
     if (items[0]) {
-      asset.assetId = items[0].assetId || ''
-      asset.src = items[0].src || ''
+      prod.applyOutput(asset, 'asset', items[0])
       persistDramas()
       toast(`已生成「${asset.name}」参考图`, 'success', 1600)
     }
@@ -336,7 +368,7 @@ function resolveAssetImageChoice(asset) {
 async function batchGenerateAssets() {
   const drama = activeDrama.value
   if (!drama || batchAssetRunning.value) return
-  const targets = drama.assets.filter((a) => !a.assetId && !a.src)
+  const targets = drama.assets.filter((a) => !a.assetId && !a.src && !a.pendingJob)
   if (!targets.length) { toast('所有资产都已有参考图', 'info'); return }
   batchAssetRunning.value = true
   let ok = 0
@@ -363,6 +395,8 @@ async function onAssetFileSelected(e) {
   if (!file || !target) return
   try {
     const assetId = await registerAsset(file, { name: file.name, mime: file.type })
+    target.sheet = null
+    target.useSheet = false
     target.assetId = assetId
     target.src = ''
     persistDramas()
@@ -373,6 +407,8 @@ async function onAssetFileSelected(e) {
 }
 function pickGalleryImage(item) {
   if (!galleryPickerFor.value) return
+  galleryPickerFor.value.sheet = null
+  galleryPickerFor.value.useSheet = false
   galleryPickerFor.value.assetId = item.assetId || ''
   galleryPickerFor.value.src = item.src || ''
   galleryPickerFor.value = null
@@ -387,6 +423,8 @@ function pickOutfitForAsset(asset) {
     onSelect: (picked) => {
       const r = picked?.[0]
       if (!r || !asset) return
+      asset.sheet = null
+      asset.useSheet = false
       asset.assetId = ''
       asset.src = r.imageSrc || r.src
       persistDramas()
@@ -483,6 +521,7 @@ async function doBreakStoryboards() {
       aspect: drama.aspect,
     })
     if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
+    if (!canEditTimeline(ep)) return
     ep.shots = list.map(normalizeNewShot)
     if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
     applyAutoChainModes(ep)
@@ -504,6 +543,7 @@ function quickParseShotTags() {
     toast('剧本中未检测到 [Shot N] 标记，请使用「AI 拆解分镜」', 'info', 2600)
     return
   }
+  if (!canEditTimeline(ep)) return
   ep.shots = parsed.map(normalizeNewShot)
   if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
   applyAutoChainModes(ep)
@@ -518,12 +558,13 @@ function addManualShot() {
 }
 function removeShot(id) {
   if (!activeEpisode.value) return
+  if (!canEditTimeline(activeEpisode.value)) return
   activeEpisode.value.shots = activeEpisode.value.shots.filter((s) => s.id !== id)
   persistDramas()
 }
 function moveShot(idx, delta) {
   const arr = activeEpisode.value?.shots
-  if (!arr) return
+  if (!arr || !canEditTimeline(activeEpisode.value)) return
   const next = idx + delta
   if (next < 0 || next >= arr.length) return
   const [item] = arr.splice(idx, 1)
@@ -569,16 +610,19 @@ async function optimizeShotPrompt(shot, idx) {
 async function generateShotKeyframe(shot, idx) {
   const drama = activeDrama.value
   if (!drama || !shot) return
-  const choice = resolveShotImageChoice(shot)
-  if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
+  if (shot.pendingJob) return toast('请先恢复已有任务', 'info')
+  if (shotBusyMap.value['kf_' + shot.id] || prod.busy.has(shot.id)) return
+
   shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
   try {
     const payload = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
     const { references } = payload
     if (payload.missing.length) throw new Error(`缺少指定参考图：${payload.missing.join('、')}`)
+    const choice = prod.route(shot, resolveShotImageChoice(shot), { count: references.length })
     const base = (shot.keyframePrompt || shot.description || shot.videoPrompt).trim()
     const prompt = drama.stylePrompt && !base.includes(drama.stylePrompt.slice(0, 8)) ? `${base}，${drama.stylePrompt}` : base
     const items = await runImageGeneration({
+      onSubmitted: prod.checkpoint(shot, 'keyframe', choice),
       prompt,
       ratio: drama.aspect || '9:16',
       count: 1,
@@ -590,9 +634,7 @@ async function generateShotKeyframe(shot, idx) {
       label: `分镜首帧 #${idx + 1}`,
     })
     if (items[0]) {
-      shot.keyframeAssetId = items[0].assetId || ''
-      shot.keyframeSrc = items[0].src || ''
-      if (shot.driveMode === 'reference') shot.driveMode = 'keyframe'
+      prod.applyOutput(shot, 'keyframe', items[0])
       persistDramas()
       toast(`镜头 ${idx + 1} 首帧图已生成`, 'success', 1500)
     }
@@ -606,10 +648,9 @@ async function generateShotKeyframe(shot, idx) {
 async function generateShotVideo(shot, idx) {
   const ep = activeEpisode.value
   const drama = activeDrama.value
-  if (!ep || !drama || !shot) return false
-  const choice = resolveShotVideoChoice(shot)
-  if (!choice.channelId || !choice.model) {
-    toast('请先选择视频模型（或在设置中配置视频渠道）', 'error')
+  if (!ep || !drama || !shot || ep.shots[idx] !== shot) return false
+  if (working(shot) || shot.pendingJob) {
+    toast('该镜头正在执行或有待恢复任务', 'info')
     return false
   }
   shot.status = 'running'
@@ -619,11 +660,19 @@ async function generateShotVideo(shot, idx) {
 
   try {
     const prevShot = idx > 0 ? ep.shots[idx - 1] : null
+    const degraded = shot.driveMode === 'prev_frame' && prevShot?.chainDepth >= MAX_ENDFRAME_CHAIN_DEPTH
+    const count = prepareShotVideoPayload({ shot, assets: drama.assets, forVideo: true }).references.length
+    if (shot.targetFrame && (shot.driveMode === 'reference' || degraded)) throw new Error('目标尾帧需要有效的首帧模式')
+    const choice = prod.route(shot, resolveShotVideoChoice(shot), {
+      video: true, count: count + Number(!!degraded), first: shot.driveMode !== 'reference' && !degraded, last: !!shot.targetFrame,
+    })
+    if (!choice?.model) throw new Error('请先选择视频模型')
+    shot.lastWorkflow = choice.model
     const payload = prepareShotVideoPayload({
       shot,
       assets: drama.assets || [],
       stylePrompt: drama.stylePrompt,
-      videoModel: choice.model, forVideo: true,
+      videoModel: choice.pictureTags ? 'minimax' : choice.model, forVideo: true,
     })
 
     checkShotReferences(payload, shot)
@@ -657,6 +706,7 @@ async function generateShotVideo(shot, idx) {
     } else if (shot.driveMode === 'keyframe') {
       if (!shot.keyframeAssetId && !shot.keyframeSrc) {
         shot.progressText = '正在先生成分镜首帧图…'
+        if (activeEpisode.value !== ep) throw new Error('剧集已切换，已暂停自动出图')
         await generateShotKeyframe(shot, idx)
       }
       if (shot.keyframeAssetId || shot.keyframeSrc) {
@@ -667,6 +717,8 @@ async function generateShotVideo(shot, idx) {
 
     requireDriveFrame(shot, prevShot)
     const item = await runVideoGeneration({
+      onSubmitted: prod.checkpoint(shot, 'video', choice, nextDepth),
+      lastFrame: shot.targetFrame || null,
       prompt: payload.prompt,
       mode,
       channelId: choice.channelId,
@@ -680,10 +732,8 @@ async function generateShotVideo(shot, idx) {
       onProgress: (msg) => { shot.progressText = msg },
     })
 
-    shot.lastFrameUrl = ''
-    shot.videoUrl = item.src
-    shot.chainDepth = nextDepth
-    shot.status = 'done'
+    prod.applyOutput(shot, 'video', item, nextDepth)
+    ep.exportedUrl = ''
     shot.progressText = '已出片，正在抽取尾帧…'
 
     if (state.server.ffmpeg && shot.videoUrl) {
@@ -693,6 +743,7 @@ async function generateShotVideo(shot, idx) {
     }
     shot.progressText = ''
     persistDramas()
+    if (ep.autoReview && activeEpisode.value === ep) await prod.inspect(shot, drama, ep)
     toast(`镜头 ${idx + 1} 视频已生成`, 'success', 1800)
     return true
   } catch (err) {
@@ -711,7 +762,7 @@ const batchKeyframeRunning = ref(false)
 async function batchGenerateKeyframes() {
   const ep = activeEpisode.value
   if (!ep || batchKeyframeRunning.value) return
-  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.keyframeAssetId && !s.keyframeSrc)
+  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.pendingJob && !working(s) && !s.keyframeAssetId && !s.keyframeSrc)
   if (!targets.length) { toast('所有镜头都已有首帧图', 'info'); return }
   batchKeyframeRunning.value = true
   let ok = 0
@@ -729,6 +780,7 @@ async function batchGenerateKeyframes() {
 async function batchGenerateVideos() {
   const ep = activeEpisode.value
   if (!ep || batchVideoRunning.value) return
+  if (ep.shots.some(s => s.pendingJob)) return toast('存在中断任务，请先恢复或解除关联', 'info')
   const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
   if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
   batchVideoRunning.value = true
@@ -751,7 +803,7 @@ async function batchGenerateVideos() {
   let ok = 0
   const runChain = async (chain) => {
     for (const { s, i } of chain) {
-      if (stopBatchFlag.value) break
+      if (stopBatchFlag.value || ep !== activeEpisode.value) break
       const success = await generateShotVideo(s, i)
       if (success) ok++
       else {
@@ -765,6 +817,9 @@ async function batchGenerateVideos() {
     if (chains.length > 1) {
       toast(`已拆分为 ${chains.length} 条独立链并发执行（由各渠道并发上限与 ComfyUI 地址池调度）`, 'info', 2600)
     }
+    // 同一工作流连续入队，接戏链内部仍按镜头顺序执行。
+    const family = ([{ s }]) => s.videoModel?.model || (s.frameOnly ? 'FL2VA' : 'Ref2VA')
+    chains.sort((a, b) => family(a).localeCompare(family(b)))
     await Promise.all(chains.map(runChain))
     if (stopBatchFlag.value) toast('已停止批量生成', 'info')
     else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
@@ -772,6 +827,12 @@ async function batchGenerateVideos() {
     batchVideoRunning.value = false
   }
 }
+function useNextFrame(s, i) {
+  const next = activeEpisode.value.shots[i + 1]
+  s.targetFrame = { assetId: next.keyframeAssetId, src: next.keyframeSrc }
+  if (s.driveMode === 'reference') s.driveMode = 'keyframe'
+}
+
 function stopBatchVideos() { stopBatchFlag.value = true }
 
 /** 计算某分镜提交生成时会实际带入的全部图片（用于卡片缩略图预览与点击放大） */
@@ -1165,6 +1226,10 @@ function sendExportToCanvas() {
             </div>
 
             <div class="stage-scroll">
+              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
+                :text="resolvedText" :working="working" @resume="prod.resume" @forget="prod.forget"
+                @resume-all="resumeAll" @inspect-all="inspectAll" />
+
               <div v-if="!filteredAssets.length" class="inner-empty">
                 <Users :size="28" />
                 <strong>还没有资产</strong>
@@ -1195,6 +1260,19 @@ function sendExportToCanvas() {
                       <input v-model="a.outfit" class="input sm" placeholder="服装与配饰" />
                       <input v-model="a.voice" class="input sm" placeholder="音色与语速" />
                     </template>
+                    <div class="prod-row">
+                      <button class="btn btn-xs" :disabled="working(a)" @click="prod.compileAsset(a)">Skill 编译{{ assetTypeLabel(a.type) }}提示词</button>
+                      <template v-if="a.type === 'character' && srcOf(a)">
+                        <button class="btn btn-xs" :disabled="working(a) || !!a.pendingJob" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
+                        <button class="btn btn-xs" :disabled="working(a)" @click="prod.saveLook(a)">保存服装版本</button>
+                        <select v-if="a.looks?.length" class="input sm" @change="prod.selectLook(a, $event.target.value); $event.target.value = ''">
+                          <option value="">切换当前服装</option>
+                          <option v-for="v in a.looks" :key="v.name">{{ v.name }}</option>
+                        </select>
+                        <label v-if="a.sheet"><input type="checkbox" v-model="a.useSheet" /> 分镜使用设定图</label>
+                        <img v-if="a.sheet" class="prod-thumb" :src="srcOf(a.sheet)" alt="多角度设定图" @click="openLightbox({ kind:'image', src:srcOf(a.sheet) })" />
+                      </template>
+                    </div>
                     <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
                     <div class="ac-model-row">
                       <ModelPicker :groups="imageGroups" :model-value="resolveAssetImageChoice(a)" placeholder="跟随顶栏图片模型" compact @update:model-value="setAssetImageModel(a, $event)" />
@@ -1255,6 +1333,9 @@ function sendExportToCanvas() {
             </div>
 
             <div class="stage-scroll">
+              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
+                :text="resolvedText" :working="working" @resume="prod.resume" @forget="prod.forget"
+                @resume-all="resumeAll" @inspect-all="inspectAll" />
               <div v-if="!activeEpisode.shots.length" class="inner-empty">
                 <Video :size="28" />
                 <strong>还没有分镜</strong>
@@ -1282,7 +1363,21 @@ function sendExportToCanvas() {
                     </div>
                   </div>
 
-                  <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" /> 视频只传首帧（FL2VA），资产图仅用于生成首帧</label>
+                  <div class="prod-row">
+                    <span v-if="s.clipId != null">Clip {{ s.clipId }} · {{ s.startAt }}</span>
+                    <button v-if="s.parts || (s.clipId != null && activeEpisode.shots[idx+1]?.clipId === s.clipId)"
+                      :disabled="working(s) || !!s.pendingJob || batchVideoRunning || batchKeyframeRunning" class="btn btn-xs" @click="canEditTimeline(activeEpisode) && prod.group(s, idx)">
+                      {{ s.parts ? '拆回原镜头' : '合并后续同组镜头' }}
+                    </button>
+                    <label v-for="a in characters" :key="a.id">{{ a.name }}
+                      <select class="input sm" :value="s.looks?.[a.id] || ''" @change="s.looks = { ...s.looks, [a.id]: $event.target.value }">
+                        <option value="">当前服装</option>
+                        <option v-for="v in a.looks" :key="v.name">{{ v.name }}</option>
+                      </select>
+                    </label>
+                    <small v-if="s.lastWorkflow">最近选择 · {{ s.lastWorkflow }}</small>
+                  </div>
+                  <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" /> 视频只传首尾帧（FL2VA），资产图仅用于生成首帧</label>
                   <label class="sc-field">指定参考图（按顺序，逗号分隔）
                     <input class="input sm" :value="(s.referenceImages || []).join('，')" @change="s.referenceImages = $event.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)" />
                   </label>
@@ -1299,9 +1394,10 @@ function sendExportToCanvas() {
 
                   <div class="sc-body">
                     <div class="sc-left">
-                      <div v-if="s.driveMode === 'keyframe'" class="sc-field">
+                      <div class="sc-field">
                         <div class="sc-field-head">
-                          <span>分镜首帧图提示词（先出图锁构图）</span>
+                          <span>分镜首帧</span>
+                          <button class="tiny-btn" :disabled="working(s)" @click="prod.compileFrame(s)">Skill 编译首帧</button>
                           <button class="tiny-btn" :disabled="shotBusyMap[`kf_${s.id}`]" @click="generateShotKeyframe(s, idx)">
                             <Loader2 v-if="shotBusyMap[`kf_${s.id}`]" :size="11" class="spin" />
                             <ImageIcon v-else :size="11" />
@@ -1311,6 +1407,21 @@ function sendExportToCanvas() {
                         <textarea v-model="s.keyframePrompt" rows="2" class="sc-textarea"></textarea>
                       </div>
 
+                      <div class="sc-field">
+                        <div class="sc-field-head">
+                          <span>目标尾帧（可选）</span>
+                          <button class="tiny-btn" :disabled="working(s)" @click="prod.compileFrame(s, true)">Skill 编译尾帧</button>
+                          <button class="tiny-btn" :disabled="working(s) || !!s.pendingJob" @click="prod.extraImage(s, 'targetFrame')">生成尾帧</button>
+                        </div>
+                        <textarea class="sc-textarea" v-model="s.endPrompt" rows="2" placeholder="描述动作结束时的静态画面"></textarea>
+                        <div class="prod-row">
+                          <button v-if="activeEpisode.shots[idx+1]?.keyframeAssetId || activeEpisode.shots[idx+1]?.keyframeSrc" class="tiny-btn" @click="useNextFrame(s, idx)">用下一镜首帧</button>
+                          <template v-if="s.targetFrame">
+                            <img class="prod-thumb" :src="srcOf(s.targetFrame)" alt="目标尾帧" @click="openLightbox({kind:'image',src:srcOf(s.targetFrame)})" />
+                            <button class="tiny-btn" @click="s.targetFrame = null">移除目标尾帧</button>
+                          </template>
+                        </div>
+                      </div>
                       <div class="sc-field">
                         <div class="sc-field-head">
                           <span>视频提示词（支持 @角色名 自动映射参考图）</span>
@@ -1385,6 +1496,14 @@ function sendExportToCanvas() {
                             <RefreshCw v-else :size="10" />
                           </button>
                         </div>
+                      </div>
+                      <div v-if="s.videoUrl" class="prod-review">
+                        <button class="btn btn-xs" :disabled="working(s)" title="将抽样画面和参考图发送至所选视觉模型" @click="prod.inspect(s)">五帧画面质检</button>
+                        <template v-if="s.review">
+                          <strong>{{ s.review.pass ? '抽检通过' : '建议重绘' }}</strong>
+                          <p v-for="issue in s.review.issues" :key="issue">{{ issue }}</p>
+                          <p>{{ s.review.hint }}</p>
+                        </template>
                       </div>
                       <div class="sc-vid-actions">
                         <button class="btn btn-dark btn-xs full" :disabled="shotBusyMap[`vid_${s.id}`]" @click="generateShotVideo(s, idx)">
@@ -1494,6 +1613,11 @@ function sendExportToCanvas() {
 </template>
 
 <style scoped>
+.prod-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; font-size:12px; }
+.prod-row select { width:auto; max-width:180px; }
+.prod-thumb { width:110px; max-height:90px; object-fit:contain; cursor:zoom-in; border-radius:6px; }
+.prod-review { padding:8px; font-size:12px; overflow-wrap:anywhere; }
+.prod-review strong { margin-left:8px; }
 .drama-root { height: 100%; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--ink); }
 
 /* 项目列表 */

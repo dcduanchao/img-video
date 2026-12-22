@@ -9,7 +9,7 @@ import {
 } from './lib/promptPresets.js'
 import {
   COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, detectWorkflowKind,
-  requestComfyImages, requestComfyVideo,
+  requestComfyImages, requestComfyVideo, waitForComfyImages, waitForComfyVideo,
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
@@ -541,10 +541,10 @@ export function persistAll(immediate = false) {
     syncCollectionToServer('dramas', state.dramas, d)
   }
 }
-export function persistDramas() {
+export function persistDramas(immediate = false) {
   if (hydrating) return
   save(LS.dramas, state.dramas)
-  syncCollectionToServer('dramas', () => state.dramas, 500)
+  syncCollectionToServer('dramas', () => state.dramas, immediate === true ? 0 : 500)
 }
 export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
 export function persistHistory() {
@@ -1038,7 +1038,7 @@ export function updateGalleryTags(item, tags) { item.tags = tags; save(LS.galler
 
 /* ------------------------------ 图像生成 ------------------------------ */
 
-export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null, extraParams = null, onProgress = null }) {
+export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null, extraParams = null, onProgress = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入画面描述')
   if (clean.length > 4000) throw new Error('提示词超过 4000 字符，请精简描述')
@@ -1070,12 +1070,12 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
       const runOneComfy = async (n) => {
         const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
           onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
-        })
+        }, model)
         try {
           execStart = Date.now()
           usedChannelName = labelOf(slot.url)
           onProgress?.(`已分配 ${usedChannelName}，正在生图…`)
-          return await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides }, payloadRefs)
+          return await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides, onSubmitted }, payloadRefs)
         } finally {
           slot.release()
         }
@@ -1230,7 +1230,7 @@ export async function enhancePromptText(prompt, override = null) {
 
 /* ------------------------------ 视频生成 ------------------------------ */
 
-export async function runVideoGeneration({ prompt, mode = 'text', channelId, model, seconds = 5, resolution = '720p', aspect = '16:9', firstFrame = null, lastFrame = null, references = [], source = 'studio', gallery = false, onProgress = null }) {
+export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', channelId, model, seconds = 5, resolution = '720p', aspect = '16:9', firstFrame = null, lastFrame = null, references = [], source = 'studio', gallery = false, onProgress = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入视频描述')
   if (clean.length > 4000) throw new Error('视频描述超过 4000 字符，请精简')
@@ -1257,13 +1257,13 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
       const eps = parseComfyEndpoints(comfy)
       const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
         onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
-      })
+      }, model)
       try {
         execStart = Date.now()
         const hit = eps.find((e) => e.url === slot.url)
         usedVidChannelName = hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : slot.url
         onProgress?.(`已分配 ${usedVidChannelName}，等待渲染（可能需要数分钟）…`)
-        res = await requestComfyVideo({ ...comfy, apiUrl: slot.url }, wf, clean, { seconds, resolution, aspect }, refs)
+        res = await requestComfyVideo({ ...comfy, apiUrl: slot.url }, wf, clean, { seconds, resolution, aspect, onSubmitted }, refs)
       } finally {
         slot.release()
       }
@@ -1448,3 +1448,16 @@ export function clearAllData() {
 }
 
 export { RATIOS, nowIso }
+
+
+export async function recoverDramaJob(job) {
+  const endpoint = parseComfyEndpoints(state.settings.comfyui).find(e => e.url === job.base)
+  if (!endpoint || !job.promptId) throw new Error('原 ComfyUI 地址不可用，请先恢复实例配置')
+  if (job.kind === 'video') {
+    const result = await waitForComfyVideo(job)
+    return { src: await persistRemoteVideo(result.url, { comfy: true }) }
+  }
+  const [result] = await waitForComfyImages(job)
+  const blob = await downloadRemote(result.url, { comfy: true })
+  return { assetId: await registerAsset(blob, { name: `${job.promptId}.png`, mime: blob.type }), src: '' }
+}

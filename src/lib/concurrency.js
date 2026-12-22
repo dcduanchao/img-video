@@ -129,12 +129,14 @@ export function normalizeComfyUrls(comfyConfig) {
 const comfyWaiters = [] // Array<{ urls, max, resolve }>
 const comfyActive = new Map() // normalizedUrl -> activeCount
 
-function pickFreeComfy(urls, max) {
+// 只用于空闲程度相同的实例，不能假定模型仍然驻留显存。
+const recentWorkflow = new Map()
+function pickFreeComfy(urls, max, workflow) {
   let best = null
   let bestLoad = Infinity
   for (const u of urls) {
     const load = comfyActive.get(u) || 0
-    if (load < max && load < bestLoad) {
+    if (load < max && (load < bestLoad || (load === bestLoad && workflow && recentWorkflow.get(u) === workflow))) {
       best = u
       bestLoad = load
     }
@@ -145,7 +147,7 @@ function pickFreeComfy(urls, max) {
 function pumpComfyWaiters() {
   for (let i = 0; i < comfyWaiters.length; ) {
     const w = comfyWaiters[i]
-    const free = pickFreeComfy(w.urls, w.max)
+    const free = pickFreeComfy(w.urls, w.max, w.workflow)
     if (free) {
       comfyWaiters.splice(i, 1)
       comfyActive.set(free, (comfyActive.get(free) || 0) + 1)
@@ -160,20 +162,22 @@ function pumpComfyWaiters() {
  * 从多个 ComfyUI 地址池中分配一个当前空闲的地址（每个地址最多 perHostLimit 个并发，默认 1）。
  * 返回 { url, release }。
  */
-export async function acquireComfyHost(comfyConfig, perHostLimit = 1, onWait = null) {
+export async function acquireComfyHost(comfyConfig, perHostLimit = 1, onWait = null, workflow = '') {
   const urls = normalizeComfyUrls(comfyConfig)
   const max = Math.max(1, Math.min(8, Math.floor(Number(perHostLimit ?? comfyConfig?.perHostConcurrent ?? 1) || 1)))
 
-  let chosen = pickFreeComfy(urls, max)
+  let chosen = pickFreeComfy(urls, max, workflow)
   if (chosen) {
     comfyActive.set(chosen, (comfyActive.get(chosen) || 0) + 1)
   } else {
     onWait?.(comfyWaiters.length + 1, urls.length)
     chosen = await new Promise((resolve) => {
-      comfyWaiters.push({ urls, max, resolve })
+      comfyWaiters.push({ urls, max, resolve, workflow })
     })
   }
 
+  if (workflow) recentWorkflow.set(chosen, workflow)
+  else recentWorkflow.delete(chosen)
   let released = false
   return {
     url: chosen,

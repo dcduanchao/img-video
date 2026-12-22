@@ -1056,6 +1056,12 @@ export async function requestComfyImages(comfyConfig, workflow, prompt, opts = {
   if (!promptId) throw new Error('ComfyUI 未返回 prompt_id')
 
   // 轮询 /history/{promptId}
+  const job = { promptId, base, kind: 'image', seconds: opts.seconds, submittedAt: Date.now() }
+  opts.onSubmitted?.(job)
+  return waitForComfyImages(job)
+}
+
+export async function waitForComfyImages({ promptId, base }) {
   const start = Date.now()
   const maxMs = 600000 // 10 分钟
   while (Date.now() - start < maxMs) {
@@ -1155,6 +1161,12 @@ export async function requestComfyVideo(comfyConfig, workflow, prompt, opts = {}
   const promptId = submit.json?.prompt_id
   if (!promptId) throw new Error('ComfyUI 未返回 prompt_id')
 
+  const job = { promptId, base, kind: 'video', seconds: opts.seconds, submittedAt: Date.now() }
+  opts.onSubmitted?.(job)
+  return waitForComfyVideo(job)
+}
+
+export async function waitForComfyVideo({ promptId, base, seconds }) {
   const start = Date.now()
   const maxMs = 1200000 // 20 分钟
   while (Date.now() - start < maxMs) {
@@ -1183,7 +1195,7 @@ export async function requestComfyVideo(comfyConfig, workflow, prompt, opts = {}
           subfolder: vid.subfolder || '',
           type: vid.type || 'output',
         })
-        return { url: `${base}/view?${q.toString()}`, duration: Number(opts.seconds || 5) }
+        return { url: `${base}/view?${q.toString()}`, duration: Number(seconds || 5) }
       }
     }
     if (entry.status?.completed) {

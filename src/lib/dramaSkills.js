@@ -6,6 +6,8 @@ export const SKILL_STAGES = [
   { id: 'asset_prompt', label: '03 资产出图', tone: 'blue' },
   { id: 'storyboard', label: '04 分镜拆解', tone: 'purple' },
   { id: 'video_prompt', label: '04 视频提示词', tone: 'pink' },
+  { id: 'keyframe', label: '04 首尾帧', tone: 'blue' },
+  { id: 'qc', label: '04 画面质检', tone: 'green' },
   { id: 'custom', label: '自定义技能', tone: 'dark' },
 ]
 

@@ -215,7 +215,7 @@ export function normalizeStoryboard(parsed, maxShotSeconds = 10) {
       const refs = s.referenceImages ?? clip.referenceImages
       return {
         ...s,
-        clipId: clip.clipId ?? s.clipId ?? i + 1,
+        clipId: clip.clipId ?? s.clipId ?? (parsed?.clips ? i + 1 : null),
         clipDuration: Number(clip.duration || s.clipDuration) || null,
         startAt: String(s.startAt || ''),
         referenceImages: Array.isArray(refs) ? refs.map(String) : [],
@@ -246,7 +246,10 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
   const { linkedAssets, missing } = prepareShotVideoPayload({ shot, assets, forVideo: true })
   if (missing.length) throw new Error(`缺少指定参考图：${missing.join('、')}`)
   const cast = assets.filter(a => a.type === 'character' && (shot.characters || []).includes(a.name))
-    .map(a => `- ${a.name}：${assetDescription(a)}`).join('\n')
+    .map(a => {
+      const look = a.looks?.find(x => x.name === shot.looks?.[a.id])
+      return `- ${a.name}：${assetDescription({ ...a, ...look })}`
+    }).join('\n')
   const assetText = linkedAssets.map((a, i) => `- <Picture ${i + 1}> = @${a.name}（${a.type}）：${assetDescription(a)}`).join('\n')
   const system = [
     skillBody || '将分镜信息编译为可直接提交给视频模型的精炼中文提示词。',
@@ -260,7 +263,7 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
     shot.blocking ? `站位衔接：${shot.blocking}` : '',
     shot.dialogue ? `台词：${shot.dialogue}` : '',
     `画面描述：${shot.description || shot.videoPrompt || ''}`,
-    `驱动方式：${shot.driveMode || 'reference'}。本次只编写一个镜头，严格按下表编号，不输出接线表。`,
+    `驱动方式：${shot.driveMode || 'reference'}。${shot.parts ? `保留全部 ${shot.parts.length} 个镜头及时间码` : '本次只编写一个镜头'}，严格按下表编号，不输出接线表。`,
     cast ? `人物设定（不代表已上传图片）：\n${cast}` : '',
     assetText ? `实际参考图：\n${assetText}` : '无参考图，禁止生成 Picture 引用。',
     prevShot ? `\n上一镜结尾参考：${prevShot.blocking || prevShot.description || ''}` : '',
@@ -282,7 +285,10 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   const addAsset = (a) => {
     if (!a || seen.has(a.id) || (!a.assetId && !a.src)) return
     seen.add(a.id)
-    linkedAssets.push(a)
+    const look = a.looks?.find(x => x.name === shot.looks?.[a.id])
+    const selected = look ? { ...a, ...look, name: a.name } : a
+    const image = selected.useSheet && selected.sheet ? selected.sheet : selected
+    linkedAssets.push({ ...selected, assetId: image.assetId, src: image.src })
   }
   const missing = []
   for (const label of frameOnly ? [] : shot.referenceImages || []) {
@@ -322,7 +328,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   if (stylePrompt && !prompt.includes(stylePrompt.slice(0, 8))) {
     prompt = `${prompt}\n【画风与质感】${stylePrompt}`
   }
-  if (prompt.length > maxChars) prompt = prompt.slice(0, maxChars)
+  if (prompt.length > maxChars && !shot.parts) prompt = prompt.slice(0, maxChars)
 
   return {
     prompt,
