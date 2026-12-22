@@ -916,12 +916,15 @@ async function handleExtractFrame(req, res) {
     const id = crypto.randomUUID()
     const outName = `${id}_${at}.jpg`
     const outFile = path.join(STORAGE, 'uploads', outName)
-    const args = at === 'first'
-      ? ['-y', '-i', input, '-vframes', '1', '-q:v', '2', outFile]
-      : ['-y', '-sseof', '-0.2', '-i', input, '-update', '1', '-vframes', '1', '-q:v', '2', outFile]
-    let r = await run(FFMPEG_BIN, args, 60000)
-    if (r.code !== 0 || !fs.existsSync(outFile)) {
-      r = await run(FFMPEG_BIN, ['-y', '-i', input, '-vframes', '1', '-q:v', '2', outFile], 60000)
+    // 从末尾附近解码到 EOF，每帧覆盖同一文件，最终保留最后一帧。
+    const frameArgs = at === 'first' ? ['-frames:v', '1'] : ['-update', '1']
+    const extract = seek => run(FFMPEG_BIN, [
+      '-y', ...seek, '-i', input, '-map', '0:v:0', '-fps_mode', 'passthrough', ...frameArgs, '-q:v', '2', outFile,
+    ], 60000)
+    let r = await extract(at === 'last' ? ['-sseof', '-1'] : [])
+    if (at === 'last' && (r.code !== 0 || !fs.existsSync(outFile))) {
+      fs.rmSync(outFile, { force: true })
+      r = await extract([])
     }
     if (r.code !== 0 || !fs.existsSync(outFile)) {
       throw new Error('抽帧失败：' + r.stderr.split('\n').slice(-3).join(' ').trim())

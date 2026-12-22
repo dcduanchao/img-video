@@ -57,7 +57,7 @@ export function findSkill(list, id, fallbackStage = '') {
   const arr = Array.isArray(list) ? list : []
   if (id) {
     const exact = arr.find((s) => s.id === id)
-    if (exact) return exact
+    if (exact && (!fallbackStage || exact.stage === fallbackStage)) return exact
   }
   if (fallbackStage) {
     return arr.find((s) => s.stage === fallbackStage) || null

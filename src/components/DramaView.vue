@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
@@ -17,6 +17,7 @@ import { findSkill } from '../lib/dramaSkills.js'
 import {
   DRAMA_STYLE_PRESETS, MAX_ENDFRAME_CHAIN_DEPTH, countScriptParagraphs, parseMultimodalShots,
   runDramaRewrite, runDramaExtractAssets, runDramaBreakStoryboards, runDramaOptimizeVideoPrompt,
+  sameSceneContinuation, checkShotReferences, requireDriveFrame,
   prepareShotVideoPayload, extractVideoFrame, composeEpisodeVideos,
 } from '../lib/dramaRunner.js'
 
@@ -30,6 +31,11 @@ const activeEpisode = computed(() => {
   if (!activeDrama.value || !state.activeEpisodeId) return null
   return activeDrama.value.episodes.find((e) => e.id === state.activeEpisodeId) || null
 })
+
+// 旧项目可能从服务端直接恢复到剧集页面，不一定触发 openEpisode。
+watch(activeEpisode, ep => {
+  if (ep?.rewriteSkillId === 'drama-minimax-h3') ep.rewriteSkillId = 'drama-script-rewriter'
+}, { immediate: true })
 
 function openEpisode(drama, ep) {
   state.activeDramaId = drama.id
@@ -222,16 +228,13 @@ async function doExtractAssets() {
     for (const item of extracted) {
       const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
       if (exists) {
-        if (!exists.appearance && item.appearance) exists.appearance = item.appearance
-        if (!exists.imagePrompt && item.imagePrompt) exists.imagePrompt = item.imagePrompt
+        for (const key of ['appearance', 'imagePrompt', 'summary', 'subjectNo', 'aliases', 'voice', 'outfit', 'owner']) {
+          if ((!exists[key] || (Array.isArray(exists[key]) && !exists[key].length)) && item[key]) exists[key] = item[key]
+        }
       } else {
         drama.assets.push({
+          ...item,
           id: uid('dasset'),
-          type: item.type,
-          name: item.name,
-          summary: item.summary,
-          appearance: item.appearance,
-          imagePrompt: item.imagePrompt,
           assetId: '',
           src: '',
           createdAt: nowIso(),
@@ -278,7 +281,9 @@ async function generateAssetImage(asset) {
   assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
   try {
     const ratio = asset.type === 'scene' ? (drama.aspect || '16:9') : '3:4'
-    const basePrompt = (asset.imagePrompt || asset.appearance || asset.name).trim()
+    const base = (asset.imagePrompt || asset.appearance || asset.name).trim()
+    const basePrompt = asset.type === 'character' && asset.outfit && !base.includes(asset.outfit)
+      ? `${base}，服装：${asset.outfit}` : base
     const fullPrompt = drama.stylePrompt && !basePrompt.includes(drama.stylePrompt.slice(0, 8))
       ? `${basePrompt}，${drama.stylePrompt}`
       : basePrompt
@@ -400,6 +405,8 @@ const shotBusyMap = ref({})
 function normalizeNewShot(raw, idx) {
   return {
     id: uid('shot'),
+    clipId: raw.clipId, clipDuration: raw.clipDuration, startAt: raw.startAt,
+    referenceImages: raw.referenceImages || [], transition: raw.transition || '',
     title: raw.title || `镜头 ${idx + 1}`,
     sceneName: raw.sceneName || '',
     characters: Array.isArray(raw.characters) ? raw.characters : [],
@@ -425,14 +432,6 @@ function normalizeNewShot(raw, idx) {
   }
 }
 
-function isSameScene(prevShot, currShot) {
-  if (!prevShot || !currShot) return false
-  const a = String(prevShot.sceneName || '').trim()
-  const b = String(currShot.sceneName || '').trim()
-  if (a && b) return a === b
-  return !a && !b
-}
-
 function applyAutoChainModes(ep) {
   if (!ep || !Array.isArray(ep.shots)) return
   const enabled = ep.autoChainSameScene !== false
@@ -446,7 +445,7 @@ function applyAutoChainModes(ep) {
       if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
       continue
     }
-    if (isSameScene(ep.shots[i - 1], s)) {
+    if (sameSceneContinuation(ep.shots[i - 1], s)) {
       if (!s.keyframeAssetId && !s.keyframeSrc) s.driveMode = 'prev_frame'
     } else if (s.driveMode === 'prev_frame') {
       s.driveMode = 'reference'
@@ -543,6 +542,7 @@ async function optimizeShotPrompt(shot, idx) {
   shotBusyMap.value = { ...shotBusyMap.value, [`opt_${shot.id}`]: true }
   try {
     const prev = idx > 0 ? ep.shots[idx - 1] : null
+    const pictures = prepareShotVideoPayload({ shot, assets: drama.assets, forVideo: true }).linkedAssets
     const prompt = await runDramaOptimizeVideoPrompt({
       channel,
       model: choice.model,
@@ -552,6 +552,10 @@ async function optimizeShotPrompt(shot, idx) {
       stylePrompt: drama.stylePrompt,
       prevShot: prev,
     })
+    shot.pictureIds = pictures.map(a => a.id)
+    if (!shot.referenceImages?.length && pictures.length && /<Picture\s+\d+>/i.test(prompt)) {
+      shot.referenceImages = pictures.map(a => a.name)
+    }
     shot.videoPrompt = prompt
     persistDramas()
     toast(`镜头 ${idx + 1} 提示词已优化`, 'success', 1500)
@@ -569,7 +573,9 @@ async function generateShotKeyframe(shot, idx) {
   if (!choice.channelId || !choice.model) { toast('请先选择图片模型', 'error'); return }
   shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
   try {
-    const { references } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+    const payload = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+    const { references } = payload
+    if (payload.missing.length) throw new Error(`缺少指定参考图：${payload.missing.join('、')}`)
     const base = (shot.keyframePrompt || shot.description || shot.videoPrompt).trim()
     const prompt = drama.stylePrompt && !base.includes(drama.stylePrompt.slice(0, 8)) ? `${base}，${drama.stylePrompt}` : base
     const items = await runImageGeneration({
@@ -578,7 +584,7 @@ async function generateShotKeyframe(shot, idx) {
       count: 1,
       channelId: choice.channelId,
       model: choice.model,
-      refs: references.slice(0, 4),
+      refs: references,
       mode: references.length ? 'edit' : 'text',
       source: 'drama',
       label: `分镜首帧 #${idx + 1}`,
@@ -617,9 +623,10 @@ async function generateShotVideo(shot, idx) {
       shot,
       assets: drama.assets || [],
       stylePrompt: drama.stylePrompt,
-      videoModel: choice.model,
+      videoModel: choice.model, forVideo: true,
     })
 
+    checkShotReferences(payload, shot)
     let firstFrame = null
     let refs = payload.references
     let mode = refs.length ? 'reference' : 'text'
@@ -628,14 +635,17 @@ async function generateShotVideo(shot, idx) {
     if (shot.driveMode === 'prev_frame' && prevShot) {
       if (!prevShot.lastFrameUrl && prevShot.videoUrl && state.server.ffmpeg) {
         shot.progressText = '正在抽取上一镜尾帧…'
-        try { prevShot.lastFrameUrl = await extractVideoFrame(prevShot.videoUrl, 'last') } catch {}
+        prevShot.lastFrameUrl = await extractVideoFrame(prevShot.videoUrl, 'last')
       }
     }
 
     if (shot.driveMode === 'prev_frame' && prevShot?.lastFrameUrl) {
+      if (shot.frameOnly && (prevShot.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH) {
+        throw new Error('已达两代接戏上限，请重新生成首帧或改用多图参考')
+      }
       if ((prevShot.chainDepth || 0) >= MAX_ENDFRAME_CHAIN_DEPTH) {
         // 防劣化：连续尾帧超过 2 代自动降级为参考图模式
-        refs = [{ src: prevShot.lastFrameUrl, name: '上一镜尾帧' }, ...refs]
+        refs = [...refs, { src: prevShot.lastFrameUrl, name: '上一镜尾帧' }]
         mode = 'reference'
         nextDepth = 0
         shot.progressText = '接戏已达 2 代防劣化上限，改作参考图提交…'
@@ -655,6 +665,7 @@ async function generateShotVideo(shot, idx) {
       }
     }
 
+    requireDriveFrame(shot, prevShot)
     const item = await runVideoGeneration({
       prompt: payload.prompt,
       mode,
@@ -669,6 +680,7 @@ async function generateShotVideo(shot, idx) {
       onProgress: (msg) => { shot.progressText = msg },
     })
 
+    shot.lastFrameUrl = ''
     shot.videoUrl = item.src
     shot.chainDepth = nextDepth
     shot.status = 'done'
@@ -789,7 +801,7 @@ function getShotInputPreviews(shot, idx) {
     })
   }
 
-  const { linkedAssets } = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
+  const { linkedAssets } = prepareShotVideoPayload({ shot, assets: drama.assets || [], forVideo: true })
   linkedAssets.forEach((a, i) => {
     const url = srcOf(a)
     if (!url) return
@@ -801,6 +813,9 @@ function getShotInputPreviews(shot, idx) {
       tone: 'asset',
     })
   })
+  if (shot.driveMode === 'prev_frame' && prev?.lastFrameUrl && prev.chainDepth >= MAX_ENDFRAME_CHAIN_DEPTH) {
+    list.push(list.shift())
+  }
   return list
 }
 
@@ -1089,7 +1104,7 @@ function sendExportToCanvas() {
               <div class="sh-right">
                 <select v-model="activeEpisode.rewriteSkillId" class="input sm skill-select" title="选择改写 Skill">
                   <option v-for="s in rewriteSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
-                  <option v-if="!rewriteSkills.length" value="drama-minimax-h3">多模态音画分镜 (H3)</option>
+                  <option v-if="!rewriteSkills.length" value="drama-script-rewriter">标准分场剧本</option>
                 </select>
                 <button class="btn btn-sm" title="在技能工坊编辑当前 SKILL.md" @click="openSkillInWorkshop(activeEpisode.rewriteSkillId)">
                   <Edit3 :size="13" /> 编辑 Skill
@@ -1175,6 +1190,11 @@ function sendExportToCanvas() {
                       </select>
                       <button class="icon-btn sm" title="删除" @click="removeDramaAsset(a.id)"><Trash2 :size="13" /></button>
                     </div>
+                    <template v-if="a.type === 'character'">
+                      <small v-if="a.subjectNo">角色 #{{ a.subjectNo }}</small>
+                      <input v-model="a.outfit" class="input sm" placeholder="服装与配饰" />
+                      <input v-model="a.voice" class="input sm" placeholder="音色与语速" />
+                    </template>
                     <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
                     <div class="ac-model-row">
                       <ModelPicker :groups="imageGroups" :model-value="resolveAssetImageChoice(a)" placeholder="跟随顶栏图片模型" compact @update:model-value="setAssetImageModel(a, $event)" />
@@ -1208,6 +1228,9 @@ function sendExportToCanvas() {
                   <option v-for="s in storyboardSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
                 </select>
                 <button class="btn btn-sm" @click="openSkillInWorkshop(activeEpisode.storyboardSkillId)"><Edit3 :size="13" /> 编辑 Skill</button>
+                <select v-model="activeEpisode.videoPromptSkillId" class="input sm skill-select" title="视频提示词 Skill">
+                  <option v-for="skill in videoPromptSkills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
+                </select>
                 <button class="btn btn-dark btn-sm" :disabled="breaking" @click="doBreakStoryboards">
                   <Loader2 v-if="breaking" :size="13" class="spin" />
                   <Scissors v-else :size="13" />
@@ -1259,6 +1282,10 @@ function sendExportToCanvas() {
                     </div>
                   </div>
 
+                  <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" /> 视频只传首帧（FL2VA），资产图仅用于生成首帧</label>
+                  <label class="sc-field">指定参考图（按顺序，逗号分隔）
+                    <input class="input sm" :value="(s.referenceImages || []).join('，')" @change="s.referenceImages = $event.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)" />
+                  </label>
                   <div class="sc-model-row">
                     <div class="sc-model-slot">
                       <span>首帧模型</span>

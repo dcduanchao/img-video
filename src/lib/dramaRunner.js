@@ -120,7 +120,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」或在剧本中输入内容')
   const existingSummary = existingAssets.length
-    ? `\n# 项目已有资产（同名请保持一致，避免重复创建）\n${existingAssets.map((a) => `- [${a.type}] ${a.name}：${a.appearance || a.summary || ''}`).join('\n')}`
+    ? `\n# 项目已有资产（同名请保持一致，避免重复创建）\n${existingAssets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')}`
     : ''
   const system = [
     skillBody || '从剧本中提取角色、场景和道具，并严格输出 JSON：{ "characters": [], "scenes": [], "props": [] }。',
@@ -133,12 +133,42 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
     { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${clean}` },
   ], { temperature: 0.3, maxTokens: 12288 })
 
-  const parsed = parseLlmJson(raw)
+  return normalizeAssets(parseLlmJson(raw), existingAssets)
+}
+
+function assetDescription(a) {
+  return [a.subjectNo && `<Subject ${a.subjectNo}>`, a.appearance || a.summary,
+    a.outfit && `服装：${a.outfit}`, a.voice && `音色：${a.voice}`, a.owner && `所属：${a.owner}`]
+    .filter(Boolean).join('，')
+}
+
+export function normalizeAssets(parsed, existingAssets = []) {
+  const subjects = new Map(existingAssets.filter(a => a.type === 'character' && Number(a.subjectNo) > 0)
+    .map(a => [a.name, Number(a.subjectNo)]))
+  const used = new Set(subjects.values())
+  function subject(name, requested) {
+    if (subjects.has(name)) return subjects.get(name)
+    let n = Number(requested)
+    if (!Number.isSafeInteger(n) || n < 1 || used.has(n)) {
+      n = 1
+      while (used.has(n)) n++
+    }
+    used.add(n)
+    subjects.set(name, n)
+    return n
+  }
   const normalize = (arr, type) => (Array.isArray(arr) ? arr : [])
     .filter((x) => x && String(x.name || '').trim())
     .map((x) => ({
       type,
       name: String(x.name).trim(),
+      ...(type === 'character' ? {
+        subjectNo: subject(String(x.name).trim(), x.subjectNo),
+        aliases: Array.isArray(x.aliases) ? x.aliases.map(String) : [],
+        outfit: String(x.outfit || '').trim(),
+        voice: String(x.voice || '').trim(),
+      } : {}),
+      ...(type === 'prop' ? { owner: String(x.owner || '').trim() } : {}),
       summary: String(x.summary || '').trim(),
       appearance: String(x.appearance || '').trim(),
       imagePrompt: String(x.imagePrompt || x.appearance || x.name).trim(),
@@ -156,7 +186,7 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」')
   const assetList = assets.length
-    ? assets.map((a) => `- [${a.type}] ${a.name}：${a.appearance || a.summary || ''}`).join('\n')
+    ? assets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')
     : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
 
   const system = [
@@ -171,9 +201,30 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
     { role: 'user', content: `请将以下剧本拆解为连续可拍摄的分镜 JSON：\n\n${clean}` },
   ], { temperature: 0.4, maxTokens: 16384 })
 
-  const parsed = parseLlmJson(raw)
-  const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.shots) ? parsed.shots : [])
-  return arr.map((s, idx) => ({
+  return normalizeStoryboard(parseLlmJson(raw), maxShotSeconds)
+}
+
+// 继续按单镜渲染，同时保留原始片段及其参考图顺序。
+export function normalizeStoryboard(parsed, maxShotSeconds = 10) {
+  const clips = Array.isArray(parsed?.clips) ? parsed.clips
+    : [{ shots: Array.isArray(parsed) ? parsed : parsed?.shots }]
+  return clips.flatMap((clip, i) => {
+    if (!Array.isArray(clip?.shots) || !clip.shots.length) throw new Error(`第 ${i + 1} 个片段缺少分镜`)
+    return clip.shots.map(s => {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) throw new Error('分镜格式错误')
+      const refs = s.referenceImages ?? clip.referenceImages
+      return {
+        ...s,
+        clipId: clip.clipId ?? s.clipId ?? i + 1,
+        clipDuration: Number(clip.duration || s.clipDuration) || null,
+        startAt: String(s.startAt || ''),
+        referenceImages: Array.isArray(refs) ? refs.map(String) : [],
+        transition: String(s.transition || '').trim().toUpperCase(),
+      }
+    })
+  }).map((s, idx) => ({
+    clipId: s.clipId, clipDuration: s.clipDuration, startAt: s.startAt,
+    referenceImages: s.referenceImages, transition: s.transition,
     title: String(s.title || `镜头 ${idx + 1}`).trim(),
     sceneName: String(s.sceneName || s.scene || '').trim(),
     characters: Array.isArray(s.characters) ? s.characters.map(String).filter(Boolean) : [],
@@ -192,13 +243,11 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
 /** 阶段 04：单镜视频提示词 AI 编译优化（由 video_prompt 阶段 SKILL.md 驱动） */
 export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets = [], skillBody, stylePrompt = '', prevShot = null }) {
   if (!channel || !model) throw new Error('请先在顶栏选择文本模型')
-  const matchedAssets = assets.filter((a) =>
-    shot.sceneName === a.name
-    || (shot.characters || []).includes(a.name)
-    || (shot.props || []).includes(a.name)
-    || (shot.videoPrompt || '').includes(`@${a.name}`),
-  )
-  const assetText = matchedAssets.map((a) => `- @${a.name}（${a.type}）：${a.appearance || a.summary || ''}`).join('\n')
+  const { linkedAssets, missing } = prepareShotVideoPayload({ shot, assets, forVideo: true })
+  if (missing.length) throw new Error(`缺少指定参考图：${missing.join('、')}`)
+  const cast = assets.filter(a => a.type === 'character' && (shot.characters || []).includes(a.name))
+    .map(a => `- ${a.name}：${assetDescription(a)}`).join('\n')
+  const assetText = linkedAssets.map((a, i) => `- <Picture ${i + 1}> = @${a.name}（${a.type}）：${assetDescription(a)}`).join('\n')
   const system = [
     skillBody || '将分镜信息编译为可直接提交给视频模型的精炼中文提示词。',
     stylePrompt ? `\n# 全局画风锁定\n${stylePrompt}` : '',
@@ -211,7 +260,9 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
     shot.blocking ? `站位衔接：${shot.blocking}` : '',
     shot.dialogue ? `台词：${shot.dialogue}` : '',
     `画面描述：${shot.description || shot.videoPrompt || ''}`,
-    assetText ? `\n关联资产设定：\n${assetText}` : '',
+    `驱动方式：${shot.driveMode || 'reference'}。本次只编写一个镜头，严格按下表编号，不输出接线表。`,
+    cast ? `人物设定（不代表已上传图片）：\n${cast}` : '',
+    assetText ? `实际参考图：\n${assetText}` : '无参考图，禁止生成 Picture 引用。',
     prevShot ? `\n上一镜结尾参考：${prevShot.blocking || prevShot.description || ''}` : '',
   ].filter(Boolean).join('\n')
 
@@ -223,7 +274,9 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
 }
 
 /** 提交视频前：收集关联资产参考图，并按目标视频模型转换 @名字 标签。 */
-export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', videoModel = '', maxChars = 3600 }) {
+export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', videoModel = '', maxChars = 3600, forVideo = false }) {
+  const frameOnly = forVideo && shot.frameOnly && shot.driveMode !== 'reference'
+  if (frameOnly) assets = []
   const linkedAssets = []
   const seen = new Set()
   const addAsset = (a) => {
@@ -231,7 +284,16 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
     seen.add(a.id)
     linkedAssets.push(a)
   }
-  for (const a of assets) {
+  const missing = []
+  for (const label of frameOnly ? [] : shot.referenceImages || []) {
+    const name = label.trim().replace(/^@/, '')
+    const asset = assets.find(a => a.name === name)
+      || assets.find(a => a.name === name.replace(/(?:设定表|空镜图|定妆图|参考图)$/, ''))
+    if (!asset?.assetId && !asset?.src) missing.push(name)
+    addAsset(asset)
+  }
+  // 显式指定时不追加同场景其他资产，未指定时沿用自动匹配。
+  for (const a of shot.referenceImages?.length ? [] : assets) {
     if (
       shot.sceneName === a.name
       || (shot.characters || []).includes(a.name)
@@ -247,8 +309,10 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   const isGrok = /grok/.test(modelLower)
   const isMinimax = /minimax|hailuo|h3|tela|ref2va|fl2va/.test(modelLower)
 
-  if (linkedAssets.length && (isGrok || isMinimax)) {
-    linkedAssets.forEach((a, i) => {
+  if (linkedAssets.length && (isGrok || isMinimax) && !/<Picture \d+>/i.test(prompt)) {
+    // 同名开头的角色优先替换较长的名称，编号仍沿用原顺序。
+    const ordered = linkedAssets.map((a, i) => ({ a, i })).sort((x, y) => y.a.name.length - x.a.name.length)
+    ordered.forEach(({ a, i }) => {
       const tag = isGrok ? `<IMAGE_${i + 1}>` : `<Picture ${i + 1}>`
       const re = new RegExp(`@${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g')
       if (re.test(prompt)) prompt = prompt.replace(re, `${a.name}(${tag})`)
@@ -263,7 +327,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   return {
     prompt,
     references: linkedAssets.map((a) => ({ assetId: a.assetId, src: a.src, name: a.name })),
-    linkedAssets,
+    linkedAssets, missing,
   }
 }
 
@@ -289,4 +353,31 @@ export async function composeEpisodeVideos(clips, aspect = '9:16') {
   const j = await r.json().catch(() => ({}))
   if (!r.ok) throw new Error(j.error || `拼接失败 (${r.status})`)
   return j
+}
+
+export function sameSceneContinuation(prev, shot) {
+  const scene = prev?.sceneName?.trim()
+  return Boolean(scene && scene === shot?.sceneName?.trim()
+    && (!shot.transition || shot.transition === 'CONTINUE'))
+}
+
+export function checkShotReferences(payload, shot) {
+  if (payload.missing.length) throw new Error(`缺少指定参考图：${payload.missing.join('、')}，请补图或调整参考图列表`)
+  if (payload.references.length > 9) throw new Error('单镜最多使用 9 张参考图，请减少关联资产')
+  for (const [, n] of payload.prompt.matchAll(/<Picture\s+(\d+)>/gi)) {
+    if (!payload.references[Number(n) - 1]) throw new Error(`参考图 Picture ${n} 不存在，请重新优化提示词`)
+  }
+  if (shot.pictureIds && /<Picture\s+\d+>/i.test(payload.prompt)
+      && shot.pictureIds.join(',') !== payload.linkedAssets.map(a => a.id).join(',')) {
+    throw new Error('参考图已改变，请重新优化视频提示词')
+  }
+}
+
+export function requireDriveFrame(shot, prev) {
+  if (shot.driveMode === 'prev_frame' && !prev?.lastFrameUrl) {
+    throw new Error('无法接戏，请先生成上一镜视频并提取尾帧')
+  }
+  if (shot.driveMode === 'keyframe' && !shot.keyframeAssetId && !shot.keyframeSrc) {
+    throw new Error('首帧生成失败，已停止提交视频')
+  }
 }

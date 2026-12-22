@@ -22,18 +22,19 @@ builtin: true
 8. **同时生成首帧图提示词（keyframePrompt）**：用于「先出首帧图再图生视频（I2V）」模式，描述该镜头开场第 1 帧的静态画面构图。
 9. **精炼输出防截断**：每个分镜的 `description` / `keyframePrompt` / `videoPrompt` 尽量凝练（单字段 60~180 字），直接输出最终 JSON，**不要在思考过程中重复草拟完整 JSON**。
 
-# 输出格式（严格合法 JSON，不要多余解释）
+10. 每镜填写 transition，仅同场景同机位且动作连续时用 CONTINUE，反打用 REVERSE_SHOT，换场用 SCENE_CHANGE，其他情况用 CUT。参考图按资产标准名列出，不添加后缀。\n\n# 输出格式（严格合法 JSON，不要多余解释）
 ```json
 {
   "clips": [
     {
       "clipId": 1,
       "duration": 10,
-      "referenceImages": ["角色A设定表", "场景名空镜图"],
+      "referenceImages": ["角色A", "场景名"],
       "shots": [
         {
           "title": "简短镜头标题（4~10字）",
           "startAt": "00:00.000",
+          "transition": "CUT",
           "sceneName": "场景名",
           "characters": ["角色A"],
           "props": ["道具A"],

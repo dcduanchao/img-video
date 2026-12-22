@@ -793,7 +793,7 @@ export function createDramaEpisode(drama, title = '') {
     step: 'source',
     sourceText: '',
     rewrittenScript: '',
-    rewriteSkillId: 'drama-minimax-h3',
+    rewriteSkillId: 'drama-script-rewriter',
     extractSkillId: 'drama-asset-extractor',
     storyboardSkillId: 'drama-storyboard-breaker',
     videoPromptSkillId: 'drama-video-prompt',

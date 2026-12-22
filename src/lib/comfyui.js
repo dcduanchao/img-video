@@ -508,6 +508,14 @@ function formatAspectForNode(ratio, currentVal) {
   return r
 }
 
+function effectiveMapping(workflowObj, mapping) {
+  const detectedNow = autoDetectMapping(workflowObj)
+  return {
+    ...detectedNow,
+    ...Object.fromEntries(Object.entries(mapping || {}).filter(([, v]) => v !== '' && v !== null && v !== undefined)),
+  }
+}
+
 /** 克隆工作流并注入动态参数（支持占位符 + 字段映射） */
 export function buildComfyPrompt(workflowObj, mapping = {}, params = {}) {
   const cloned = JSON.parse(JSON.stringify(workflowObj))
@@ -552,11 +560,7 @@ export function buildComfyPrompt(workflowObj, mapping = {}, params = {}) {
   replacePlaceholders(cloned)
 
   // Step 2: 应用可视化字段映射（与实时 autoDetectMapping 合并，确保旧导入的工作流也能生效）
-  const detectedNow = autoDetectMapping(workflowObj)
-  mapping = {
-    ...detectedNow,
-    ...Object.fromEntries(Object.entries(mapping || {}).filter(([, v]) => v !== '' && v !== null && v !== undefined)),
-  }
+  mapping = effectiveMapping(workflowObj, mapping)
   const co = params.comfyOverrides || null
   if (mapping.promptPath && params.prompt !== undefined) {
     setByPath(cloned, mapping.promptPath, params.prompt)
@@ -987,18 +991,39 @@ async function uploadComfyImage(base, ref) {
   return r.json?.subfolder ? `${r.json.subfolder}/${name}` : name
 }
 
+// 用唯一测试文件名预演实际映射，避免多图落到同一输入或被无声截断。
+export function validateImageBindings(graph, mapping = {}, refs = [], video = false) {
+  const structured = !Array.isArray(refs)
+  const pictures = structured ? refs.references || [] : refs
+  const firstFrameName = structured && refs.first ? '__first_frame__.png' : ''
+  const lastFrameName = structured && refs.last ? '__last_frame__.png' : ''
+  const refOnlyNames = pictures.map((_, i) => `__reference_${i}__.png`)
+  const imageNames = [firstFrameName, ...refOnlyNames, lastFrameName].filter(Boolean)
+  if (!imageNames.length) return
+  if (pictures.length > 9) throw new Error('工作流最多支持 9 张参考图')
+  mapping = effectiveMapping(graph, mapping)
+  const tela = Object.values(graph).some(n => /^MieTelaRef2VA(?:References|Sampler)/i.test(n.class_type))
+  if (video && ((firstFrameName && mapping.firstFramePath === '__off__')
+    || (lastFrameName && mapping.lastFramePath === '__off__'))) throw new Error('工作流已关闭所需首帧或尾帧输入')
+  if (video && structured && !tela && mapping.firstFramePath && mapping.firstFramePath !== '__off__'
+    && !firstFrameName && pictures.length) {
+    throw new Error('此工作流需要首帧，请使用首帧模式或切换至 Ref2VA')
+  }
+  const built = buildComfyPrompt(graph, mapping, { imageNames, refOnlyNames, firstFrameName, lastFrameName })
+  const inputs = JSON.stringify(Object.values(built).map(n => n.inputs))
+  if (imageNames.some(name => !inputs.includes(name))) {
+    throw new Error('工作流未绑定全部图片，请检查参考图槽位、首尾帧映射，或选择支持多图的工作流')
+  }
+}
+
 /** 提交 ComfyUI 工作流并轮询 /history/{prompt_id} 返回生成图片列表 [{ url }] */
 export async function requestComfyImages(comfyConfig, workflow, prompt, opts = {}, refs = []) {
   const base = cleanBase(comfyConfig?.apiUrl)
   const workflowObj = parseWorkflowJson(workflow.jsonText)
 
-  const rawText = String(workflow.jsonText || '')
-  const hasDynamicSlots = Boolean(workflow.mapping?.dynamicImageSlot?.nodeId || detectDynamicImageSlot(workflowObj))
-  const hasLoadImage = Object.values(workflowObj).some((n) => /^loadimage$/i.test(n?.class_type || ''))
-  const wantsImages = Boolean(workflow.mapping?.imagePath || hasLoadImage || hasDynamicSlots || /\{\{image_\d+\}\}/.test(rawText))
-
   const imageNames = []
-  if (refs.length && wantsImages) {
+  validateImageBindings(workflowObj, workflow.mapping, refs)
+  if (refs.length) {
     for (const ref of refs.slice(0, 9)) {
       imageNames.push(await uploadComfyImage(base, ref))
     }
@@ -1071,37 +1096,31 @@ export async function requestComfyVideo(comfyConfig, workflow, prompt, opts = {}
   const base = cleanBase(comfyConfig?.apiUrl)
   const workflowObj = parseWorkflowJson(workflow.jsonText)
 
-  const rawText = String(workflow.jsonText || '')
-  const hasDynamicSlots = Boolean(workflow.mapping?.dynamicImageSlot?.nodeId || detectDynamicImageSlot(workflowObj))
-  const hasLoadImage = Object.values(workflowObj).some((n) => /^loadimage$/i.test(n?.class_type || ''))
-  const wantsImages = Boolean(workflow.mapping?.imagePath || hasLoadImage || hasDynamicSlots || /\{\{image_\d+\}\}/.test(rawText))
-
+  validateImageBindings(workflowObj, workflow.mapping, refs, true)
   const isStructuredRefs = refs && !Array.isArray(refs) && typeof refs === 'object'
   let firstFrameName = ''
   let lastFrameName = ''
   const refOnlyNames = []
   const imageNames = []
-  if (wantsImages) {
-    if (isStructuredRefs) {
-      if (refs.first) {
-        firstFrameName = await uploadComfyImage(base, refs.first)
-        imageNames.push(firstFrameName)
+  if (isStructuredRefs) {
+    if (refs.first) {
+      firstFrameName = await uploadComfyImage(base, refs.first)
+      imageNames.push(firstFrameName)
+    }
+    for (const ref of (refs.references || []).slice(0, 9)) {
+      if (ref) {
+        const uploaded = await uploadComfyImage(base, ref)
+        refOnlyNames.push(uploaded)
+        imageNames.push(uploaded)
       }
-      for (const ref of (refs.references || []).slice(0, 8)) {
-        if (ref) {
-          const uploaded = await uploadComfyImage(base, ref)
-          refOnlyNames.push(uploaded)
-          imageNames.push(uploaded)
-        }
-      }
-      if (refs.last) {
-        lastFrameName = await uploadComfyImage(base, refs.last)
-        imageNames.push(lastFrameName)
-      }
-    } else if (Array.isArray(refs) && refs.length) {
-      for (const ref of refs.slice(0, 9)) {
-        if (ref) imageNames.push(await uploadComfyImage(base, ref))
-      }
+    }
+    if (refs.last) {
+      lastFrameName = await uploadComfyImage(base, refs.last)
+      imageNames.push(lastFrameName)
+    }
+  } else if (Array.isArray(refs) && refs.length) {
+    for (const ref of refs.slice(0, 9)) {
+      if (ref) imageNames.push(await uploadComfyImage(base, ref))
     }
   }
 
