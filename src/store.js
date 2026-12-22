@@ -281,6 +281,7 @@ export const state = reactive({
     templateDrawer: false, templateSource: 'all', settingsTab: 'channels', outfitPicker: null,
     lightbox: null, lightboxList: [], confirm: null, posterEditor: null, stageOpen: null,
     shortcutHelp: false, commandOpen: false,
+    studioSlots: [],
     theme: load(LS.theme, 'light'),
     sidebarCollapsed: !!load(LS.sidebarCollapsed, false),
     historyCollapsed: !!load(LS.historyCollapsed, false),
@@ -993,6 +994,7 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
           onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
         })
         try {
+          onProgress?.('正在生图…')
           const arr = await requestImages(channel, model, clean, { ratio, quality, count: 1, detail, extraParams }, payloadRefs)
           return arr[0]
         } finally {

@@ -13,6 +13,7 @@ import {
 import {
   COMFY_CHANNEL_ID, COMFY_ASPECT_OPTIONS, COMFY_SIZE_GROUPS, COMFY_SIZE_FLAT, COMFY_SAMPLERS, COMFY_SCHEDULERS, extractComfyStudioParams,
 } from '../lib/comfyui.js'
+import { parseComfyEndpoints } from '../lib/concurrency.js'
 import ModelPicker from './ModelPicker.vue'
 import ReferenceUploader from './ReferenceUploader.vue'
 
@@ -22,7 +23,7 @@ const tab = computed({
   set: (v) => { state.studioTab = v; if (v === 'video') studio.mode = 'video'; else if (v === 'edit') studio.mode = 'edit'; else studio.mode = 'text' },
 })
 const isVideo = computed(() => tab.value === 'video')
-const generating = ref(false)
+const videoGenerating = ref(false)
 const error = ref('')
 const enhancing = ref(false)
 const planning = ref(false)
@@ -30,7 +31,11 @@ const historySearch = ref('')
 const historyType = ref('all')
 const historyModel = ref('all')
 const resultIds = ref([])
-const resultSlots = ref([])
+if (!Array.isArray(state.ui.studioSlots)) state.ui.studioSlots = []
+const resultSlots = computed({
+  get: () => state.ui.studioSlots,
+  set: (v) => { state.ui.studioSlots = v },
+})
 let genSeq = 0
 const videoEls = reactive({})
 
@@ -157,10 +162,30 @@ function removeCompareSlot(idx) {
   studio.compareModels = list
 }
 
-const resultItems = computed(() => resultIds.value.map((id) => state.history.find((h) => h.id === id)).filter(Boolean))
+const resultItems = computed(() => {
+  if (isVideo.value) return resultIds.value.map((id) => state.history.find((h) => h.id === id)).filter(Boolean)
+  return resultSlots.value
+    .filter((s) => s.status === 'done' && s.itemId)
+    .map((s) => state.history.find((h) => h.id === s.itemId))
+    .filter(Boolean)
+})
 const slotDoneCount = computed(() => resultSlots.value.filter((s) => s.status === 'done' && state.history.some((h) => h.id === s.itemId)).length)
 const slotFailCount = computed(() => resultSlots.value.filter((s) => s.status === 'error').length)
+const slotQueuedCount = computed(() => resultSlots.value.filter((s) => s.status === 'queued').length)
 const slotLoadingCount = computed(() => resultSlots.value.filter((s) => s.status === 'loading').length)
+const slotActiveCount = computed(() => slotQueuedCount.value + slotLoadingCount.value)
+const currentConcurrencyLabel = computed(() => {
+  if (isComfy.value) {
+    const comfy = state.settings.comfyui || {}
+    const perHost = Math.max(1, Number(comfy.perHostConcurrent) || 1)
+    if (imageChannel.value?.pinnedComfyUrl) return `单机并发 ${perHost}`
+    const hosts = parseComfyEndpoints(comfy).length
+    return `ComfyUI 并发 ${hosts * perHost}`
+  }
+  const ch = imageChannel.value
+  if (!ch) return ''
+  return `并发上限 ${Math.max(1, Number(ch.maxConcurrent) || 3)}`
+})
 const historyModels = computed(() => {
   const set = new Set(state.history.map((h) => h.model).filter(Boolean))
   return [...set]
@@ -362,184 +387,169 @@ function itemOfSlot(slot) {
   return slot?.itemId ? state.history.find((h) => h.id === slot.itemId) : null
 }
 
-async function retrySlot(slot) {
-  if (!slot || slot.status === 'loading') return
+function applySlotProgress(slot, msg) {
+  const text = String(msg || '').trim()
+  if (/排队/.test(text)) {
+    slot.status = 'queued'
+    slot.progress = text
+  } else {
+    slot.status = 'loading'
+    slot.progress = text || '正在生图…'
+  }
+}
+
+async function runSlotTask(slot, { showDoneToast = true } = {}) {
   slot.status = 'loading'
   slot.error = ''
-  slot.progress = '重新生成中…'
+  slot.progress = '提交中…'
   try {
     const items = await runImageGeneration({
       prompt: slot.prompt, ratio: slot.ratio, quality: slot.quality, count: 1, detail: slot.detail,
       channelId: slot.channelId, model: slot.model, refs: slot.refs || [], mode: slot.mode || 'text',
       source: 'studio', label: slot.model, comfyOverrides: slot.comfyOverrides || null, extraParams: slot.extraParams || null,
-      onProgress: (msg) => { slot.progress = msg || '生成中…' },
+      onProgress: (msg) => applySlotProgress(slot, msg),
     })
     if (items?.length) {
       slot.itemId = items[0].id
       slot.status = 'done'
       slot.progress = ''
-      if (!resultIds.value.includes(items[0].id)) resultIds.value.push(items[0].id)
-      toast(`重试成功：${slot.model}`, 'success', 1600)
+      slot.doneAt = Date.now()
+      if (showDoneToast) toast(`生成完成：${slot.model}`, 'success', 1600)
     } else {
       slot.status = 'error'
       slot.error = '上游未返回图片'
+      slot.progress = ''
     }
   } catch (e) {
     slot.status = 'error'
     slot.error = String(e?.message || e || '生成失败')
+    slot.progress = ''
+    toast(`生成失败（${slot.model}）：${slot.error}`, 'error', 3600)
   }
 }
 
+async function runComfyBatchTask(slots) {
+  if (!slots.length) return
+  const head = slots[0]
+  for (const s of slots) { s.status = 'loading'; s.error = ''; s.progress = '提交中…' }
+  try {
+    const items = await runImageGeneration({
+      prompt: head.prompt, ratio: head.ratio, quality: head.quality, count: slots.length, detail: head.detail,
+      channelId: head.channelId, model: head.model, refs: head.refs || [], mode: head.mode || 'text',
+      source: 'studio', comfyOverrides: head.comfyOverrides || null, extraParams: head.extraParams || null,
+      onProgress: (msg) => {
+        for (const s of slots) {
+          if (s.status === 'loading' || s.status === 'queued') applySlotProgress(s, msg)
+        }
+      },
+    })
+    const list = Array.isArray(items) ? items : []
+    list.forEach((it, idx) => {
+      if (slots[idx]) {
+        slots[idx].itemId = it.id
+        slots[idx].status = 'done'
+        slots[idx].progress = ''
+        slots[idx].doneAt = Date.now()
+      }
+    })
+    for (let i = list.length; i < slots.length; i++) {
+      slots[i].status = 'error'
+      slots[i].error = '上游未返回图片'
+      slots[i].progress = ''
+    }
+    if (list.length) toast(`生成完成：${head.model}（${list.length} 张）`, 'success', 1800)
+  } catch (e) {
+    const msg = String(e?.message || e || '生成失败')
+    for (const s of slots) {
+      if (s.status === 'loading' || s.status === 'queued') { s.status = 'error'; s.error = msg; s.progress = '' }
+    }
+    toast(`生成失败（${head.model}）：${msg}`, 'error', 3600)
+  }
+}
+
+async function retrySlot(slot) {
+  if (!slot || slot.status === 'loading' || slot.status === 'queued') return
+  runSlotTask(slot, { showDoneToast: true })
+}
+
 async function generate() {
-  if (generating.value) return
   error.value = ''
-  if (isVideo.value) return generateVideo()
+  if (isVideo.value) {
+    if (videoGenerating.value) return
+    return generateVideo()
+  }
   if (!studio.prompt.trim()) { error.value = '请先描述你想生成的画面'; toast('请先输入提示词', 'info'); return }
   if (tab.value === 'edit' && !studio.refs.length) { toast('图生图需要至少 1 张参考图', 'info'); return }
-  generating.value = true
+
   const seq = ++genSeq
   const prevTab = tab.value
   const refsSnap = prevTab === 'edit' ? [...studio.refs] : []
   const promptSnap = studio.prompt
   const modeSnap = prevTab === 'edit' ? 'edit' : 'text'
   const extraSnap = buildExtraParams()
-  resultIds.value = []
-  try {
-    if (studio.compare && compareChoices.value.length >= 2) {
-      const chosen = compareChoices.value
-      const slots = chosen.map((c, i) => reactive({
-        slotId: `slot_${seq}_${i}`,
-        status: 'loading',
-        channelId: c.channelId,
-        channelName: c.groupName,
-        model: c.model,
-        prompt: promptSnap,
-        ratio: studio.ratio,
-        quality: studio.quality,
-        detail: studio.detail,
-        mode: modeSnap,
-        refs: refsSnap,
-        comfyOverrides: null,
-        extraParams: extraSnap,
-        progress: '排队/生成中…',
-        itemId: '',
-        error: '',
-      }))
-      resultSlots.value = slots
-      await Promise.allSettled(slots.map(async (slot) => {
-        try {
-          const items = await runImageGeneration({
-            prompt: promptSnap, ratio: studio.ratio, quality: studio.quality, count: 1, detail: studio.detail,
-            channelId: slot.channelId, model: slot.model, refs: refsSnap, mode: modeSnap,
-            source: 'studio', label: slot.model, extraParams: extraSnap,
-            onProgress: (msg) => { if (seq === genSeq) slot.progress = msg || '生成中…' },
-          })
-          if (seq !== genSeq) return
-          if (items?.length) {
-            slot.itemId = items[0].id
-            slot.status = 'done'
-            slot.progress = ''
-            resultIds.value.push(items[0].id)
-          } else {
-            slot.status = 'error'
-            slot.error = '上游未返回图片'
-          }
-        } catch (e) {
-          if (seq !== genSeq) return
-          slot.status = 'error'
-          slot.error = String(e?.message || e || '生成失败')
-        }
-      }))
-      if (seq !== genSeq) return
-      const ok = slots.filter((s) => s.status === 'done').length
-      const fail = slots.length - ok
-      if (!ok) {
-        error.value = slots.find((s) => s.error)?.error || '全部模型生成失败'
-        toast(`多模型对比全部失败（${fail} 个）`, 'error', 4200)
-      } else {
-        toast(`多模型对比完成：成功 ${ok} 张${fail ? `，失败 ${fail} 个` : ''}`, fail ? 'info' : 'success')
-      }
+  const hadActive = slotActiveCount.value > 0
+
+  if (studio.compare && compareChoices.value.length >= 2) {
+    const chosen = compareChoices.value
+    const slots = chosen.map((c, i) => reactive({
+      slotId: `slot_${Date.now()}_${seq}_${i}`,
+      status: 'queued',
+      channelId: c.channelId,
+      channelName: c.groupName,
+      model: c.model,
+      prompt: promptSnap,
+      ratio: studio.ratio,
+      quality: studio.quality,
+      detail: studio.detail,
+      mode: modeSnap,
+      refs: refsSnap,
+      comfyOverrides: null,
+      extraParams: extraSnap,
+      progress: '已加入队列…',
+      itemId: '',
+      error: '',
+      createdAt: Date.now(),
+      doneAt: 0,
+    }))
+    resultSlots.value.unshift(...slots)
+    if (hadActive) toast(`已加入 ${slots.length} 个对比任务到队列`, 'info', 1400)
+    slots.forEach((slot) => { runSlotTask(slot, { showDoneToast: false }) })
+  } else {
+    const ratioForRun = isComfy.value && comfyParams.hasAspectRatio
+      ? (COMFY_ASPECT_OPTIONS.find((x) => x.value === comfyParams.aspectRatio)?.id || studio.ratio)
+      : studio.ratio
+    const n = Math.max(1, Number(studio.count || 1))
+    const overridesSnap = isComfy.value ? { ...comfyParams } : null
+    const slots = Array.from({ length: n }, (_, i) => reactive({
+      slotId: `slot_${Date.now()}_${seq}_${i}`,
+      status: 'queued',
+      channelId: imageChoice.value.channelId,
+      channelName: imageChannel.value?.name || '',
+      model: imageChoice.value.model,
+      prompt: promptSnap,
+      ratio: ratioForRun,
+      quality: studio.quality,
+      detail: studio.detail,
+      mode: modeSnap,
+      refs: refsSnap,
+      comfyOverrides: overridesSnap,
+      extraParams: extraSnap,
+      progress: '已加入队列…',
+      itemId: '',
+      error: '',
+      createdAt: Date.now(),
+      doneAt: 0,
+    }))
+    resultSlots.value.unshift(...slots)
+    if (hadActive) toast(`已加入队列（当前 ${slotActiveCount.value} 个任务进行中/排队）`, 'info', 1400)
+
+    const wf = activeComfyWorkflow.value
+    const hasComfyBatchMap = isComfy.value && n > 1 && Boolean(wf?.mapping?.batchSizePath || String(wf?.jsonText || '').includes('{{batch_size}}'))
+    if (hasComfyBatchMap) {
+      runComfyBatchTask(slots)
     } else {
-      const ratioForRun = isComfy.value && comfyParams.hasAspectRatio
-        ? (COMFY_ASPECT_OPTIONS.find((x) => x.value === comfyParams.aspectRatio)?.id || studio.ratio)
-        : studio.ratio
-      const n = Math.max(1, Number(studio.count || 1))
-      const overridesSnap = isComfy.value ? { ...comfyParams } : null
-      const slots = Array.from({ length: n }, (_, i) => reactive({
-        slotId: `slot_${seq}_${i}`,
-        status: 'loading',
-        channelId: imageChoice.value.channelId,
-        channelName: imageChannel.value?.name || '',
-        model: imageChoice.value.model,
-        prompt: promptSnap,
-        ratio: ratioForRun,
-        quality: studio.quality,
-        detail: studio.detail,
-        mode: modeSnap,
-        refs: refsSnap,
-        comfyOverrides: overridesSnap,
-        extraParams: extraSnap,
-        progress: '生成中…',
-        itemId: '',
-        error: '',
-      }))
-      resultSlots.value = slots
-      try {
-        const items = await runImageGeneration({
-          prompt: promptSnap, ratio: ratioForRun, quality: studio.quality, count: n, detail: studio.detail,
-          channelId: imageChoice.value.channelId, model: imageChoice.value.model,
-          refs: refsSnap, mode: modeSnap, source: 'studio',
-          comfyOverrides: overridesSnap,
-          extraParams: extraSnap,
-          onProgress: (msg) => {
-            if (seq !== genSeq) return
-            for (const s of slots) { if (s.status === 'loading') s.progress = msg || '生成中…' }
-          },
-        })
-        if (seq !== genSeq) return
-        const list = Array.isArray(items) ? items : []
-        list.forEach((it, idx) => {
-          if (slots[idx]) {
-            slots[idx].itemId = it.id
-            slots[idx].status = 'done'
-            slots[idx].progress = ''
-          } else {
-            resultSlots.value.push(reactive({
-              slotId: `slot_${seq}_${idx}`,
-              status: 'done',
-              channelId: imageChoice.value.channelId,
-              channelName: it.channelName || imageChannel.value?.name || '',
-              model: it.model || imageChoice.value.model,
-              prompt: promptSnap,
-              ratio: ratioForRun,
-              quality: studio.quality,
-              detail: studio.detail,
-              mode: modeSnap,
-              refs: refsSnap,
-              comfyOverrides: overridesSnap,
-              progress: '',
-              itemId: it.id,
-              error: '',
-            }))
-          }
-        })
-        for (let i = list.length; i < slots.length; i++) {
-          slots[i].status = 'error'
-          slots[i].error = '上游未返回图片'
-        }
-        resultIds.value = list.map((i) => i.id)
-      } catch (e) {
-        if (seq !== genSeq) return
-        const msg = String(e?.message || e || '生成失败')
-        for (const s of slots) {
-          if (s.status === 'loading') { s.status = 'error'; s.error = msg }
-        }
-        error.value = msg
-        toast(msg, 'error', 4200)
-      }
+      slots.forEach((slot) => { runSlotTask(slot, { showDoneToast: n === 1 }) })
     }
-  } finally {
-    if (seq === genSeq) generating.value = false
   }
 }
 
@@ -553,7 +563,7 @@ async function generateVideo() {
   if (studio.videoMode === 'image' && !studio.firstFrame) { toast('图生视频需要先上传首帧', 'info'); return }
   if (studio.videoMode === 'keyframe' && (!studio.firstFrame || !studio.lastFrame)) { toast('首尾帧模式需要同时上传首帧和尾帧', 'info'); return }
   if (studio.videoMode === 'reference' && !studio.videoRefs.length) { toast('多参考图模式需要至少 1 张参考图', 'info'); return }
-  generating.value = true
+  videoGenerating.value = true
   error.value = ''
   try {
     const item = await runVideoGeneration({
@@ -569,7 +579,7 @@ async function generateVideo() {
   } catch (e) {
     error.value = String(e.message || e)
     toast(error.value, 'error', 4800)
-  } finally { generating.value = false }
+  } finally { videoGenerating.value = false }
 }
 
 function addAllResultsToGallery() {
@@ -587,7 +597,20 @@ function deleteResult(item) {
 function removeSlot(slot) {
   resultSlots.value = resultSlots.value.filter((s) => s.slotId !== slot.slotId)
 }
-function clearResults() { genSeq++; resultIds.value = []; resultSlots.value = []; generating.value = false }
+function clearFinishedSlots() {
+  const before = resultSlots.value.length
+  resultSlots.value = resultSlots.value.filter((s) => s.status === 'loading' || s.status === 'queued')
+  if (before > resultSlots.value.length) toast('已清理已完成和失败卡片', 'info', 1300)
+}
+function clearResults() {
+  if (isVideo.value) { resultIds.value = []; return }
+  if (slotActiveCount.value > 0) {
+    clearFinishedSlots()
+    toast('进行中与排队中的任务将继续在后台完成', 'info', 1800)
+    return
+  }
+  resultSlots.value = []
+}
 function useResultAsPrompt(item) {
   if (item.kind === 'video') { tab.value = 'video'; studio.videoPrompt = item.prompt } else { tab.value = 'text'; studio.prompt = item.prompt }
 }
@@ -955,14 +978,16 @@ onMounted(() => {
       </div>
 
       <div class="left-bottom">
-        <button class="generate-btn" :disabled="generating" @click="generate">
-          <Loader2 v-if="generating" :size="17" class="spin" />
+        <button class="generate-btn" :disabled="isVideo && videoGenerating" @click="generate">
+          <Loader2 v-if="isVideo && videoGenerating" :size="17" class="spin" />
           <Sparkles v-else :size="16" />
-          <span>{{ generating ? (isVideo ? '视频渲染中…' : '正在生成…') : (isVideo ? '开始生成视频' : (studio.compare ? `对比生成 · ${compareSelected.length} 个模型` : '开始生成')) }}</span>
-          <kbd v-if="!generating" class="gen-kbd">⌘↵</kbd>
+          <span v-if="isVideo">{{ videoGenerating ? '视频渲染中…' : '开始生成视频' }}</span>
+          <span v-else>{{ slotActiveCount > 0 ? (studio.compare ? `加入队列 · ${compareSelected.length} 模型` : '加入队列生成') : (studio.compare ? `对比生成 · ${compareSelected.length} 个模型` : '开始生成') }}</span>
+          <span v-if="!isVideo && slotActiveCount > 0" class="gen-queue-pill">{{ slotLoadingCount }} 进行{{ slotQueuedCount ? ` · ${slotQueuedCount} 排队` : '' }}</span>
+          <kbd v-else-if="!(isVideo && videoGenerating)" class="gen-kbd">⌘↵</kbd>
         </button>
         <div class="gen-foot">
-          <span><i></i>{{ (isVideo ? videoChoice.model : imageChoice.model) ? '请求经本地服务转发' : '请先到设置配置模型渠道' }}</span>
+          <span><i></i>{{ (isVideo ? videoChoice.model : imageChoice.model) ? (isVideo ? '请求经本地服务转发' : (currentConcurrencyLabel || '支持并发排队，不阻塞')) : '请先到设置配置模型渠道' }}</span>
           <span v-if="!isVideo && tab === 'edit'">{{ studio.refs.length }}/{{ maxRefs }} 参考图</span>
         </div>
       </div>
@@ -972,7 +997,7 @@ onMounted(() => {
     <section class="studio-stage">
       <div class="stage-scroll">
         <!-- 视频加载态 -->
-        <div v-if="isVideo && generating" class="stage-section">
+        <div v-if="isVideo && videoGenerating" class="stage-section">
           <div class="stage-head">
             <div><h2>正在生成视频</h2><p>{{ state.ui.stageProgress || '视频渲染可能需要数分钟，可以先去逛逛素材库…' }}</p></div>
             <span class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中</span>
@@ -983,37 +1008,39 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- 图片结果（按槽位实时显示：完成即出图、未完成骨架屏、失败占位符） -->
-        <div v-else-if="!isVideo && (resultSlots.length || generating)" class="stage-section">
+        <!-- 图片生成队列（非阻塞，按并发调度，完成即标绿出图） -->
+        <div v-else-if="!isVideo && resultSlots.length" class="stage-section">
           <div class="stage-head">
             <div>
               <h2>
-                {{ generating ? '正在生成图片' : '本次生成' }}
+                生成队列
                 <span class="result-count">
-                  {{ slotDoneCount }}/{{ resultSlots.length }} 完成{{ slotFailCount ? ` · ${slotFailCount} 失败` : '' }}
+                  {{ slotDoneCount }}/{{ resultSlots.length }} 已完成{{ slotFailCount ? ` · ${slotFailCount} 失败` : '' }}
                 </span>
               </h2>
-              <p>{{ generating ? '每个模型完成后会立即显示，其余仍在生成中…' : '点击图片可全屏查看；成功结果已写入右侧历史记录，失败项可单独重试。' }}</p>
+              <p>{{ slotActiveCount ? '可继续修改提示词或参数直接追加新任务，系统将按渠道并发自动排队执行，不阻塞操作。' : '点击图片可全图预览；成功结果已写入历史记录，失败项可单独重试。' }}</p>
             </div>
             <div class="head-actions">
-              <span v-if="generating || slotLoadingCount" class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中</span>
+              <span v-if="slotLoadingCount" class="badge badge-accent"><Loader2 :size="12" class="spin" /> 生成中 {{ slotLoadingCount }}</span>
+              <span v-if="slotQueuedCount" class="badge badge-queued"><Clock :size="12" /> 排队中 {{ slotQueuedCount }}</span>
               <button v-if="resultItems.length" class="btn btn-sm" @click="addAllResultsToGallery"><FolderPlus :size="14" /> 全部加入素材库</button>
-              <button v-if="!generating" class="btn btn-sm" @click="regenerate"><RefreshCw :size="14" /> 再来一组</button>
-              <button class="icon-btn" title="收起结果" @click="clearResults"><X :size="16" /></button>
+              <button v-if="slotDoneCount || slotFailCount" class="btn btn-sm" title="仅清理已完成与失败项，保留进行中任务" @click="clearFinishedSlots"><Eraser :size="13" /> 清理已完成</button>
+              <button v-if="!slotActiveCount" class="icon-btn" title="清空队列" @click="clearResults"><X :size="16" /></button>
             </div>
           </div>
           <div class="results-grid" :class="{ 'one': resultSlots.length === 1 }">
             <template v-for="slot in resultSlots" :key="slot.slotId">
               <!-- 已完成 -->
-              <article v-if="slot.status === 'done' && itemOfSlot(slot)" class="result-card">
+              <article v-if="slot.status === 'done' && itemOfSlot(slot)" class="result-card done-card">
                 <div class="result-art" @click="openLightbox(itemOfSlot(slot), resultItems)">
                   <img :src="srcOf(itemOfSlot(slot))" alt="" />
                   <div class="art-badges">
+                    <span class="badge badge-done"><Check :size="11" /> 已完成</span>
                     <span class="badge">{{ itemOfSlot(slot).model }}</span>
                     <span v-if="itemOfSlot(slot).channelName || slot.channelName" class="badge badge-ch">{{ itemOfSlot(slot).channelName || slot.channelName }}</span>
                   </div>
                   <div class="art-actions">
-                    <button title="全屏预览" @click.stop="openLightbox(itemOfSlot(slot), resultItems)"><Maximize2 :size="15" /></button>
+                    <button title="全图预览" @click.stop="openLightbox(itemOfSlot(slot), resultItems)"><Maximize2 :size="15" /></button>
                     <button title="下载" @click.stop="downloadCurrent(srcOf(itemOfSlot(slot)), 'wanxiang-' + itemOfSlot(slot).id)"><Download :size="15" /></button>
                     <button title="复制提示词" @click.stop="copyPrompt(itemOfSlot(slot).prompt)"><Copy :size="15" /></button>
                     <button title="设为参考图" @click.stop="setAsReference(itemOfSlot(slot))"><ImageIcon :size="15" /></button>
@@ -1033,23 +1060,30 @@ onMounted(() => {
                 </div>
               </article>
 
-              <!-- 生成中占位 -->
-              <article v-else-if="slot.status === 'loading'" class="result-card skeleton-card">
+              <!-- 排队中 / 生成中占位 -->
+              <article v-else-if="slot.status === 'loading' || slot.status === 'queued'" class="result-card skeleton-card" :class="{ 'queued-card': slot.status === 'queued' }">
                 <div class="skeleton-art">
                   <div class="orb"></div>
-                  <div class="shimmer"></div>
+                  <div v-if="slot.status === 'loading'" class="shimmer"></div>
                   <div class="art-badges">
+                    <span v-if="slot.status === 'queued'" class="badge badge-queued"><Clock :size="11" /> 排队中</span>
+                    <span v-else class="badge badge-running"><Loader2 :size="11" class="spin" /> 生成中</span>
                     <span class="badge">{{ slot.model }}</span>
                     <span v-if="slot.channelName" class="badge badge-ch">{{ slot.channelName }}</span>
                   </div>
                   <div class="sk-center">
-                    <Loader2 :size="24" class="spin sk-icon" />
-                    <span class="sk-status">{{ slot.progress || '生成中…' }}</span>
+                    <Clock v-if="slot.status === 'queued'" :size="24" class="sk-icon queued-icon" />
+                    <Loader2 v-else :size="24" class="spin sk-icon" />
+                    <span class="sk-status">{{ slot.progress || (slot.status === 'queued' ? '排队等待并发槽位…' : '正在生图…') }}</span>
                   </div>
                 </div>
                 <div class="result-meta">
-                  <div class="skeleton-line"></div>
-                  <div class="skeleton-line short"></div>
+                  <p class="result-prompt">{{ slot.prompt }}</p>
+                  <div class="result-tags">
+                    <span>{{ ratioLabel(slot.ratio) }}</span>
+                    <span>{{ slot.mode === 'edit' ? '图生图' : '文生图' }}</span>
+                    <span class="queue-state-txt">{{ slot.status === 'queued' ? '等待并发槽位' : '后台执行中' }}</span>
+                  </div>
                 </div>
               </article>
 
@@ -1369,6 +1403,14 @@ onMounted(() => {
 .art-badges { position: absolute; left: 10px; top: 10px; display: flex; gap: 5px; flex-wrap: wrap; }
 .art-badges .badge { background: rgba(255,255,255,.9); backdrop-filter: blur(8px); color: var(--ink); box-shadow: 0 2px 6px rgba(0,0,0,.08); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .art-badges .badge-ch { background: rgba(24,23,21,.72); color: #fff; font-weight: 500; }
+.art-badges .badge-done { background: rgba(24, 160, 88, .92); color: #fff; font-weight: 600; display: inline-flex; align-items: center; gap: 3px; }
+.art-badges .badge-running { background: rgba(255, 106, 61, .92); color: #fff; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+.art-badges .badge-queued, .head-actions .badge-queued { background: rgba(245, 158, 11, .16); color: #b45309; border: 1px solid rgba(245, 158, 11, .35); font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+.art-badges .badge-queued { background: rgba(245, 158, 11, .92); color: #fff; border-color: transparent; }
+.queued-card .skeleton-art { background: linear-gradient(135deg, #f8f5ee, #efe9dc); }
+.queued-icon { color: #b45309; }
+.queue-state-txt { color: var(--accent-deep); font-weight: 500; margin-left: auto; }
+.gen-queue-pill { font-size: 10.5px; font-weight: 600; padding: 2px 7px; border-radius: 99px; background: rgba(255,255,255,.22); color: #fff; margin-left: 4px; }
 .art-actions { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 5px; opacity: 0; transform: translateY(5px); transition: .18s; }
 .result-art:hover .art-actions { opacity: 1; transform: translateY(0); }
 .art-actions button { width: 32px; height: 32px; border-radius: 9px; background: rgba(255,255,255,.94); color: var(--ink); display: grid; place-items: center; backdrop-filter: blur(8px); box-shadow: 0 3px 10px rgba(0,0,0,.14); transition: .15s; }
