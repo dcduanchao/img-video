@@ -367,6 +367,140 @@ function deleteSysPrompt(item) {
   toast(`已删除「${item.name}」`, 'info', 1400)
 }
 
+const sysPromptFileInput = ref(null)
+const sysExportModal = reactive({
+  open: false,
+  selectedIds: [],
+})
+
+function openExportSysPrompts() {
+  const list = systemPrompts.value
+  if (!list.length) { toast('暂无可导出的系统提示词', 'info'); return }
+  const customIds = list.filter((p) => !p.builtin).map((p) => p.id)
+  sysExportModal.selectedIds = customIds.length ? customIds : list.map((p) => p.id)
+  sysExportModal.open = true
+}
+
+function toggleExportSysId(id) {
+  const idx = sysExportModal.selectedIds.indexOf(id)
+  if (idx >= 0) sysExportModal.selectedIds.splice(idx, 1)
+  else sysExportModal.selectedIds.push(id)
+}
+
+function selectExportSysPreset(mode) {
+  const list = systemPrompts.value
+  if (mode === 'all') sysExportModal.selectedIds = list.map((p) => p.id)
+  else if (mode === 'custom') sysExportModal.selectedIds = list.filter((p) => !p.builtin).map((p) => p.id)
+  else if (mode === 'active') sysExportModal.selectedIds = [activeSysPromptId.value, secondarySysPromptId.value].filter((id) => id && list.some((p) => p.id === id))
+  else if (mode === 'none') sysExportModal.selectedIds = []
+}
+
+function confirmExportSysPrompts() {
+  const selectedSet = new Set(sysExportModal.selectedIds)
+  const picked = systemPrompts.value.filter((p) => selectedSet.has(p.id))
+  if (!picked.length) { toast('请至少选择 1 条系统提示词', 'info'); return }
+  const pe = state.settings.promptEnhance
+  const payload = {
+    type: 'wanxiang-system-prompts',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    activeSystemPromptId: selectedSet.has(pe.activeSystemPromptId) ? pe.activeSystemPromptId : '',
+    secondarySystemPromptId: selectedSet.has(pe.secondarySystemPromptId) ? pe.secondarySystemPromptId : '',
+    systemPrompts: picked.map((p) => ({
+      id: p.id,
+      name: p.name,
+      hint: p.hint || '',
+      prompt: p.prompt || '',
+      builtin: !!p.builtin,
+    })),
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = `wanxiang-system-prompts-${new Date().toISOString().slice(0, 10)}.json`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500)
+  sysExportModal.open = false
+  toast(`已导出 ${picked.length} 条系统提示词`, 'success')
+}
+
+function triggerImportSysPrompts() {
+  sysPromptFileInput.value?.click()
+}
+
+async function onSysPromptsFileSelected(e) {
+  const file = e.target?.files?.[0]
+  if (e.target) e.target.value = ''
+  if (!file) return
+  try {
+    const raw = JSON.parse(await file.text())
+    let incoming = null
+    let importedPrimary = ''
+    let importedSecondary = ''
+    if (Array.isArray(raw)) {
+      incoming = raw
+    } else if (Array.isArray(raw?.systemPrompts)) {
+      incoming = raw.systemPrompts
+      importedPrimary = String(raw.activeSystemPromptId || '')
+      importedSecondary = String(raw.secondarySystemPromptId || '')
+    } else if (Array.isArray(raw?.settings?.promptEnhance?.systemPrompts)) {
+      const peRaw = raw.settings.promptEnhance
+      incoming = peRaw.systemPrompts
+      importedPrimary = String(peRaw.activeSystemPromptId || '')
+      importedSecondary = String(peRaw.secondarySystemPromptId || '')
+    }
+    if (!incoming || !incoming.length) {
+      toast('未在文件中找到有效的系统提示词列表', 'error', 3200)
+      return
+    }
+    const list = systemPrompts.value
+    const idMap = new Map()
+    let added = 0
+    let updated = 0
+    for (const item of incoming) {
+      if (!item || typeof item !== 'object') continue
+      const name = String(item.name || '').trim()
+      const prompt = String(item.prompt || '').trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
+      if (!name || !prompt) continue
+      const hint = String(item.hint || '').trim()
+      const oldId = String(item.id || '').trim()
+      const existing = (oldId && list.find((x) => x.id === oldId)) || list.find((x) => x.name === name)
+      if (existing) {
+        existing.name = name
+        existing.hint = hint
+        existing.prompt = prompt
+        if (oldId) idMap.set(oldId, existing.id)
+        updated++
+      } else {
+        const newId = oldId && !list.some((x) => x.id === oldId) ? oldId : uid('sp')
+        list.push({ id: newId, name, hint, prompt, builtin: false })
+        if (oldId) idMap.set(oldId, newId)
+        added++
+      }
+    }
+    if (!added && !updated) {
+      toast('文件中没有可导入的有效系统提示词', 'error', 3200)
+      return
+    }
+    const pe = state.settings.promptEnhance
+    if (importedPrimary) {
+      const mappedP = idMap.get(importedPrimary) || importedPrimary
+      if (list.some((x) => x.id === mappedP)) pe.activeSystemPromptId = mappedP
+    }
+    if (importedSecondary) {
+      const mappedS = idMap.get(importedSecondary) || importedSecondary
+      if (mappedS !== pe.activeSystemPromptId && list.some((x) => x.id === mappedS)) {
+        pe.secondarySystemPromptId = mappedS
+      }
+    }
+    pe.systemPromptEnabled = !!(pe.activeSystemPromptId || pe.secondarySystemPromptId)
+    persistAll()
+    toast(`导入完成：新增 ${added} 条，更新 ${updated} 条`, 'success', 2600)
+  } catch (err) {
+    toast(`导入失败：${String(err?.message || err)}`, 'error', 3600)
+  }
+}
+
 /* ---------------------- ComfyUI 配置与固定工作流 ---------------------- */
 const comfyConfig = computed(() => {
   if (!state.settings.comfyui) {
@@ -1041,8 +1175,13 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <h2>系统提示词</h2>
               <p>支持同时开启 1 条<strong>主</strong>提示词和 1 条<strong>辅</strong>提示词；「智能增强」时会按 <code>主 + 辅</code> 顺序合并作为 <code>system</code> 消息发送（单次无记忆），全部关闭时使用内置默认。</p>
             </div>
-            <button class="btn btn-dark" @click="openAddSysPrompt"><Plus :size="15" /> 添加系统提示词</button>
+            <div class="comfy-head-actions">
+              <button class="btn" title="选择要导出的系统提示词为 JSON" @click="openExportSysPrompts"><Download :size="14" /> 导出</button>
+              <button class="btn" title="从 JSON 文件导入并合并系统提示词" @click="triggerImportSysPrompts"><Upload :size="14" /> 导入</button>
+              <button class="btn btn-dark" @click="openAddSysPrompt"><Plus :size="15" /> 添加系统提示词</button>
+            </div>
           </div>
+          <input ref="sysPromptFileInput" type="file" accept=".json,application/json" hidden @change="onSysPromptsFileSelected" />
 
           <div class="sp-banner" :class="{ active: hasActiveSysPrompt }">
             <MessageSquareText :size="15" />
@@ -1413,6 +1552,65 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div>
               <button class="btn" @click="sysModal.open = false">取消</button>
               <button class="btn btn-dark" @click="saveSysPrompt"><Check :size="14" /> 保存</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Transition>
+
+    <!-- 选择导出系统提示词弹窗 -->
+    <Transition name="fade">
+      <div v-if="sysExportModal.open" class="modal-scrim" @click.self="sysExportModal.open = false">
+        <div class="channel-modal sp-export-modal" role="dialog" aria-label="选择导出系统提示词">
+          <div class="modal-head">
+            <div>
+              <h3>选择要导出的系统提示词</h3>
+              <p>勾选需要迁移的系统提示词，导出为 JSON 文件（若包含当前生效的主/辅提示词，导入时会自动恢复启用状态）。</p>
+            </div>
+            <button class="icon-btn" @click="sysExportModal.open = false"><X :size="18" /></button>
+          </div>
+          <div class="modal-body">
+            <div class="sp-export-bar">
+              <div class="sp-export-quick">
+                <button type="button" class="mini-action" @click="selectExportSysPreset('all')">全选</button>
+                <button type="button" class="mini-action" @click="selectExportSysPreset('custom')">仅自定义</button>
+                <button type="button" class="mini-action" @click="selectExportSysPreset('active')">仅当前生效</button>
+                <button type="button" class="mini-action" @click="selectExportSysPreset('none')">清空</button>
+              </div>
+              <span class="muted small">已选 {{ sysExportModal.selectedIds.length }} / {{ systemPrompts.length }} 条</span>
+            </div>
+            <div class="sp-export-list">
+              <label
+                v-for="item in systemPrompts"
+                :key="item.id"
+                class="sp-export-row"
+                :class="{ checked: sysExportModal.selectedIds.includes(item.id) }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="sysExportModal.selectedIds.includes(item.id)"
+                  @change="toggleExportSysId(item.id)"
+                />
+                <div class="sp-export-info">
+                  <div class="sp-export-title">
+                    <strong>{{ item.name }}</strong>
+                    <span v-if="activeSysPromptId === item.id" class="badge badge-green">主</span>
+                    <span v-if="secondarySysPromptId === item.id" class="badge badge-blue">辅</span>
+                    <span v-if="item.builtin" class="badge">预置</span>
+                    <span class="sp-export-len">{{ (item.prompt || '').length }} 字符</span>
+                  </div>
+                  <p class="sp-export-snippet">{{ item.hint || item.prompt }}</p>
+                </div>
+              </label>
+            </div>
+          </div>
+          <div class="modal-foot">
+            <span class="muted small">导出为 UTF-8 JSON 文件</span>
+            <div>
+              <button class="btn" @click="sysExportModal.open = false">取消</button>
+              <button class="btn btn-dark" :disabled="!sysExportModal.selectedIds.length" @click="confirmExportSysPrompts">
+                <Download :size="14" /> 导出已选 ({{ sysExportModal.selectedIds.length }})
+              </button>
             </div>
           </div>
         </div>
@@ -1929,6 +2127,23 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 .comfy-map-head code { font-family: monospace; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; font-size: 10.5px; }
 
 .sp-modal { width: min(640px, 100%); }
+.sp-export-modal { width: min(560px, 100%); }
+.sp-export-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.sp-export-quick { display: flex; gap: 5px; flex-wrap: wrap; }
+.sp-export-list { display: flex; flex-direction: column; gap: 6px; max-height: 52vh; overflow-y: auto; padding-right: 2px; }
+.sp-export-row {
+  display: flex; align-items: flex-start; gap: 10px; padding: 9px 11px;
+  border-radius: 10px; border: 1px solid var(--line); background: var(--panel-soft);
+  cursor: pointer; transition: .14s;
+}
+.sp-export-row:hover { border-color: var(--line-strong); background: var(--panel); }
+.sp-export-row.checked { border-color: rgba(24, 160, 88, .42); background: rgba(24, 160, 88, .06); }
+.sp-export-row input[type="checkbox"] { margin-top: 3px; accent-color: var(--accent); width: 15px; height: 15px; flex-shrink: 0; }
+.sp-export-info { flex: 1; min-width: 0; }
+.sp-export-title { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.sp-export-title strong { font-size: 13px; color: var(--ink); }
+.sp-export-len { margin-left: auto; font-size: 10.5px; color: var(--muted-2); }
+.sp-export-snippet { margin: 3px 0 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .modal-scrim { position: fixed; inset: 0; z-index: 420; background: var(--scrim); backdrop-filter: blur(4px); display: grid; place-items: center; padding: 22px; }
 .picker-scrim { z-index: 480; }
