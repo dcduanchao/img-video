@@ -199,6 +199,40 @@ export function createDatabase(dbPath, storageDir) {
     })
   }
 
+  function upsertCollectionItem(name, item) {
+    if (!ALLOWED_COLLECTIONS.has(name)) throw new Error(`不支持的集合：${name}`)
+    if (!item || typeof item !== 'object') throw new Error('无效的记录对象')
+    const now = nowIso()
+    if (name === 'history') {
+      const id = String(item.id || `h_${Date.now()}`)
+      db.prepare('INSERT OR REPLACE INTO history (id, kind, model, created_at, data) VALUES (?, ?, ?, ?, ?)')
+        .run(id, String(item.kind || 'image'), String(item.model || ''), String(item.createdAt || now), JSON.stringify(item))
+      // 保留最新 300 条，避免无限增长
+      db.prepare('DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY created_at DESC LIMIT 300)').run()
+      return id
+    }
+    if (name === 'gallery') {
+      const id = String(item.id || `g_${Date.now()}`)
+      db.prepare('INSERT OR REPLACE INTO gallery (id, kind, favorite, created_at, data) VALUES (?, ?, ?, ?, ?)')
+        .run(id, String(item.kind || 'image'), item.favorite ? 1 : 0, String(item.createdAt || now), JSON.stringify(item))
+      return id
+    }
+    const id = String(item.id || `${name}_${Date.now()}`)
+    db.prepare(`INSERT OR REPLACE INTO ${name} (id, title, updated_at, data) VALUES (?, ?, ?, ?)`)
+      .run(id, String(item.title || ''), String(item.updatedAt || item.createdAt || now), JSON.stringify(item))
+    return id
+  }
+
+  function deleteCollectionItem(name, id) {
+    if (!ALLOWED_COLLECTIONS.has(name)) throw new Error(`不支持的集合：${name}`)
+    db.prepare(`DELETE FROM ${name} WHERE id = ?`).run(String(id || ''))
+  }
+
+  function clearCollection(name) {
+    if (!ALLOWED_COLLECTIONS.has(name)) throw new Error(`不支持的集合：${name}`)
+    db.prepare(`DELETE FROM ${name}`).run()
+  }
+
   /* ------------------------------ 资产索引 ------------------------------ */
 
   const stmtInsertAsset = db.prepare(`
@@ -357,6 +391,9 @@ export function createDatabase(dbPath, storageDir) {
     setKv,
     listCollection,
     replaceCollection,
+    upsertCollectionItem,
+    deleteCollectionItem,
+    clearCollection,
     putAssetRecord,
     getAssetRecord,
     listAssets,

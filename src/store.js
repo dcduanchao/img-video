@@ -1,4 +1,4 @@
-import { reactive, computed, watch } from 'vue'
+import { reactive, computed, watch, nextTick } from 'vue'
 import { putAsset, loadAllAssets, clearAssets } from './lib/db.js'
 import {
   RATIOS, requestImages, requestVideo, dataUrlToBlob, blobToDataUrl,
@@ -432,6 +432,70 @@ function syncCollectionToServer(name, items, delay = 450) {
   else colTimers[name] = setTimeout(run, delay)
 }
 
+async function syncHistoryItemToServer(item) {
+  if (!canSyncServer() || !item?.id) return
+  try {
+    const r = await fetch('/api/state/collection/history/item', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ item }),
+    })
+    handlePossible401(r)
+  } catch {}
+}
+
+async function deleteHistoryItemFromServer(id) {
+  if (!canSyncServer() || !id) return
+  try {
+    const r = await fetch(`/api/state/collection/history/item/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+    handlePossible401(r)
+  } catch {}
+}
+
+async function clearHistoryOnServer() {
+  if (!canSyncServer()) return
+  try {
+    const r = await fetch('/api/state/collection/history', { method: 'DELETE' })
+    handlePossible401(r)
+  } catch {}
+}
+
+let lastHistoryPullAt = 0
+let historyPullInFlight = null
+export async function syncHistoryFromServer(force = false) {
+  if (!canSyncServer() || hydrating) return false
+  const now = Date.now()
+  if (!force && now - lastHistoryPullAt < 1500) return false
+  if (historyPullInFlight) return historyPullInFlight
+  lastHistoryPullAt = now
+  historyPullInFlight = (async () => {
+    try {
+      const r = await fetch('/api/state/collection/history', { cache: 'no-store' })
+      handlePossible401(r)
+      if (!r.ok) return false
+      const data = await r.json()
+      if (Array.isArray(data?.assets)) {
+        for (const a of data.assets) {
+          const prev = state.assets[a.id]
+          state.assets[a.id] = { url: a.url, blob: prev?.blob || null, mime: a.mime || prev?.mime || '', name: a.name || prev?.name || '' }
+        }
+      }
+      if (Array.isArray(data?.items)) {
+        state.history = data.items
+        save(LS.history, state.history)
+      }
+      return true
+    } catch {
+      return false
+    } finally {
+      historyPullInFlight = null
+    }
+  })()
+  return historyPullInFlight
+}
+
 const timers = {}
 function persist(key, value, delay = 250) {
   if (hydrating) return
@@ -471,7 +535,7 @@ export function persistAll(immediate = false) {
     syncKvToServer('activeCanvas', state.activeCanvasId, d)
     syncKvToServer('activeDrama', state.activeDramaId, d)
     syncKvToServer('activeEpisode', state.activeEpisodeId, d)
-    syncCollectionToServer('history', state.history, d)
+    // history 改为按条原子增量同步，禁止整表覆盖以免旧标签页冲掉新记录
     syncCollectionToServer('gallery', state.gallery, d)
     syncCollectionToServer('canvases', state.canvases, d)
     syncCollectionToServer('dramas', state.dramas, d)
@@ -483,7 +547,10 @@ export function persistDramas() {
   syncCollectionToServer('dramas', () => state.dramas, 500)
 }
 export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
-export function persistHistory() { persist('history', () => state.history, 250) }
+export function persistHistory() {
+  if (hydrating) return
+  save(LS.history, state.history)
+}
 export function persistGallery() { persist('gallery', () => state.gallery, 250) }
 export function persistStudio() { persist('studio', () => state.studio, 400) }
 export function persistUsage() {
@@ -498,7 +565,6 @@ watch(() => state.studioTab, (tab) => {
 })
 watch(() => state.settings, () => persist('settings', () => state.settings, 300), { deep: true })
 watch(() => state.gallery, () => persistGallery(), { deep: true })
-watch(() => state.history, () => persistHistory(), { deep: true })
 watch(() => state.canvases, () => persistCanvases(), { deep: true })
 watch(() => state.dramas, () => persistDramas(), { deep: true })
 watch(() => state.activeCanvasId, (v) => { if (!hydrating) { save(LS.activeCanvas, v); syncKvToServer('activeCanvas', v, 200) } })
@@ -586,7 +652,7 @@ async function hydrateFromServer() {
 
   if (state.server.ok && state.server.db && state.auth.authenticated) {
     try {
-      const br = await fetch('/api/state/bootstrap')
+      const br = await fetch('/api/state/bootstrap', { cache: 'no-store' })
       if (br.status === 401) {
         state.auth.authenticated = false
         return
@@ -622,6 +688,8 @@ async function hydrateFromServer() {
               const prev = state.assets[a.id]
               state.assets[a.id] = { url: a.url, blob: prev?.blob || null, mime: a.mime || prev?.mime || '', name: a.name || prev?.name || '' }
             }
+            // 等待 Vue 异步 watch 微任务全部刷完再解除 hydrating，防止刚拉取就反向写回服务端
+            await nextTick()
           } finally {
             hydrating = false
           }
@@ -646,6 +714,24 @@ async function hydrateFromServer() {
   if (!state.canvases.some((c) => c.id === state.activeCanvasId)) state.activeCanvasId = state.canvases[0]?.id || ''
 }
 
+let liveSyncBound = false
+function bindLiveSync() {
+  if (typeof window === 'undefined' || liveSyncBound) return
+  liveSyncBound = true
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncHistoryFromServer()
+  })
+  window.addEventListener('focus', () => {
+    syncHistoryFromServer()
+  })
+  window.addEventListener('storage', (e) => {
+    if (e.key === LS.history) syncHistoryFromServer(true)
+  })
+  setInterval(() => {
+    if (document.visibilityState === 'visible') syncHistoryFromServer()
+  }, 15000)
+}
+
 export async function loginWithPassword(password) {
   const r = await fetch('/api/auth/login', {
     method: 'POST',
@@ -657,6 +743,7 @@ export async function loginWithPassword(password) {
   state.auth.authenticated = true
   state.ready = false
   await hydrateFromServer()
+  bindLiveSync()
   state.ready = true
   return true
 }
@@ -666,11 +753,10 @@ export async function logoutSession() {
   state.auth.authenticated = false
 }
 
-let unloadBound = false
 export async function initStore() {
   document.documentElement.setAttribute('data-theme', state.ui.theme === 'dark' ? 'dark' : 'light')
   try {
-    const r = await fetch('/api/health')
+    const r = await fetch('/api/health', { cache: 'no-store' })
     const j = await r.json()
     state.server = { ok: !!j.ok, ffmpeg: !!j.ffmpeg, db: !!j.db }
     state.auth = { checked: true, required: !!j.authRequired, authenticated: !j.authRequired || !!j.authenticated }
@@ -685,12 +771,7 @@ export async function initStore() {
   }
 
   await hydrateFromServer()
-  if (typeof window !== 'undefined' && !unloadBound) {
-    unloadBound = true
-    window.addEventListener('beforeunload', () => {
-      try { persistAll(true) } catch {}
-    })
-  }
+  bindLiveSync()
   state.ready = true
 }
 
@@ -888,17 +969,22 @@ export function pushHistory(item) {
   state.history.unshift(item)
   if (state.history.length > 300) state.history.length = 300
   save(LS.history, state.history)
+  syncHistoryItemToServer(item)
   return item
 }
 
 export function removeHistory(item) {
   const i = state.history.findIndex((x) => x.id === item.id)
   if (i >= 0) state.history.splice(i, 1)
+  save(LS.history, state.history)
+  if (item?.id) deleteHistoryItemFromServer(item.id)
   toast('已删除历史记录')
 }
 
 export function clearHistory() {
   state.history.splice(0, state.history.length)
+  save(LS.history, state.history)
+  clearHistoryOnServer()
   toast('历史记录已清空')
 }
 

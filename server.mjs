@@ -635,6 +635,17 @@ async function handleStateKvPut(req, res, key) {
   }
 }
 
+async function handleStateCollectionGet(req, res, name) {
+  try {
+    if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
+    const items = dbStore.listCollection(name)
+    const assets = (name === 'history' || name === 'gallery') ? dbStore.listAssets() : undefined
+    sendJson(res, 200, { ok: true, name, items, ...(assets ? { assets } : {}) })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
 async function handleStateCollectionPut(req, res, name) {
   try {
     if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
@@ -642,6 +653,38 @@ async function handleStateCollectionPut(req, res, name) {
     const items = Array.isArray(payload?.items) ? payload.items : []
     const count = dbStore.replaceCollection(name, items)
     sendJson(res, 200, { ok: true, name, count })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+async function handleStateCollectionItemPost(req, res, name) {
+  try {
+    if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
+    const payload = await readJson(req)
+    const item = payload?.item ?? payload
+    const id = dbStore.upsertCollectionItem(name, item)
+    sendJson(res, 200, { ok: true, name, id })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleStateCollectionItemDelete(req, res, name, id) {
+  try {
+    if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
+    dbStore.deleteCollectionItem(name, id)
+    sendJson(res, 200, { ok: true, name, id })
+  } catch (err) {
+    sendJson(res, 500, { error: String(err.message || err) })
+  }
+}
+
+function handleStateCollectionClear(req, res, name) {
+  try {
+    if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
+    dbStore.clearCollection(name)
+    sendJson(res, 200, { ok: true, name })
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) })
   }
@@ -986,9 +1029,19 @@ const server = http.createServer(async (req, res) => {
       const key = decodeURIComponent(p.slice('/api/state/kv/'.length))
       return handleStateKvPut(req, res, key)
     }
-    if (p.startsWith('/api/state/collection/') && req.method === 'PUT') {
-      const name = decodeURIComponent(p.slice('/api/state/collection/'.length))
-      return handleStateCollectionPut(req, res, name)
+    if (p.startsWith('/api/state/collection/')) {
+      const rest = p.slice('/api/state/collection/'.length)
+      const parts = rest.split('/').map((s) => decodeURIComponent(s))
+      const name = parts[0] || ''
+      if (parts.length === 1) {
+        if (req.method === 'GET') return handleStateCollectionGet(req, res, name)
+        if (req.method === 'PUT') return handleStateCollectionPut(req, res, name)
+        if (req.method === 'DELETE') return handleStateCollectionClear(req, res, name)
+      } else if (parts.length === 2 && parts[1] === 'item' && req.method === 'POST') {
+        return handleStateCollectionItemPost(req, res, name)
+      } else if (parts.length === 3 && parts[1] === 'item' && req.method === 'DELETE') {
+        return handleStateCollectionItemDelete(req, res, name, parts[2])
+      }
     }
     if (p === '/api/assets' && req.method === 'GET') return handleAssetsList(req, res)
     if (p === '/api/assets' && req.method === 'POST') return handleAssetCreate(req, res)
