@@ -131,7 +131,7 @@ async function runTestLocalSkill() {
     const res = await chatCompletion(channel, choice.model, [
       { role: 'system', content: testingSkill.value.body || '' },
       { role: 'user', content: testInput.value.trim() },
-    ], { temperature: 0.6, maxTokens: 2048 })
+    ], { temperature: 0.6, maxTokens: 12288 })
     testOutput.value = String(res || '').trim()
   } catch (err) {
     toast('试运行失败：' + (err.message || err), 'error', 4000)
