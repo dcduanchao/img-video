@@ -202,8 +202,45 @@ function deleteTemplate(it) {
 
 /* ------------------------------ 导入 / 导出 JSON ------------------------------ */
 
-function exportJson() {
-  const data = JSON.stringify({ categories: categories.value, items: items.value }, null, 2)
+const exportModal = ref(null) // { selectedIds: string[] }
+const importModal = ref(null) // { text: string }
+
+function openExportModal() {
+  if (!items.value.length) { toast('暂无可导出的模板', 'info'); return }
+  const initialIds = activeCatId.value === 'all'
+    ? items.value.map((x) => x.id)
+    : filtered.value.map((x) => x.id)
+  exportModal.value = { selectedIds: initialIds.length ? initialIds : items.value.map((x) => x.id) }
+}
+
+function toggleExportId(id) {
+  const m = exportModal.value
+  if (!m) return
+  const idx = m.selectedIds.indexOf(id)
+  if (idx >= 0) m.selectedIds.splice(idx, 1)
+  else m.selectedIds.push(id)
+}
+
+function selectExportPreset(mode) {
+  const m = exportModal.value
+  if (!m) return
+  if (mode === 'all') m.selectedIds = items.value.map((x) => x.id)
+  else if (mode === 'current') m.selectedIds = filtered.value.map((x) => x.id)
+  else if (mode === 'none') m.selectedIds = []
+}
+
+function confirmExportJson() {
+  const m = exportModal.value
+  if (!m || !m.selectedIds.length) { toast('请至少选择 1 条模板', 'info'); return }
+  const set = new Set(m.selectedIds)
+  const picked = items.value.filter((x) => set.has(x.id))
+  const out = picked.map((it) => ({
+    title: it.title || '',
+    category: catById(it.categoryId)?.name || '',
+    description: it.tags || '',
+    prompt: it.prompt || '',
+  }))
+  const data = JSON.stringify(out, null, 2)
   const blob = new Blob([data], { type: 'application/json;charset=utf-8' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -211,46 +248,94 @@ function exportJson() {
   a.download = `my-prompt-templates-${new Date().toISOString().slice(0, 10)}.json`
   document.body.appendChild(a); a.click(); a.remove()
   URL.revokeObjectURL(url)
-  toast(`已导出 ${items.value.length} 条模板`, 'success', 1400)
+  exportModal.value = null
+  toast(`已导出 ${picked.length} 条模板`, 'success', 1500)
+}
+
+function openImportModal() {
+  importModal.value = { text: '' }
+}
+
+function ensureCategoryBatch(rawName, createdCounter) {
+  const name = String(rawName || '').trim()
+  if (!name) return null
+  const existing = categories.value.find((c) => c.name.toLowerCase() === name.toLowerCase())
+  if (existing) return existing
+  const cat = { id: uid('cat'), name, color: pickCategoryColor(categories.value.length) }
+  categories.value.push(cat)
+  createdCounter.count++
+  return cat
+}
+
+function importTemplatesFromText(jsonText) {
+  const cleanText = String(jsonText || '').trim()
+  if (!cleanText) { toast('请先选择 JSON 文件或粘贴 JSON 内容', 'info'); return false }
+  try {
+    const parsed = JSON.parse(cleanText)
+    const createdCats = { count: 0 }
+    const catIdMap = new Map()
+    if (Array.isArray(parsed?.categories)) {
+      for (const c of parsed.categories) {
+        if (!c?.name) continue
+        const cat = ensureCategoryBatch(c.name, createdCats)
+        if (cat && c.id) catIdMap.set(c.id, cat.id)
+      }
+    }
+    const rawItems = Array.isArray(parsed)
+      ? parsed
+      : (Array.isArray(parsed?.items) ? parsed.items : (Array.isArray(parsed?.cases) ? parsed.cases : []))
+    let added = 0
+    for (const r of rawItems) {
+      if (!r || typeof r !== 'object') continue
+      const prompt = String(r.prompt || '').trim()
+      if (!prompt) continue
+      let categoryId = r.categoryId ? (catIdMap.get(r.categoryId) || (catById(r.categoryId) ? r.categoryId : '')) : ''
+      if (!categoryId && (r.category || r.categoryZh)) {
+        const cat = ensureCategoryBatch(r.categoryZh || r.category, createdCats)
+        if (cat) categoryId = cat.id
+      }
+      const desc = String(r.description ?? r.tags ?? r.styles ?? '').trim()
+      items.value.unshift({
+        id: uid('tpl'),
+        title: String(r.title || prompt.slice(0, 20)).trim(),
+        categoryId,
+        tags: desc,
+        prompt,
+        updatedAt: nowIso(),
+      })
+      added++
+    }
+    if (!added) {
+      toast('未找到可导入的有效模板（需包含 prompt 字段）', 'error', 3000)
+      return false
+    }
+    persistLib()
+    const catMsg = createdCats.count ? `，新建 ${createdCats.count} 个分类` : ''
+    toast(`导入完成：新增 ${added} 条模板${catMsg}`, 'success', 2400)
+    return true
+  } catch {
+    toast('导入失败：JSON 格式无效', 'error', 3200)
+    return false
+  }
 }
 
 async function onImportFile(e) {
   const file = e.target.files?.[0]; e.target.value = ''
   if (!file) return
   try {
-    const parsed = JSON.parse(await file.text())
-    const catIdMap = new Map()
-    if (Array.isArray(parsed?.categories)) {
-      for (const c of parsed.categories) {
-        if (!c?.name) continue
-        const created = createCategory(c.name)
-        if (created && c.id) catIdMap.set(c.id, created.id)
-      }
+    const text = await file.text()
+    if (importTemplatesFromText(text)) {
+      importModal.value = null
     }
-    const rawItems = Array.isArray(parsed?.items) ? parsed.items : (Array.isArray(parsed?.cases) ? parsed.cases : (Array.isArray(parsed) ? parsed : []))
-    let added = 0
-    for (const r of rawItems) {
-      const prompt = String(r?.prompt || '').trim()
-      if (!prompt) continue
-      let categoryId = r.categoryId ? (catIdMap.get(r.categoryId) || (catById(r.categoryId) ? r.categoryId : '')) : ''
-      if (!categoryId && (r.category || r.categoryZh)) {
-        const created = createCategory(r.categoryZh || r.category)
-        if (created) categoryId = created.id
-      }
-      items.value.unshift({
-        id: uid('tpl'),
-        title: String(r.title || prompt.slice(0, 20)).trim(),
-        categoryId,
-        tags: String(r.tags || r.styles || '').trim(),
-        prompt,
-        updatedAt: nowIso(),
-      })
-      added++
-    }
-    persistLib()
-    toast(`已导入 ${added} 条模板`, 'success')
-  } catch (err) {
-    toast('导入失败：JSON 格式无效', 'error')
+  } catch {
+    toast('读取文件失败', 'error')
+  }
+}
+
+function submitImportPaste() {
+  if (!importModal.value) return
+  if (importTemplatesFromText(importModal.value.text)) {
+    importModal.value = null
   }
 }
 
@@ -296,8 +381,8 @@ const initials = (name) => String(name || '模').slice(0, 2)
         </div>
         <div class="tpl-search"><Search :size="15" /><input v-model="search" placeholder="搜索标题、提示词、分类或标签…" autofocus /></div>
         <div class="tpl-head-actions">
-          <button class="btn btn-sm" title="导入 JSON 模板" @click="importInput?.click()"><Upload :size="13" /> 导入</button>
-          <button class="btn btn-sm" :disabled="!items.length" title="导出 JSON 备份" @click="exportJson"><Download :size="13" /> 导出</button>
+          <button class="btn btn-sm" title="导入 JSON 模板（支持文件或粘贴，自动新建不存在的分类）" @click="openImportModal"><Upload :size="13" /> 导入</button>
+          <button class="btn btn-sm" :disabled="!items.length" title="选择要导出的模板为 JSON" @click="openExportModal"><Download :size="13" /> 导出</button>
           <button class="btn btn-dark btn-sm" @click="openNewTemplate"><Plus :size="14" /> 新建模板</button>
           <button class="icon-btn" :title="full ? '还原宽度' : '铺满工作区'" @click="toggleFull"><Minimize2 v-if="full" :size="16" /><Maximize2 v-else :size="16" /></button>
           <button class="icon-btn" title="关闭 (Esc)" @click="close"><X :size="18" /></button>
@@ -416,6 +501,89 @@ const initials = (name) => String(name || '模').slice(0, 2)
         </div>
       </div>
 
+      <!-- 导入模板弹窗（支持选文件或直接粘贴 JSON） -->
+      <div v-if="importModal" class="tpl-modal-mask" @click.self="importModal = null">
+        <div class="tpl-modal">
+          <div class="tm-head">
+            <h3>导入提示词模板</h3>
+            <button class="icon-btn" @click="importModal = null"><X :size="16" /></button>
+          </div>
+          <div class="tm-body">
+            <div class="tm-import-bar">
+              <span>支持上传 <code>.json</code> 文件或直接粘贴 JSON 数组；若 <code>category</code> 分类不存在会自动新建。</span>
+              <button class="btn btn-sm" @click="importInput?.click()"><Upload :size="13" /> 选择 JSON 文件</button>
+            </div>
+            <label>
+              <span>粘贴 JSON 数据</span>
+              <textarea
+                v-model="importModal.text"
+                class="textarea mono"
+                rows="9"
+                placeholder='[
+  {
+    "title": "饺子2",
+    "category": "人物肖像",
+    "description": "",
+    "prompt": "candid photo"
+  }
+]'
+              ></textarea>
+            </label>
+          </div>
+          <div class="tm-foot">
+            <button class="btn btn-sm" @click="importModal = null">取消</button>
+            <button class="btn btn-dark btn-sm" :disabled="!importModal.text.trim()" @click="submitImportPaste"><Check :size="14" /> 确认导入</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 选择导出模板弹窗 -->
+      <div v-if="exportModal" class="tpl-modal-mask" @click.self="exportModal = null">
+        <div class="tpl-modal">
+          <div class="tm-head">
+            <h3>选择要导出的模板</h3>
+            <button class="icon-btn" @click="exportModal = null"><X :size="16" /></button>
+          </div>
+          <div class="tm-body">
+            <div class="tm-export-bar">
+              <div class="tm-export-quick">
+                <button type="button" class="btn btn-sm" @click="selectExportPreset('all')">全选</button>
+                <button v-if="activeCatId !== 'all'" type="button" class="btn btn-sm" @click="selectExportPreset('current')">仅当前分类</button>
+                <button type="button" class="btn btn-sm" @click="selectExportPreset('none')">清空</button>
+              </div>
+              <span class="tm-export-count">已选 {{ exportModal.selectedIds.length }} / {{ items.length }} 条</span>
+            </div>
+            <div class="tm-export-list">
+              <label
+                v-for="it in items"
+                :key="it.id"
+                class="tm-export-row"
+                :class="{ checked: exportModal.selectedIds.includes(it.id) }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="exportModal.selectedIds.includes(it.id)"
+                  @change="toggleExportId(it.id)"
+                />
+                <div class="tm-export-info">
+                  <div class="tm-export-title">
+                    <strong>{{ it.title }}</strong>
+                    <span class="tm-export-cat">{{ catNameOf(it.categoryId) }}</span>
+                  </div>
+                  <p class="tm-export-snippet">{{ it.tags || it.prompt }}</p>
+                </div>
+              </label>
+            </div>
+          </div>
+          <div class="tm-foot">
+            <button class="btn btn-sm" @click="exportModal = null">取消</button>
+            <button class="btn btn-dark btn-sm" :disabled="!exportModal.selectedIds.length" @click="confirmExportJson">
+              <Download :size="13" /> 导出已选 ({{ exportModal.selectedIds.length }})
+            </button>
+          </div>
+        </div>
+      </div>
+
       <input ref="importInput" type="file" accept=".json,application/json" hidden @change="onImportFile" />
     </aside>
   </div>
@@ -489,6 +657,20 @@ const initials = (name) => String(name || '模').slice(0, 2)
 .tm-body label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
 .tm-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .tm-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 11px 16px; border-top: 1px solid var(--line); background: var(--bg); }
+.tm-import-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); background: var(--panel-soft); border: 1px solid var(--line); border-radius: 10px; padding: 9px 11px; }
+.tm-import-bar code { background: var(--panel); padding: 1px 4px; border-radius: 4px; font-family: monospace; }
+.tm-export-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.tm-export-quick { display: flex; gap: 5px; flex-wrap: wrap; }
+.tm-export-count { font-size: 11.5px; color: var(--muted); }
+.tm-export-list { display: flex; flex-direction: column; gap: 6px; max-height: 48vh; overflow-y: auto; padding-right: 2px; }
+.tm-export-row { display: flex !important; flex-direction: row !important; align-items: flex-start; gap: 9px !important; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel-soft); cursor: pointer; }
+.tm-export-row.checked { border-color: rgba(24, 160, 88, .42); background: rgba(24, 160, 88, .06); }
+.tm-export-row input[type="checkbox"] { margin-top: 3px; accent-color: var(--accent, #ff6a3d); width: 15px; height: 15px; flex-shrink: 0; }
+.tm-export-info { flex: 1; min-width: 0; }
+.tm-export-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tm-export-title strong { font-size: 12.5px; color: var(--ink); }
+.tm-export-cat { font-size: 10.5px; padding: 1px 6px; border-radius: 99px; background: var(--panel); border: 1px solid var(--line); color: var(--muted); }
+.tm-export-snippet { margin: 2px 0 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 760px) {
   .tpl-drawer { width: 100vw !important; }
   .tpl-resize { display: none; }
