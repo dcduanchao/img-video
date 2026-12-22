@@ -58,6 +58,52 @@ function defaultBadge(c) {
   return out
 }
 
+const EXTRA_PARAM_PRESETS = [
+  { key: 'background', value: 'transparent', label: 'background' },
+  { key: 'output_format', value: 'webp', label: 'output_format' },
+  { key: 'style', value: 'vivid', label: 'style' },
+  { key: 'moderation', value: 'low', label: 'moderation' },
+  { key: 'watermark', value: 'false', label: 'watermark' },
+  { key: 'guidance_scale', value: '7.5', label: 'guidance_scale' },
+  { key: 'steps', value: '28', label: 'steps' },
+  { key: 'seed', value: '42', label: 'seed' },
+  { key: 'negative_prompt', value: '', label: 'negative_prompt' },
+]
+
+function normalizeExtraParamRows(raw) {
+  if (Array.isArray(raw)) {
+    return raw.filter((r) => r && typeof r === 'object').map((r) => ({
+      id: r.id || uid('ep'),
+      key: String(r.key || ''),
+      value: r.value === undefined || r.value === null ? '' : (typeof r.value === 'object' ? JSON.stringify(r.value) : String(r.value)),
+      enabled: r.enabled !== false,
+    }))
+  }
+  if (raw && typeof raw === 'object') {
+    return Object.entries(raw).map(([k, v]) => ({
+      id: uid('ep'),
+      key: String(k),
+      value: typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''),
+      enabled: true,
+    }))
+  }
+  return []
+}
+
+function addChannelExtraParam(key = '', value = '') {
+  if (!channelModal.draft) return
+  if (!Array.isArray(channelModal.draft.imageExtraParams)) channelModal.draft.imageExtraParams = []
+  channelModal.draft.imageExtraParams.push({ id: uid('ep'), key, value, enabled: true })
+}
+
+function removeChannelExtraParam(idx) {
+  channelModal.draft?.imageExtraParams?.splice(idx, 1)
+}
+
+function activeExtraCount(c) {
+  return normalizeExtraParamRows(c?.imageExtraParams).filter((r) => r.enabled !== false && r.key.trim()).length
+}
+
 function openAdd() {
   const p = CHANNEL_PRESETS[0]
   channelModal.mode = 'add'
@@ -65,6 +111,7 @@ function openAdd() {
     id: uid('ch'), name: '自定义 OpenAI', apiUrl: p.apiUrl, apiKey: '',
     protocol: p.protocol || 'auto', modelsText: (p.models || []).join('\n'), videoModelsText: (p.videoModels || []).join('\n'),
     textModelsText: (p.textModels || []).join('\n'), refLimit: 0, maxConcurrent: 3, enabled: true, apiFormat: 'auto',
+    imageExtraParams: [],
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
 }
@@ -73,6 +120,7 @@ function openEdit(c) {
     id: c.id, name: c.name, apiUrl: c.apiUrl || '', apiKey: c.apiKey || '', protocol: c.protocol || 'auto',
     modelsText: (c.models || []).join('\n'), videoModelsText: (c.videoModels || []).join('\n'),
     textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, maxConcurrent: Number(c.maxConcurrent) || 3, enabled: c.enabled !== false,
+    imageExtraParams: normalizeExtraParamRows(c.imageExtraParams),
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
 }
@@ -84,9 +132,13 @@ function saveChannel() {
   if (!d.apiUrl.trim()) { toast('请填写 API 地址', 'error'); return }
   const models = parseLines(d.modelsText); const videoModels = parseLines(d.videoModelsText); const textModels = parseLines(d.textModelsText)
   if (!models.length && !videoModels.length && !textModels.length) { toast('至少填写一个图像、视频或文本模型', 'error'); return }
+  const imageExtraParams = (Array.isArray(d.imageExtraParams) ? d.imageExtraParams : [])
+    .map((r) => ({ id: r.id || uid('ep'), key: String(r.key || '').trim(), value: String(r.value ?? ''), enabled: r.enabled !== false }))
+    .filter((r) => r.key)
   const payload = {
     id: d.id, name: d.name.trim(), apiUrl: d.apiUrl.trim().replace(/\/+$/, ''), apiKey: d.apiKey.trim(), protocol: d.protocol,
     models, videoModels, textModels, refLimit: Number(d.refLimit) || 8, maxConcurrent: Math.max(1, Math.min(32, Math.floor(Number(d.maxConcurrent) || 3))), enabled: d.enabled !== false,
+    imageExtraParams,
   }
   const idx = state.settings.channels.findIndex((c) => c.id === d.id)
   if (idx >= 0) state.settings.channels[idx] = payload
@@ -170,7 +222,7 @@ function enableEnhance() {
   toast('已启用对话模型增强，可在上方切换渠道与文本模型')
 }
 
-/* ---------------------- 多份系统提示词管理（单选开启） ---------------------- */
+/* ---------------------- 多份系统提示词管理（主 + 辅组合开启） ---------------------- */
 const systemPrompts = computed(() => {
   if (!Array.isArray(state.settings.promptEnhance.systemPrompts)) {
     state.settings.promptEnhance.systemPrompts = ENHANCE_SYSTEM_PRESETS.map((p) => ({ ...p, builtin: true }))
@@ -178,41 +230,75 @@ const systemPrompts = computed(() => {
   return state.settings.promptEnhance.systemPrompts
 })
 const activeSysPromptId = computed(() => state.settings.promptEnhance.activeSystemPromptId || '')
+const secondarySysPromptId = computed(() => state.settings.promptEnhance.secondarySystemPromptId || '')
 const activeSysPrompt = computed(() => systemPrompts.value.find((p) => p.id === activeSysPromptId.value) || null)
+const secondarySysPrompt = computed(() => {
+  const sid = secondarySysPromptId.value
+  if (!sid || sid === activeSysPromptId.value) return null
+  return systemPrompts.value.find((p) => p.id === sid) || null
+})
+const hasActiveSysPrompt = computed(() => !!(activeSysPrompt.value || secondarySysPrompt.value))
+const activeSysSummary = computed(() => {
+  if (activeSysPrompt.value && secondarySysPrompt.value) {
+    return `主:${activeSysPrompt.value.name} + 辅:${secondarySysPrompt.value.name}`
+  }
+  if (activeSysPrompt.value) return `主:${activeSysPrompt.value.name} · 已开启`
+  if (secondarySysPrompt.value) return `辅:${secondarySysPrompt.value.name} · 已开启`
+  return '内置默认 · 未开启'
+})
 
 const sysModal = reactive({
   open: false,
   mode: 'add', // 'add' | 'edit'
   draft: null,
-  enableOnSave: false,
+  saveRole: 'none', // 'none' | 'primary' | 'secondary'
 })
 
-function toggleSystemPrompt(item) {
+function togglePrimarySysPrompt(item) {
   const pe = state.settings.promptEnhance
   if (pe.activeSystemPromptId === item.id) {
     pe.activeSystemPromptId = ''
-    pe.systemPromptEnabled = false
+    pe.systemPromptEnabled = !!(pe.activeSystemPromptId || pe.secondarySystemPromptId)
     persistAll()
-    toast(`已关闭「${item.name}」，将使用内置默认系统提示词`, 'info', 1600)
+    toast(`已取消主提示词「${item.name}」`, 'info', 1600)
   } else {
     pe.activeSystemPromptId = item.id
+    if (pe.secondarySystemPromptId === item.id) pe.secondarySystemPromptId = ''
     pe.systemPromptEnabled = true
     persistAll()
-    toast(`已开启「${item.name}」（其他系统提示词已自动关闭）`, 'success', 1600)
+    toast(`已设为主提示词「${item.name}」`, 'success', 1600)
+  }
+}
+
+function toggleSecondarySysPrompt(item) {
+  const pe = state.settings.promptEnhance
+  if (pe.secondarySystemPromptId === item.id) {
+    pe.secondarySystemPromptId = ''
+    pe.systemPromptEnabled = !!(pe.activeSystemPromptId || pe.secondarySystemPromptId)
+    persistAll()
+    toast(`已取消辅提示词「${item.name}」`, 'info', 1600)
+  } else {
+    pe.secondarySystemPromptId = item.id
+    if (pe.activeSystemPromptId === item.id) pe.activeSystemPromptId = ''
+    pe.systemPromptEnabled = true
+    persistAll()
+    toast(`已设为辅提示词「${item.name}」（使用时与主提示词拼接）`, 'success', 1800)
   }
 }
 
 function openAddSysPrompt() {
   sysModal.mode = 'add'
   sysModal.draft = { id: uid('sp'), name: '', hint: '', prompt: '', builtin: false }
-  sysModal.enableOnSave = true
+  sysModal.saveRole = !activeSysPromptId.value ? 'primary' : (!secondarySysPromptId.value ? 'secondary' : 'none')
   sysModal.open = true
 }
 
 function openEditSysPrompt(item) {
   sysModal.mode = 'edit'
   sysModal.draft = { id: item.id, name: item.name, hint: item.hint || '', prompt: item.prompt || '', builtin: !!item.builtin }
-  sysModal.enableOnSave = activeSysPromptId.value === item.id
+  sysModal.saveRole = activeSysPromptId.value === item.id
+    ? 'primary'
+    : (secondarySysPromptId.value === item.id ? 'secondary' : 'none')
   sysModal.open = true
 }
 
@@ -228,13 +314,18 @@ function saveSysPrompt() {
   const payload = { id: d.id, name, hint: d.hint.trim(), prompt, builtin: !!d.builtin }
   if (idx >= 0) list[idx] = payload
   else list.push(payload)
-  if (sysModal.enableOnSave) {
-    state.settings.promptEnhance.activeSystemPromptId = payload.id
-    state.settings.promptEnhance.systemPromptEnabled = true
-  } else if (state.settings.promptEnhance.activeSystemPromptId === payload.id) {
-    state.settings.promptEnhance.activeSystemPromptId = ''
-    state.settings.promptEnhance.systemPromptEnabled = false
+  const pe = state.settings.promptEnhance
+  if (sysModal.saveRole === 'primary') {
+    pe.activeSystemPromptId = payload.id
+    if (pe.secondarySystemPromptId === payload.id) pe.secondarySystemPromptId = ''
+  } else if (sysModal.saveRole === 'secondary') {
+    pe.secondarySystemPromptId = payload.id
+    if (pe.activeSystemPromptId === payload.id) pe.activeSystemPromptId = ''
+  } else {
+    if (pe.activeSystemPromptId === payload.id) pe.activeSystemPromptId = ''
+    if (pe.secondarySystemPromptId === payload.id) pe.secondarySystemPromptId = ''
   }
+  pe.systemPromptEnabled = !!(pe.activeSystemPromptId || pe.secondarySystemPromptId)
   sysModal.open = false
   persistAll()
   toast(idx >= 0 ? '系统提示词已更新' : '系统提示词已添加')
@@ -268,10 +359,10 @@ function deleteSysPrompt(item) {
   const idx = list.findIndex((x) => x.id === item.id)
   if (idx < 0) return
   list.splice(idx, 1)
-  if (state.settings.promptEnhance.activeSystemPromptId === item.id) {
-    state.settings.promptEnhance.activeSystemPromptId = ''
-    state.settings.promptEnhance.systemPromptEnabled = false
-  }
+  const pe = state.settings.promptEnhance
+  if (pe.activeSystemPromptId === item.id) pe.activeSystemPromptId = ''
+  if (pe.secondarySystemPromptId === item.id) pe.secondarySystemPromptId = ''
+  pe.systemPromptEnabled = !!(pe.activeSystemPromptId || pe.secondarySystemPromptId)
   persistAll()
   toast(`已删除「${item.name}」`, 'info', 1400)
 }
@@ -827,6 +918,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               </div>
               <div class="ch-badges">
                 <span class="badge">{{ protocolName(c.protocol) }}</span>
+                <span v-if="activeExtraCount(c)" class="badge">扩展参数 {{ activeExtraCount(c) }}</span>
                 <span v-for="b in defaultBadge(c)" :key="b" class="badge badge-accent"><Star :size="10" fill="currentColor" /> {{ b }}</span>
                 <span v-if="c.enabled === false" class="badge badge-red">已停用</span>
               </div>
@@ -935,28 +1027,36 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <div class="sys-status-line">
                 <MessageSquareText :size="12" />
                 <span>系统提示词：</span>
-                <strong :class="{ on: !!activeSysPrompt }">{{ activeSysPrompt ? `${activeSysPrompt.name} · 已开启` : '内置默认 · 未开启' }}</strong>
+                <strong :class="{ on: hasActiveSysPrompt }">{{ activeSysSummary }}</strong>
                 <button class="tiny-link" style="margin-left: auto" @click="tab = 'sysprompts'">管理 →</button>
               </div>
             </div>
           </div>
         </template>
 
-        <!-- 系统提示词（独立管理多份，使用开启的一条） -->
+        <!-- 系统提示词（独立管理多份，支持 主 + 辅 组合开启） -->
         <template v-else-if="tab === 'sysprompts'">
           <div class="sec-head">
             <div>
               <h2>系统提示词</h2>
-              <p>可添加并维护多份系统提示词，同一时间最多开启 1 条；「智能增强」调用对话模型时会发送当前开启的那条作为 <code>system</code> 消息，全部关闭时使用内置默认。</p>
+              <p>支持同时开启 1 条<strong>主</strong>提示词和 1 条<strong>辅</strong>提示词；「智能增强」时会按 <code>主 + 辅</code> 顺序合并作为 <code>system</code> 消息发送（单次无记忆），全部关闭时使用内置默认。</p>
             </div>
             <button class="btn btn-dark" @click="openAddSysPrompt"><Plus :size="15" /> 添加系统提示词</button>
           </div>
 
-          <div class="sp-banner" :class="{ active: !!activeSysPrompt }">
+          <div class="sp-banner" :class="{ active: hasActiveSysPrompt }">
             <MessageSquareText :size="15" />
-            <div v-if="activeSysPrompt">
-              当前生效：<strong>{{ activeSysPrompt.name }}</strong>
-              <span>（请求对话模型增强提示词时会自动携带该系统提示词）</span>
+            <div v-if="activeSysPrompt && secondarySysPrompt">
+              当前生效：<strong>主「{{ activeSysPrompt.name }}」</strong> + <strong>辅「{{ secondarySysPrompt.name }}」</strong>
+              <span>（请求增强时自动按 主 + 辅 拼接，单次无记忆）</span>
+            </div>
+            <div v-else-if="activeSysPrompt">
+              当前生效：<strong>主「{{ activeSysPrompt.name }}」</strong>
+              <span>（可再选 1 条设为「辅」组合使用）</span>
+            </div>
+            <div v-else-if="secondarySysPrompt">
+              当前生效：<strong>辅「{{ secondarySysPrompt.name }}」</strong>
+              <span>（可再选 1 条设为「主」组合使用）</span>
             </div>
             <div v-else>
               当前未开启自定义系统提示词 <span>（将使用内置默认系统提示词）</span>
@@ -964,19 +1064,32 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
           </div>
 
           <div class="sp-grid">
-            <article v-for="item in systemPrompts" :key="item.id" class="sp-card" :class="{ active: activeSysPromptId === item.id }">
+            <article v-for="item in systemPrompts" :key="item.id" class="sp-card" :class="{ active: activeSysPromptId === item.id, secondary: secondarySysPromptId === item.id }">
               <div class="sp-card-head">
                 <div class="sp-card-title">
                   <h3>{{ item.name }}</h3>
                   <div class="sp-badges">
-                    <span v-if="activeSysPromptId === item.id" class="badge badge-green">已开启</span>
+                    <span v-if="activeSysPromptId === item.id" class="badge badge-green">主 · 生效</span>
+                    <span v-if="secondarySysPromptId === item.id" class="badge badge-blue">辅 · 生效</span>
                     <span v-if="item.builtin" class="badge">预置</span>
                   </div>
                 </div>
-                <label class="toggle-row sp-toggle" :title="activeSysPromptId === item.id ? '点击关闭' : '点击开启（将自动关闭其他项）'">
-                  <input type="checkbox" :checked="activeSysPromptId === item.id" @change="toggleSystemPrompt(item)" />
-                  <span class="toggle-ui"></span>
-                </label>
+                <div class="sp-role-btns">
+                  <button
+                    type="button"
+                    class="sp-role-btn primary"
+                    :class="{ active: activeSysPromptId === item.id }"
+                    :title="activeSysPromptId === item.id ? '点击取消主提示词' : '设为主提示词（排在前面）'"
+                    @click="togglePrimarySysPrompt(item)"
+                  >主</button>
+                  <button
+                    type="button"
+                    class="sp-role-btn secondary"
+                    :class="{ active: secondarySysPromptId === item.id }"
+                    :title="secondarySysPromptId === item.id ? '点击取消辅提示词' : '设为辅提示词（追加在主提示词后面）'"
+                    @click="toggleSecondarySysPrompt(item)"
+                  >辅</button>
+                </div>
               </div>
               <p v-if="item.hint" class="sp-hint">{{ item.hint }}</p>
               <div class="sp-preview mono">{{ item.prompt }}</div>
@@ -993,7 +1106,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <button class="channel-add-card sp-add-card" @click="openAddSysPrompt">
               <Plus :size="22" />
               <span>添加新的系统提示词</span>
-              <small>按风格 / 业务场景分别维护，随时一键切换开启</small>
+              <small>按风格 / 规范拆分为主、辅两份，随时组合开启</small>
             </button>
           </div>
         </template>
@@ -1172,6 +1285,28 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div class="form-grid two">
               <div class="form-row"><label>渠道状态</label><label class="toggle-row"><input v-model="channelModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>{{ channelModal.draft.enabled ? '启用，可在工作台选择' : '停用，隐藏在工作台之外' }}</span></label></div>
             </div>
+
+            <div class="ch-extra-box">
+              <div class="ch-extra-head">
+                <div>
+                  <strong>生图扩展参数 <span class="muted">· 按供应商默认透传</span></strong>
+                  <p>每次用此渠道生图时自动合并到请求 JSON / 表单（支持数字、布尔、JSON 对象；工作台同名参数可单次覆盖）。</p>
+                </div>
+                <button type="button" class="btn btn-sm" @click="addChannelExtraParam()"><Plus :size="12" /> 添加参数</button>
+              </div>
+              <div class="ch-extra-presets">
+                <span>快捷添加：</span>
+                <button v-for="p in EXTRA_PARAM_PRESETS" :key="p.key" type="button" class="preset-pill" @click="addChannelExtraParam(p.key, p.value)">+ {{ p.label }}</button>
+              </div>
+              <div v-if="channelModal.draft.imageExtraParams?.length" class="ch-extra-list">
+                <div v-for="(row, idx) in channelModal.draft.imageExtraParams" :key="row.id || idx" class="ch-extra-row" :class="{ off: row.enabled === false }">
+                  <input v-model="row.enabled" type="checkbox" class="ch-extra-chk" title="启用/停用" />
+                  <input v-model="row.key" class="input mono" placeholder="参数名，如 background / watermark" />
+                  <input v-model="row.value" class="input mono" placeholder="参数值，如 transparent / false / 7.5" />
+                  <button type="button" class="icon-btn" title="删除" @click="removeChannelExtraParam(idx)"><X :size="14" /></button>
+                </div>
+              </div>
+            </div>
             <div v-if="channelModal.testResult" class="test-result" :class="{ ok: /成功|无需/.test(channelModal.testResult) }">{{ channelModal.testResult }}</div>
             <div v-if="channelModal.pullSummary" class="pull-summary">
               <span class="badge badge-accent">图像 {{ channelModal.pullSummary.image }}</span>
@@ -1264,11 +1399,14 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
               <label>系统提示词内容 <span class="muted">· {{ (sysModal.draft.prompt || '').length }} / {{ MAX_SYSTEM_PROMPT_LENGTH }}</span></label>
               <textarea v-model="sysModal.draft.prompt" class="textarea mono" rows="8" :maxlength="MAX_SYSTEM_PROMPT_LENGTH" placeholder="你是顶级视觉导演和提示词工程师…"></textarea>
             </div>
-            <label class="toggle-row" style="margin-bottom: 10px">
-              <input v-model="sysModal.enableOnSave" type="checkbox" />
-              <span class="toggle-ui"></span>
-              <span>保存后开启此条系统提示词（同一时间仅生效 1 条，会自动关闭其他已开启项）</span>
-            </label>
+            <div class="form-row" style="margin-bottom: 6px">
+              <label>保存后启用位置 <span class="muted">· 使用时按「主 + 辅」合并发送</span></label>
+              <div class="sp-modal-roles">
+                <button type="button" class="sp-role-btn" :class="{ active: sysModal.saveRole === 'none' }" @click="sysModal.saveRole = 'none'">暂不启用</button>
+                <button type="button" class="sp-role-btn primary" :class="{ active: sysModal.saveRole === 'primary' }" @click="sysModal.saveRole = 'primary'">设为主提示词</button>
+                <button type="button" class="sp-role-btn secondary" :class="{ active: sysModal.saveRole === 'secondary' }" @click="sysModal.saveRole = 'secondary'">设为辅提示词</button>
+              </div>
+            </div>
           </div>
           <div class="modal-foot">
             <span class="muted small">保存在当前浏览器本地</span>
@@ -1742,10 +1880,23 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 }
 .sp-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow); }
 .sp-card.active { border-color: rgba(24, 160, 88, .48); box-shadow: 0 0 0 2px rgba(24, 160, 88, .12), var(--shadow-sm); }
+.sp-card.secondary { border-color: rgba(59, 130, 246, .45); box-shadow: 0 0 0 2px rgba(59, 130, 246, .12), var(--shadow-sm); }
 .sp-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .sp-card-title { min-width: 0; }
 .sp-card-title h3 { margin: 0; font-size: 14.5px; font-weight: 800; color: var(--ink); line-height: 1.35; }
 .sp-badges { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
+.badge-blue { background: rgba(59, 130, 246, .12); color: #2563eb; border-color: rgba(59, 130, 246, .28); }
+.sp-role-btns { display: inline-flex; gap: 4px; flex-shrink: 0; }
+.sp-modal-roles { display: flex; gap: 6px; flex-wrap: wrap; }
+.sp-role-btn {
+  height: 26px; padding: 0 9px; border-radius: 7px; font-size: 11.5px; font-weight: 600;
+  border: 1px solid var(--line); background: var(--panel-soft); color: var(--muted);
+  transition: .14s ease; cursor: pointer;
+}
+.sp-role-btn:hover { border-color: var(--line-strong); color: var(--ink); background: var(--panel); }
+.sp-role-btn.active { border-color: var(--ink); background: var(--ink); color: #fff; }
+.sp-role-btn.primary.active { border-color: #18a058; background: #18a058; color: #fff; }
+.sp-role-btn.secondary.active { border-color: #2563eb; background: #2563eb; color: #fff; }
 .sp-toggle { height: auto; }
 .sp-hint { margin: 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 .sp-preview {
@@ -1879,6 +2030,19 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
 .text-model-row label { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .pull-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; }
 .pull-summary .muted { flex-basis: 100%; font-size: 10px; line-height: 1.5; word-break: break-word; }
+.ch-extra-box { margin: 4px 0 12px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 11px; background: var(--panel-soft); }
+.ch-extra-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ch-extra-head strong { font-size: 12px; color: var(--ink); }
+.ch-extra-head p { margin: 3px 0 0; font-size: 10.5px; color: var(--muted); line-height: 1.5; }
+.ch-extra-presets { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 8px; font-size: 10.5px; color: var(--muted); }
+.preset-pill { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; border: 1px solid var(--line); background: var(--panel); color: var(--ink-2); transition: .14s; }
+.preset-pill:hover { border-color: var(--accent-border); color: var(--accent-deep); background: var(--accent-soft); }
+.ch-extra-list { display: flex; flex-direction: column; gap: 6px; margin-top: 9px; }
+.ch-extra-row { display: grid; grid-template-columns: 18px minmax(110px, .85fr) minmax(120px, 1.15fr) 30px; align-items: center; gap: 6px; }
+.ch-extra-row.off { opacity: .5; }
+.ch-extra-chk { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+.ch-extra-row .input { height: 32px; padding: 4px 8px; font-size: 11.5px; }
+.ch-extra-row .icon-btn { width: 28px; height: 28px; }
 .modal-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 20px; border-top: 1px solid var(--line); background: #fcfbf9; flex-wrap: wrap; }
 .modal-foot > div { display: flex; gap: 7px; }
 .mini-confirm { width: min(420px, 100%); background: #fff; border-radius: 17px; padding: 20px; box-shadow: var(--shadow-lg); }

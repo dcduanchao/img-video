@@ -272,7 +272,7 @@ function safeStoragePath(rel) {
   return abs
 }
 
-const COMFY_PATH_RE = /^\/(?:system_stats|prompt|history(?:\/|$)|view(?:\/|$)|upload\/image|free|queue|object_info|api\/manager\/|api\/userdata\/|userdata\/)/i
+const COMFY_PATH_RE = /(?:^|\/)(?:system_stats|prompt|history(?:\/|$)|view(?:\/|$)|upload\/image|free|queue|object_info|api\/manager\/|api\/userdata\/|userdata\/)/i
 
 function isConfiguredComfyOrigin(origin) {
   try {
@@ -297,7 +297,7 @@ function isConfiguredComfyOrigin(origin) {
 }
 
 /** 提取 URL 内嵌的 user:pass 或按 .env COMFYUI_BASIC_AUTH 开关自动附带 HTTP Basic Authorization 头。 */
-function prepareUpstreamFetch(parsed, headers = {}) {
+function prepareUpstreamFetch(parsed, headers = {}, { forceComfyAuth = false } = {}) {
   const outHeaders = { ...headers }
   const cleanUrl = new URL(parsed.toString())
   const hasAuth = Object.keys(outHeaders).some((k) => k.toLowerCase() === 'authorization')
@@ -310,7 +310,7 @@ function prepareUpstreamFetch(parsed, headers = {}) {
     cleanUrl.username = ''
     cleanUrl.password = ''
   } else if (COMFYUI_AUTH_ENABLED && !hasAuth) {
-    if (COMFY_PATH_RE.test(cleanUrl.pathname) || isConfiguredComfyOrigin(cleanUrl.origin)) {
+    if (forceComfyAuth || COMFY_PATH_RE.test(cleanUrl.pathname) || isConfiguredComfyOrigin(cleanUrl.origin)) {
       outHeaders.Authorization = COMFYUI_AUTH_HEADER
     }
   }
@@ -362,12 +362,20 @@ async function handleProxy(req, res) {
 
 async function handleDownload(req, res, urlObj) {
   const target = urlObj.searchParams.get('url') || ''
+  const forceComfyAuth = urlObj.searchParams.get('comfy') === '1'
   let parsed
   try { parsed = new URL(target) } catch { res.writeHead(400); res.end('bad url'); return }
+  if (!/^https?:$/.test(parsed.protocol)) { res.writeHead(400); res.end('bad protocol'); return }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 120000)
   try {
-    const up = prepareUpstreamFetch(parsed)
-    const upstream = await fetch(up.url, { headers: up.headers })
-    if (!upstream.ok) { res.writeHead(upstream.status); res.end('upstream error'); return }
+    const up = prepareUpstreamFetch(parsed, {}, { forceComfyAuth })
+    const upstream = await fetch(up.url, { headers: up.headers, signal: controller.signal })
+    if (!upstream.ok) {
+      res.writeHead(upstream.status, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(`upstream error (${upstream.status})`)
+      return
+    }
     const buf = Buffer.from(await upstream.arrayBuffer())
     const type = upstream.headers.get('content-type') || 'application/octet-stream'
     const filename = decodeURIComponent(urlObj.searchParams.get('name') || '') || undefined
@@ -376,7 +384,12 @@ async function handleDownload(req, res, urlObj) {
       ...(filename ? { 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}` } : {}),
     })
     res.end(buf)
-  } catch (err) { res.writeHead(502); res.end(String(err.message || err)) }
+  } catch (err) {
+    res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' })
+    res.end(err.name === 'AbortError' ? 'download timeout' : String(err.message || err))
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function handleUpload(req, res) {

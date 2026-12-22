@@ -232,7 +232,7 @@ function removeTag(g, t) {
           <div class="grid-caption"><span>共 {{ filtered.length }} 件</span><span class="dot"></span><span>{{ layout === 'masonry' ? '瀑布流' : '整齐网格' }}</span></div>
           <div class="works" :class="[layout]">
             <article v-for="g in filtered" :key="g.id" class="work-card" :class="{ selected: selectedIds.has(g.id), detail: detailId === g.id }" @click="selectMode ? toggleSelect(g.id) : (detailId = g.id)">
-              <div class="work-art" :style="{ aspectRatio: aspectOf(g) }">
+              <div class="work-art" :style="{ aspectRatio: aspectOf(g), cursor: selectMode ? 'pointer' : 'zoom-in' }" @click.stop="selectMode ? toggleSelect(g.id) : openLightbox(g, filtered)">
                 <video v-if="g.kind === 'video'" :src="srcOf(g)" muted playsinline preload="metadata"></video>
                 <img v-else :src="srcOf(g)" alt="" loading="lazy" />
                 <div class="work-shade"></div>
@@ -269,7 +269,7 @@ function removeTag(g, t) {
             <div><h3>作品详情</h3><span class="badge">{{ detail.kind === 'video' ? '视频' : (detail.mode === 'edit' ? '图生图' : '文生图') }}</span></div>
             <button class="icon-btn" @click="detailId = null"><X :size="16" /></button>
           </div>
-          <div class="detail-media" @click="openLightbox(detail)">
+          <div class="detail-media" @click="openLightbox(detail, filtered)">
             <video v-if="detail.kind === 'video'" :src="srcOf(detail)" controls playsinline></video>
             <img v-else :src="srcOf(detail)" alt="" />
           </div>

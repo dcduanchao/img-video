@@ -95,6 +95,7 @@ const defaultSettings = () => ({
     channelId: '', model: '',
     systemPrompts: defaultSystemPrompts(),
     activeSystemPromptId: '',
+    secondarySystemPromptId: '',
     systemPrompt: DEFAULT_ENHANCE_SYSTEM_PROMPT,
     systemPromptEnabled: false,
     systemPromptPreset: DEFAULT_ENHANCE_SYSTEM_PRESET_ID,
@@ -199,6 +200,10 @@ function sanitizeSettings(raw) {
     }
   }
   if (activeSystemPromptId && !systemPrompts.some((p) => p.id === activeSystemPromptId)) activeSystemPromptId = ''
+  let secondarySystemPromptId = typeof pe.secondarySystemPromptId === 'string' ? pe.secondarySystemPromptId : ''
+  if (secondarySystemPromptId && (secondarySystemPromptId === activeSystemPromptId || !systemPrompts.some((p) => p.id === secondarySystemPromptId))) {
+    secondarySystemPromptId = ''
+  }
 
   let peChannelId = '', peModel = ''
   if (peChannel && pe.model && !isDemoModel(pe.model)) {
@@ -207,8 +212,8 @@ function sanitizeSettings(raw) {
   }
   s.promptEnhance = {
     channelId: peChannelId, model: peModel,
-    systemPrompts, activeSystemPromptId,
-    systemPrompt, systemPromptEnabled: !!activeSystemPromptId, systemPromptPreset,
+    systemPrompts, activeSystemPromptId, secondarySystemPromptId,
+    systemPrompt, systemPromptEnabled: !!(activeSystemPromptId || secondarySystemPromptId), systemPromptPreset,
   }
   s.autoRefLimit = Number.isFinite(Number(s.autoRefLimit)) ? Math.max(1, Math.min(20, Number(s.autoRefLimit))) : 6
   return s
@@ -833,16 +838,21 @@ export async function uploadBlobToServer(blob, filename = 'clip.mp4') {
   return await r.json()
 }
 
-export async function persistRemoteVideo(url) {
+export async function persistRemoteVideo(url, { comfy = false } = {}) {
   if (!url || url.startsWith('/')) return url
   try {
-    const r = await fetch(`/api/download?url=${encodeURIComponent(url)}`)
-    if (!r.ok) throw new Error('下载失败')
+    const qs = `${comfy ? 'comfy=1&' : ''}url=${encodeURIComponent(url)}`
+    const r = await fetch(`/api/download?${qs}`)
+    if (!r.ok) throw new Error(`下载失败 (${r.status})`)
     const blob = await r.blob()
     if (blob.size > 150 * 1024 * 1024) throw new Error('视频过大')
     const up = await uploadBlobToServer(blob, 'generated-video.mp4')
     return up.url
-  } catch (e) { console.warn('persistRemoteVideo', e); return url }
+  } catch (e) {
+    console.warn('persistRemoteVideo', e)
+    if (comfy) throw new Error(`拉取 ComfyUI 生成视频失败：${e.message || e}`)
+    return url
+  }
 }
 
 /* ------------------------------ 提示、诊断、用量 ------------------------------ */
@@ -999,11 +1009,15 @@ export async function runImageGeneration({ prompt, ratio = '1:1', quality = 'aut
         assetId = await registerAsset(blob, { name: `${model}-${taskId}.png`, mime: blob.type })
         try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
       } else if (res.url) {
+        const isComfy = isComfyChannelId(channelId)
         try {
-          const blob = await downloadRemote(res.url)
+          const blob = await downloadRemote(res.url, { comfy: isComfy })
           assetId = await registerAsset(blob, { name: `${model}-${taskId}.png`, mime: blob.type })
           try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
-        } catch { src = res.url }
+        } catch (err) {
+          if (isComfy) throw new Error(`拉取 ComfyUI 生成图片失败（请确认 COMFYUI_BASIC_AUTH 账号密码配置正确）：${err.message || err}`)
+          src = res.url
+        }
       }
       const finalRatio = ratio && ratio !== 'auto' ? ratio : inferRatioFromWH(width, height)
       const item = pushHistory({
@@ -1052,15 +1066,33 @@ async function imageDim(assetId, which) {
 }
 
 /** 获取「设置 → 系统提示词」中当前已开启的系统提示词（未开启则返回 null）。 */
+/** 获取当前生效的「主 + 辅」系统提示词组合（用于智能增强与短剧工坊等）。 */
 export function getActiveSystemPrompt() {
   const cfg = state.settings.promptEnhance
-  if (!cfg?.activeSystemPromptId || !Array.isArray(cfg?.systemPrompts)) return null
-  const item = cfg.systemPrompts.find((p) => p.id === cfg.activeSystemPromptId && p.prompt?.trim())
-  if (!item) return null
+  if (!Array.isArray(cfg?.systemPrompts)) return null
+  const primary = cfg.activeSystemPromptId
+    ? cfg.systemPrompts.find((p) => p.id === cfg.activeSystemPromptId && p.prompt?.trim())
+    : null
+  const secondary = cfg.secondarySystemPromptId && cfg.secondarySystemPromptId !== cfg.activeSystemPromptId
+    ? cfg.systemPrompts.find((p) => p.id === cfg.secondarySystemPromptId && p.prompt?.trim())
+    : null
+  if (!primary && !secondary) return null
+  const parts = []
+  const names = []
+  if (primary) {
+    parts.push(primary.prompt.trim())
+    names.push(`主:${primary.name || '主提示词'}`)
+  }
+  if (secondary) {
+    parts.push(secondary.prompt.trim())
+    names.push(`辅:${secondary.name || '辅提示词'}`)
+  }
   return {
-    id: item.id,
-    name: item.name || '系统提示词',
-    prompt: item.prompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH),
+    id: [primary?.id, secondary?.id].filter(Boolean).join('+'),
+    primaryId: primary?.id || '',
+    secondaryId: secondary?.id || '',
+    name: names.join(' + '),
+    prompt: parts.join('\n\n').slice(0, MAX_SYSTEM_PROMPT_LENGTH * 2),
   }
 }
 
@@ -1073,21 +1105,17 @@ export async function enhancePromptText(prompt, override = null) {
   const model = useLocal ? '' : (override?.model || cfg?.model || '')
   const channel = channelId ? findChannel(channelId) : null
   if (channel && model) {
-    const activeItem = Array.isArray(cfg?.systemPrompts)
-      ? cfg.systemPrompts.find((p) => p.id === cfg.activeSystemPromptId && p.prompt?.trim())
-      : null
-    const customSystem = activeItem
-      ? activeItem.prompt.trim().slice(0, MAX_SYSTEM_PROMPT_LENGTH)
-      : ''
-    const systemPrompt = customSystem || DEFAULT_ENHANCE_SYSTEM_PROMPT
+    const active = getActiveSystemPrompt()
+    const systemPrompt = active?.prompt || DEFAULT_ENHANCE_SYSTEM_PROMPT
+    // 严格单次无记忆请求：仅发送当前一条 system + user，不携带历史对话，并传 store: false
     const text = await chatCompletion(channel, model, [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: clean },
-    ])
+    ], { stateless: true })
     return {
       prompt: text.trim().slice(0, 4000),
-      source: `对话模型 · ${model}${activeItem ? ` · ${activeItem.name}` : ''}`,
-      systemPromptSource: customSystem ? 'custom' : 'default',
+      source: `对话模型 · ${model}${active ? ` · ${active.name}` : ''}`,
+      systemPromptSource: active ? 'custom' : 'default',
     }
   }
   const local = `${clean}，主体清晰突出，电影感构图，柔和而富有层次的光线，细腻材质与真实细节，高级视觉质感，高分辨率，画面干净克制。`
@@ -1143,7 +1171,7 @@ export async function runVideoGeneration({ prompt, mode = 'text', channelId, mod
         release()
       }
     }
-    const url = await persistRemoteVideo(res.url)
+    const url = await persistRemoteVideo(res.url, { comfy: isComfyChannelId(channelId) })
     const duration = res.duration || seconds
     const item = pushHistory({
       id: uid('h'), kind: 'video', src: url, prompt: clean, model, channelName: usedVidChannelName, ratio: aspect,

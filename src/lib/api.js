@@ -142,6 +142,41 @@ async function parseImageResponse(r) {
  * 发起一次图像生成。refs: [{ dataUrl, blob, name }]
  * 返回 [{ dataUrl?, url? }]
  */
+export function parseExtraParamValue(raw) {
+  const s = String(raw ?? '')
+  const t = s.trim()
+  if (t === '') return ''
+  if (t === 'true') return true
+  if (t === 'false') return false
+  if (t === 'null') return null
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(t)) return Number(t)
+  if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']')) || (t.startsWith('"') && t.endsWith('"'))) {
+    try { return JSON.parse(t) } catch { return s }
+  }
+  return s
+}
+
+export function resolveExtraParams(source) {
+  if (!source) return null
+  if (Array.isArray(source)) {
+    const out = {}
+    let has = false
+    for (const row of source) {
+      if (!row || row.enabled === false) continue
+      const k = String(row.key || '').trim()
+      if (!k) continue
+      out[k] = parseExtraParamValue(row.value)
+      has = true
+    }
+    return has ? out : null
+  }
+  if (typeof source === 'object') {
+    const entries = Object.entries(source).filter(([k, v]) => String(k || '').trim() && v !== undefined)
+    return entries.length ? Object.fromEntries(entries) : null
+  }
+  return null
+}
+
 function mergeExtraParams(body, extra) {
   if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return body
   for (const [k, v] of Object.entries(extra)) {
@@ -160,7 +195,11 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
   const proto = imageProtocol(channel, model)
   const ratio = opts.ratio && opts.ratio !== 'auto' ? opts.ratio : '1:1'
   const count = Number(opts.count || 1)
-  const extra = opts.extraParams && typeof opts.extraParams === 'object' ? opts.extraParams : null
+  const channelExtra = resolveExtraParams(channel?.imageExtraParams)
+  const callExtra = resolveExtraParams(opts.extraParams)
+  const extra = (channelExtra || callExtra)
+    ? mergeExtraParams(channelExtra ? { ...channelExtra } : {}, callExtra)
+    : null
   const api = base(channel)
   const headers = authHeaders(channel)
   let r
@@ -251,8 +290,9 @@ export async function requestImages(channel, model, prompt, opts = {}, refs = []
   return parseImageResponse(r)
 }
 
-export async function downloadRemote(url) {
-  const r = await fetch(`/api/download?url=${encodeURIComponent(url)}`)
+export async function downloadRemote(url, { comfy = false } = {}) {
+  const qs = `${comfy ? 'comfy=1&' : ''}url=${encodeURIComponent(url)}`
+  const r = await fetch(`/api/download?${qs}`)
   if (!r.ok) throw new Error(`下载生成结果失败 (${r.status})`)
   return await r.blob()
 }
@@ -353,22 +393,28 @@ export async function requestVideo(channel, model, prompt, opts = {}, refs = {})
 
 /* ------------------------------ 提示词增强 ------------------------------ */
 
-export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false } = {}) {
+export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false, stateless = false } = {}) {
   const api = base(channel)
   const headers = { ...authHeaders(channel), 'Content-Type': 'application/json' }
-  const makeBody = (limit) => {
+  const makeBody = (limit, withStoreFlag = stateless) => {
     const b = { model, messages, temperature }
     if (limit && limit > 0) b.max_tokens = limit
+    if (withStoreFlag) b.store = false
     return b
   }
   let r = await proxied(`${api}/chat/completions`, {
-    method: 'POST', headers, body: makeBody(omitMaxTokens ? 0 : maxTokens),
+    method: 'POST', headers, body: makeBody(omitMaxTokens ? 0 : maxTokens, stateless),
   })
-  // 若上游中转站因 max_tokens 超出模型上限报 400，自动去掉 max_tokens 重试一次
-  if (!r.ok && r.status === 400 && !omitMaxTokens && /max_tokens|max_completion_tokens|context|range|too large/i.test(errorText(r))) {
-    r = await proxied(`${api}/chat/completions`, {
-      method: 'POST', headers, body: makeBody(0),
-    })
+  // 若上游中转站不识别 store 字段或 max_tokens 超出模型上限报 400，自动去掉后重试一次
+  if (!r.ok && r.status === 400) {
+    const err = errorText(r)
+    const dropStore = stateless && /store|unknown|extra|unrecognized|invalid/i.test(err)
+    const dropMax = !omitMaxTokens && /max_tokens|max_completion_tokens|context|range|too large/i.test(err)
+    if (dropStore || dropMax) {
+      r = await proxied(`${api}/chat/completions`, {
+        method: 'POST', headers, body: makeBody(dropMax ? 0 : (omitMaxTokens ? 0 : maxTokens), dropStore ? false : stateless),
+      })
+    }
   }
   if (!r.ok) throw new Error(errorText(r))
   const choice = r.json?.choices?.[0]

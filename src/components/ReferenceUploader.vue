@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { ImagePlus, X, UploadCloud, Loader2, Shirt } from 'lucide-vue-next'
-import { importImageFiles, openOutfitPicker, srcOf, toast } from '../store.js'
+import { importImageFiles, openOutfitPicker, openLightbox, srcOf, toast } from '../store.js'
 
 const props = defineProps({
   modelValue: { type: Array, default: () => [] },
@@ -39,6 +39,11 @@ function onPaste(e) {
   if (files?.length) { e.preventDefault(); addFiles(files) }
 }
 function remove(id) { emit('update:modelValue', props.modelValue.filter((x) => x.id !== id)) }
+function previewRef(item) {
+  const list = props.modelValue.map((r) => ({ id: r.id, kind: 'image', assetId: r.assetId, src: srcOf(r), prompt: r.name || '参考图' }))
+  const current = list.find((r) => r.id === item.id) || { id: item.id, kind: 'image', assetId: item.assetId, src: srcOf(item), prompt: item.name || '参考图' }
+  openLightbox(current, list)
+}
 function pickFromOutfit() {
   const remain = Math.max(0, props.max - props.modelValue.length)
   if (!remain) { toast(`最多选择 ${props.max} 张参考图`, 'info', 1400); return }
@@ -61,10 +66,10 @@ function pickFromOutfit() {
       <span class="ru-count">{{ modelValue.length }}/{{ max }}<button v-if="modelValue.length" class="clear-link" @click="emit('update:modelValue', [])">清空</button></span>
     </div>
     <div class="ru-grid" :class="{ dragging }">
-      <div v-for="(ref, i) in modelValue" :key="ref.id" class="ru-thumb" :title="ref.name">
+      <div v-for="(ref, i) in modelValue" :key="ref.id" class="ru-thumb" :title="(ref.name || '参考图') + '（点击全图预览）'" @click="previewRef(ref)">
         <img :src="srcOf(ref)" alt="" />
         <span class="ru-index" v-if="max > 1">{{ i + 1 }}</span>
-        <button class="ru-x" @click="remove(ref.id)" title="移除"><X :size="12" /></button>
+        <button class="ru-x" @click.stop="remove(ref.id)" title="移除"><X :size="12" /></button>
       </div>
       <button v-if="canAdd" type="button" class="ru-add" :class="{ small: modelValue.length > 0 || compact }" @click="input.click()">
         <Loader2 v-if="busy" :size="18" class="spin" />
@@ -93,7 +98,7 @@ function pickFromOutfit() {
 .clear-link:hover { text-decoration: underline; }
 .ru-grid { display: flex; flex-wrap: wrap; gap: 7px; padding: 3px; border-radius: 11px; transition: .15s; }
 .ru-grid.dragging { background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent-border); }
-.ru-thumb { width: 62px; height: 62px; border-radius: 9px; overflow: hidden; position: relative; border: 1px solid var(--line); background: var(--panel-soft); flex-shrink: 0; }
+.ru-thumb { width: 62px; height: 62px; border-radius: 9px; overflow: hidden; position: relative; border: 1px solid var(--line); background: var(--panel-soft); flex-shrink: 0; cursor: zoom-in; }
 .compact .ru-thumb { width: 100%; height: 104px; flex: 1; min-width: 90px; }
 .ru-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .ru-index { position: absolute; left: 4px; top: 4px; min-width: 17px; height: 17px; border-radius: 5px; background: rgba(15,14,12,.72); color: #fff; font-size: 10px; display: grid; place-items: center; padding: 0 4px; }

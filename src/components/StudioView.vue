@@ -275,21 +275,37 @@ function restoreHistory(item) {
   toast('已恢复提示词与参数', 'info')
 }
 
+const enhanceOrigin = reactive({ image: { raw: '', enhanced: '' }, video: { raw: '', enhanced: '' } })
+
 async function doEnhance(target = 'image') {
   const current = target === 'video' ? studio.videoPrompt : studio.prompt
   if (!current.trim()) { toast('请先输入提示词', 'info'); return }
+  const rec = target === 'video' ? enhanceOrigin.video : enhanceOrigin.image
+  // 若当前内容就是上次增强结果且未改动，则重新基于原文单次增强，避免把 AI 回复重复喂回 AI
+  const sourcePrompt = (rec.enhanced && current.trim() === rec.enhanced.trim() && rec.raw) ? rec.raw : current
   enhancing.value = true
   try {
     const key = enhanceModelKey.value
     const override = key === '__local__'
       ? { channelId: '__local__', model: '' }
       : { channelId: key.split('::')[0], model: key.split('::').slice(1).join('::') }
-    const res = await enhancePromptText(current, override)
+    const res = await enhancePromptText(sourcePrompt, override)
+    rec.raw = sourcePrompt
+    rec.enhanced = res.prompt
     if (target === 'video') studio.videoPrompt = res.prompt
     else studio.prompt = res.prompt
     toast(`提示词已增强 · ${res.source}`, 'success')
   } catch (e) { toast(String(e.message || e), 'error') }
   finally { enhancing.value = false }
+}
+
+function undoEnhance(target = 'image') {
+  const rec = target === 'video' ? enhanceOrigin.video : enhanceOrigin.image
+  if (!rec.raw) return
+  if (target === 'video') studio.videoPrompt = rec.raw
+  else studio.prompt = rec.raw
+  rec.enhanced = ''
+  toast('已还原增强前原文', 'info', 1300)
 }
 
 function doPlan() {
@@ -336,6 +352,11 @@ function removeCustomParam(idx) {
   studio.customParams.splice(idx, 1)
 }
 const activeCustomParamCount = computed(() => (studio.customParams || []).filter((r) => r && r.enabled !== false && String(r.key || '').trim()).length)
+const channelDefaultExtraRows = computed(() => {
+  const raw = imageChannel.value?.imageExtraParams
+  if (!Array.isArray(raw)) return []
+  return raw.filter((r) => r && r.enabled !== false && String(r.key || '').trim())
+})
 
 function itemOfSlot(slot) {
   return slot?.itemId ? state.history.find((h) => h.id === slot.itemId) : null
@@ -637,6 +658,9 @@ onMounted(() => {
                 <button class="tool-chip enhance-btn" :disabled="enhancing" @click="doEnhance('image')">
                   <Loader2 v-if="enhancing" :size="13" class="spin" /><Wand2 v-else :size="13" /> {{ enhancing ? '增强中…' : '智能增强' }}
                 </button>
+                <button v-if="enhanceOrigin.image.raw && enhanceOrigin.image.enhanced && studio.prompt === enhanceOrigin.image.enhanced" class="tool-chip" title="还原增强前原文" @click="undoEnhance('image')">
+                  <RotateCcw :size="12" /> 还原
+                </button>
               </div>
             </div>
           </div>
@@ -776,8 +800,12 @@ onMounted(() => {
 
             <div class="field-block">
               <div class="field-label">
-                <span>自定义参数 <em v-if="activeCustomParamCount" class="cp-count">{{ activeCustomParamCount }}</em></span>
-                <button type="button" class="cp-add-btn" title="添加请求 JSON 参数" @click="addCustomParam"><Plus :size="12" /> 添加</button>
+                <span>扩展参数 <em v-if="activeCustomParamCount + channelDefaultExtraRows.length" class="cp-count">{{ activeCustomParamCount + channelDefaultExtraRows.length }}</em></span>
+                <button type="button" class="cp-add-btn" title="添加单次请求 JSON 参数" @click="addCustomParam"><Plus :size="12" /> 添加</button>
+              </div>
+              <div v-if="channelDefaultExtraRows.length" class="cp-inherited">
+                <span>渠道默认：</span>
+                <code v-for="r in channelDefaultExtraRows" :key="r.id || r.key">{{ r.key }}={{ r.value }}</code>
               </div>
               <div v-if="studio.customParams?.length" class="cp-list">
                 <div v-for="(row, idx) in studio.customParams" :key="row.id || idx" class="cp-row" :class="{ off: row.enabled === false }">
@@ -881,6 +909,9 @@ onMounted(() => {
                 </select>
                 <button class="tool-chip enhance-btn" :disabled="enhancing" @click="doEnhance('video')">
                   <Loader2 v-if="enhancing" :size="13" class="spin" /><Wand2 v-else :size="13" /> {{ enhancing ? '增强中…' : '智能增强' }}
+                </button>
+                <button v-if="enhanceOrigin.video.raw && enhanceOrigin.video.enhanced && studio.videoPrompt === enhanceOrigin.video.enhanced" class="tool-chip" title="还原增强前原文" @click="undoEnhance('video')">
+                  <RotateCcw :size="12" /> 还原
                 </button>
               </div>
               <label class="switch-inline"><input v-model="studio.directorPlan" type="checkbox" /><span class="switch"></span> 提交前先规划</label>
@@ -1229,6 +1260,8 @@ onMounted(() => {
 .cp-del { width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; color: var(--muted-2); flex-shrink: 0; transition: .15s; }
 .cp-del:hover { background: var(--panel-hover); color: #d94126; }
 .cp-hint { font-size: 10px; color: var(--muted-2); line-height: 1.45; }
+.cp-inherited { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-bottom: 6px; font-size: 10.5px; color: var(--muted); }
+.cp-inherited code { font-family: var(--mono, monospace); font-size: 10px; background: var(--panel-soft); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; color: var(--ink-2); }
 .compare-toggle { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
 .compare-title { white-space: nowrap; flex-shrink: 0; }
 .compare-toggle small { font-weight: 400; font-size: 10.5px; color: var(--muted-2); margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
