@@ -4,6 +4,8 @@
  * 2. acquireComfyHost(urls, perHostLimit)：多 ComfyUI 地址负载均衡池，每个地址最多同时跑 perHostLimit 个（默认 1）。
  */
 
+import { proxied } from './api.js'
+
 const lanes = new Map() // key -> { active: number, queue: Array<() => void> }
 
 function getLane(key) {
@@ -176,6 +178,10 @@ export async function acquireComfyHost(comfyConfig, perHostLimit = 1, onWait = n
     })
   }
 
+  return comfyLease(chosen, workflow)
+}
+
+function comfyLease(chosen, workflow) {
   if (workflow) recentWorkflow.set(chosen, workflow)
   else recentWorkflow.delete(chosen)
   let released = false
@@ -188,8 +194,92 @@ export async function acquireComfyHost(comfyConfig, perHostLimit = 1, onWait = n
       if (cur === 0) comfyActive.delete(chosen)
       else comfyActive.set(chosen, cur)
       pumpComfyWaiters()
+      void pumpLiveComfyWaiters()
     },
   }
+}
+
+// 健康探测通过同源代理（保留 ComfyUI Basic Auth），短缓存并合并并发探测。
+const health = new Map()
+const HEALTHY_TTL = 5000
+const OFFLINE_TTL = 10000
+const HEALTH_CHECK_TIMEOUT = 4000
+
+export async function isComfyHostAlive(url) {
+  const previous = health.get(url)
+  if (previous?.pending) return previous.pending
+  if (previous && Date.now() < previous.expiresAt) return previous.alive
+  const check = (async () => {
+    let timer
+    let alive = false
+    try {
+      const result = await Promise.race([
+        proxied(`${url}/system_stats`, { method: 'GET', timeoutMs: HEALTH_CHECK_TIMEOUT }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), HEALTH_CHECK_TIMEOUT + 500) }),
+      ])
+      alive = Boolean(result?.ok && result.json?.system && typeof result.json.system === 'object' && Array.isArray(result.json.devices))
+    } catch { /* 断线、认证错误、非 JSON 代理错误页均不是在线实例 */ }
+    finally { clearTimeout(timer) }
+    health.set(url, { alive, expiresAt: Date.now() + (alive ? HEALTHY_TTL : OFFLINE_TTL) })
+    return alive
+  })()
+  health.set(url, { pending: check })
+  return check
+}
+
+// 正在等待的任务共享检查结果，按入队顺序挑可用实例；离线实例不占槽位。
+// 有任务排队时定时刷新，GPU1 恢复后不必等 GPU0 渲染完再加入调度。
+const liveComfyWaiters = []
+let livePumping = false
+let liveTimer = null
+async function pumpLiveComfyWaiters() {
+  if (livePumping || !liveComfyWaiters.length) return
+  clearTimeout(liveTimer)
+  liveTimer = null
+  livePumping = true
+  const batch = [...liveComfyWaiters]
+  try {
+    const urls = [...new Set(batch.flatMap(w => w.urls))]
+    const online = new Set((await Promise.all(urls.map(async url => [url, await isComfyHostAlive(url)])))
+      .filter(([, alive]) => alive).map(([url]) => url))
+    for (const w of batch) {
+      const available = w.urls.filter(url => online.has(url))
+      const index = liveComfyWaiters.indexOf(w)
+      if (index < 0) continue
+      if (!available.length) {
+        liveComfyWaiters.splice(index, 1)
+        w.reject(new Error(`没有在线的 ComfyUI 实例（${w.urls.map(shortHostLabel).join('、')}），请确认服务已启动或检查代理/鉴权`))
+        continue
+      }
+      const free = pickFreeComfy(available, w.max, w.workflow)
+      if (free) {
+        liveComfyWaiters.splice(index, 1)
+        comfyActive.set(free, (comfyActive.get(free) || 0) + 1)
+        w.resolve(comfyLease(free, w.workflow))
+      } else if (!w.waiting) {
+        w.waiting = true
+        // 进度通知不能阻止调度队列继续运行。
+        try { w.onWait?.(index + 1, available.length) } catch {}
+      }
+    }
+  } finally {
+    livePumping = false
+    if (liveComfyWaiters.length) {
+      // 新任务可能在本轮探测期间入队；下一轮重新包含它们。
+      const hasNew = liveComfyWaiters.some(w => !batch.includes(w))
+      liveTimer = setTimeout(() => { void pumpLiveComfyWaiters() }, hasNew ? 0 : HEALTHY_TTL)
+    }
+  }
+}
+
+/** 生图/视频正式入口：只对检测在线的实例申请槽位。 */
+export function acquireLiveComfyHost(comfyConfig, perHostLimit = 1, onWait = null, workflow = '') {
+  const urls = normalizeComfyUrls(comfyConfig)
+  const max = Math.max(1, Math.min(8, Math.floor(Number(perHostLimit ?? comfyConfig?.perHostConcurrent ?? 1) || 1)))
+  return new Promise((resolve, reject) => {
+    liveComfyWaiters.push({ urls, max, resolve, reject, workflow, onWait, waiting: false })
+    void pumpLiveComfyWaiters()
+  })
 }
 
 /** 获取当前并发池快照（用于调试或界面展示） */
@@ -197,6 +287,6 @@ export function getConcurrencySnapshot() {
   return {
     lanes: Object.fromEntries([...lanes.entries()].map(([k, v]) => [k, { active: v.active, waiting: v.queue.length }])),
     comfy: Object.fromEntries([...comfyActive.entries()].map(([k, v]) => [k, v])),
-    comfyWaiting: comfyWaiters.length,
+    comfyWaiting: comfyWaiters.length + liveComfyWaiters.length,
   }
 }

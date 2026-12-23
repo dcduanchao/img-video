@@ -14,7 +14,7 @@ import {
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
-import { acquireLane, acquireComfyHost, parseComfyEndpoints, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
+import { acquireLane, acquireLiveComfyHost, parseComfyEndpoints, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -147,11 +147,7 @@ function sanitizeSettings(raw) {
   }
   const comfyEnabledImgModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && !isComfyVideoWorkflow(w)).map((w) => w.name) : []
   const comfyEnabledVidModels = s.comfyui.enabled ? s.comfyui.workflows.filter((w) => w.enabled !== false && isComfyVideoWorkflow(w)).map((w) => w.name) : []
-  const comfyIds = rawComfyEps.length > 1 ? rawComfyEps.map((e) => e.id) : [COMFY_CHANNEL_ID]
-  if (rawComfyEps.length > 1) {
-    if (s.defaultImage?.channelId === COMFY_CHANNEL_ID) s.defaultImage.channelId = rawComfyEps[0].id
-    if (s.defaultVideo?.channelId === COMFY_CHANNEL_ID) s.defaultVideo.channelId = rawComfyEps[0].id
-  }
+  const comfyIds = [COMFY_CHANNEL_ID, ...(rawComfyEps.length > 1 ? rawComfyEps.map(e => e.id) : [])]
   const imageChannels = [
     ...s.channels.filter((c) => c.enabled !== false && c.models.length),
     ...(comfyEnabledImgModels.length ? comfyIds.map((id) => ({ id, models: comfyEnabledImgModels })) : []),
@@ -314,7 +310,8 @@ function buildComfyGroups(comfy, models) {
   if (eps.length <= 1) {
     return [{ id: COMFY_CHANNEL_ID, name: eps[0] ? `ComfyUI · ${eps[0].name}` : 'ComfyUI 本地', models }]
   }
-  return eps.map((ep) => ({ id: ep.id, name: `ComfyUI #${ep.index + 1} · ${ep.name}`, models }))
+  return [{ id: COMFY_CHANNEL_ID, name: `ComfyUI 自动 · 在线实例 (${eps.length}台已配置)`, models },
+    ...eps.map((ep) => ({ id: ep.id, name: `ComfyUI #${ep.index + 1} · ${ep.name}`, models }))]
 }
 
 export const imageGroups = computed(() => {
@@ -363,7 +360,8 @@ export function findChannel(id) {
     const c = state.settings.comfyui || defaultComfyui()
     const eps = parseComfyEndpoints(c)
     const idx = comfyEndpointIndexOf(id)
-    const pinned = idx >= 0 ? (eps[idx] || eps[0]) : null
+    const pinned = idx >= 0 ? eps[idx] : null
+    if (idx >= 0 && !pinned) return null
     return {
       id: pinned ? pinned.id : COMFY_CHANNEL_ID,
       name: pinned ? `ComfyUI #${pinned.index + 1} · ${pinned.name}` : (eps.length > 1 ? `ComfyUI 自动 (${eps.length}台)` : `ComfyUI · ${eps[0]?.name || '本地'}`),
@@ -802,7 +800,7 @@ export function createDramaEpisode(drama, title = '') {
     textModel: { ...(state.settings.promptEnhance || { channelId: '', model: '' }) },
     imageModel: { ...(state.settings.defaultImage || { channelId: '', model: '' }) },
     videoModel: isComfyChannelId(state.settings.defaultVideo?.channelId)
-      ? preferredDramaVideo(state.settings.comfyui?.workflows, state.settings.defaultVideo)
+      ? preferredDramaVideo(state.settings.comfyui?.workflows, { ...state.settings.defaultVideo, channelId: COMFY_CHANNEL_ID })
       : { ...(state.settings.defaultVideo || { channelId: '', model: '' }) },
     autoChainSameScene: true,
     shots: [],
@@ -1072,7 +1070,8 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       }
       const hasBatchMap = Boolean(wf.mapping?.batchSizePath || String(wf.jsonText || '').includes('{{batch_size}}'))
       const runOneComfy = async (n) => {
-        const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
+        onProgress?.('正在检测在线 ComfyUI 实例…')
+        const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
           onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
         }, model)
         try {
@@ -1259,7 +1258,8 @@ export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', c
       if (!wf) throw new Error(`未找到已启用的 ComfyUI 视频工作流「${model}」`)
       const poolCfg = channel.pinnedComfyUrl ? { ...comfy, apiUrl: channel.pinnedComfyUrl, apiUrls: [channel.pinnedComfyUrl] } : comfy
       const eps = parseComfyEndpoints(comfy)
-      const slot = await acquireComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
+      onProgress?.('正在检测在线 ComfyUI 实例…')
+      const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
         onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
       }, model)
       try {
