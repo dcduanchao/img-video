@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
-import { syncDramaAssetReferences } from './server/storyMemory.mjs'
+import { syncDramaAssetReferences, clearDramaAssets } from './server/storyMemory.mjs'
 import { applyDramaPatch } from './server/dramaPatch.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
 import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
@@ -1097,6 +1097,11 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/state/kv/') && req.method === 'PUT') {
       const key = decodeURIComponent(p.slice('/api/state/kv/'.length))
       return handleStateKvPut(req, res, key)
+    }
+    const clearAssetsRoute=p.match(/^\/api\/dramas\/([^/]+)\/assets\/clear$/)
+    if(clearAssetsRoute&&req.method==='POST'){
+      const result=clearDramaAssets(dbStore,decodeURIComponent(clearAssetsRoute[1]))
+      return sendJson(res,result.status,result)
     }
     if (p.startsWith('/api/state/collection/')) {
       const rest = p.slice('/api/state/collection/'.length)

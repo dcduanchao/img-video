@@ -19,7 +19,7 @@ import {
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, generationConcurrency, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
-  persistDramas, acceptExtractedAssets, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
+  persistDramas, acceptExtractedAssets, clearProjectAssets, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
 } from '../store.js'
 import {
   runTaskWithProgress, waitForTask, listBackgroundTasks, retryBackgroundTask, cancelBackgroundTask,
@@ -529,6 +529,9 @@ async function copyText(str, label = '已复制') {
 const assetFilter = ref('all')
 const extractingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'asset.extract'))
 const extracting = computed(()=>extractingState.value.running)
+const clearingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'asset.clear'))
+const clearing = computed(()=>clearingState.value.running)
+const assetEditingLocked = computed(()=>extracting.value||clearing.value)
 const extractingProgress = computed(()=>extractingState.value.progress)
 const extractingTaskId = computed(()=>extractingState.value.id)
 const batchAssetRunning = computed(()=>Boolean(assetBatch.value?.running))
@@ -545,9 +548,29 @@ const filteredAssets = computed(() => {
 
 const assetTypeLabel = (t) => ({ character: '角色', scene: '场景', prop: '道具' }[t] || '资产')
 
+async function doClearAssets(){
+  const drama=activeDrama.value
+  if(!drama?.assets?.length||assetEditingLocked.value)return
+  if(batchAssetRunning.value||drama.assets.some(a=>assetGroupBusy(a))||
+    drama.episodes.some(ep=>textTaskState(drama.id,ep.id,'scene.expand').running||
+      textTaskState(drama.id,ep.id,'storyboard.split').running||
+      getBatch(drama.id,ep.id,'keyframe')?.running||getBatch(drama.id,ep.id,'video')?.running||
+      ep.shots?.some(s=>working(s))))return toast('请先完成本项目正在进行的任务','info')
+  const count=drama.assets.length
+  if(!confirm(`清空「${drama.title}」全剧的 ${count} 项资产（包含角色、场景、道具、服装造型及参考图绑定）？清空后可自行重新提取。剧本、分镜、已生成视频和素材库文件不会删除；旧镜头可能需要重新绑定资产；清空不会取消已提交的远程任务。`))return
+  const job=clearingState.value
+  job.running=true
+  try{
+    const removed=await clearProjectAssets(drama)
+    if(activeDrama.value?.id===drama.id)assetFilter.value='all'
+    toast(`「${drama.title}」已清空 ${removed} 项资产，请按需重新提取`,'success')
+  }catch(err){toast(err.message||'清空资产失败','error')}
+  finally{finishTextTask(job)}
+}
+
 async function doExtractAssets() {
   const ep=activeEpisode.value,drama=activeDrama.value
-  if(!ep||!drama||extracting.value)return
+  if(!ep||!drama||assetEditingLocked.value)return
   if(batchAssetRunning.value||drama.assets.some(a=>assetGroupBusy(a)||a.pendingJob||a.looks?.some(l=>l.pendingJob)))return toast('请先完成资产生图或解除旧任务关联','info')
   const scripts=projectAssetScripts(drama)
   if(!scripts.length)return toast('请先录入剧本','info')
@@ -1848,17 +1871,21 @@ function sendExportToCanvas() {
                   <option v-for="s in extractSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
                 </select>
                 <button class="btn btn-sm" @click="openSkillInWorkshop(activeEpisode.extractSkillId)"><Edit3 :size="13" /> 编辑 Skill</button>
-                <button class="btn btn-dark btn-sm" :disabled="extracting" @click="doExtractAssets">
+                <button class="btn btn-sm danger" :disabled="assetEditingLocked || batchAssetRunning || !activeDrama.assets.length" @click="doClearAssets">
+                  <Loader2 v-if="clearing" :size="13" class="spin" /><Trash2 v-else :size="13" />
+                  {{ clearing ? '清空中…' : '清空资产' }}
+                </button>
+                <button class="btn btn-dark btn-sm" :disabled="assetEditingLocked" @click="doExtractAssets">
                   <Loader2 v-if="extracting" :size="13" class="spin" />
                   <Users v-else :size="13" />
                   {{ extracting ? (extractingProgress || '后台提取中…') : 'AI 重新提取全剧资产' }}
                 </button>
-                <button class="btn btn-sm" :disabled="extracting || batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
+                <button class="btn btn-sm" :disabled="assetEditingLocked || batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
                   <Loader2 v-if="batchAssetRunning" :size="13" class="spin" />
                   <ImageIcon v-else :size="13" />
                   {{ batchAssetRunning ? '并发生成中…' : '批量并发生定妆图' }}
                 </button>
-                <button class="btn btn-sm" :disabled="extracting" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
+                <button class="btn btn-sm" :disabled="assetEditingLocked" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
               </div>
             </div>
 
@@ -1872,7 +1899,7 @@ function sendExportToCanvas() {
                 <strong>还没有资产</strong>
                 <p>点击右上角「AI 重新提取全剧资产」从项目所有分集剧本中提取角色、场景和道具，并批量生成一致性定妆参考图。</p>
               </div>
-              <div v-else class="asset-grid" :inert="extracting">
+              <div v-else class="asset-grid" :inert="assetEditingLocked">
                 <article v-for="a in filteredAssets" :key="a.id" :data-batch-owner="a.id" class="asset-card">
                   <div class="ac-thumb" @click="srcOf(currentLook(a)) && openLightbox({ kind: 'image', src: srcOf(currentLook(a)), prompt: currentLook(a).imagePrompt })">
                     <img v-if="srcOf(currentLook(a))" :src="srcOf(currentLook(a))" :alt="a.name" />

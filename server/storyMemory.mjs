@@ -72,7 +72,7 @@ export function normalizeExtractedAssets(parsed, existingAssets = []) {
 
 /** 将提取的资产合并入规范化表 story_assets / story_asset_variants */
 export function syncAssetsToStoryTables(dbStore, projectId, extractedList, {replace=false}={}) {
-  if (!projectId || !Array.isArray(extractedList) || !extractedList.length) return { added: 0, updated: 0 }
+  if (!projectId || !Array.isArray(extractedList) || (!replace && !extractedList.length)) return { added: 0, updated: 0 }
   const existing = dbStore.listStoryAssets(projectId)
   const byKey = new Map()
   for (const a of existing) {
@@ -167,6 +167,22 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList, {repl
     }
   }
   return { added, updated }
+}
+
+/** Explicit clear operation: only the selected project's asset records and bindings. */
+export function clearDramaAssets(dbStore,dramaId) {
+  return dbStore.withTx(()=>{
+    const drama=dbStore.getDramaItem(dramaId)
+    if(!drama)return {status:404,error:'项目不存在'}
+    const active=dbStore.db.prepare("SELECT id FROM pipeline_tasks WHERE project_id=? AND status IN ('queued','running') LIMIT 1").get(dramaId)
+    if(active)return {status:409,error:'本项目有后台任务正在执行，请等待完成后再清空'}
+    const removed=drama.assets?.length||0
+    syncAssetsToStoryTables(dbStore,drama.novelProjectId||drama.id,[],{replace:true})
+    drama.assets=[]
+    drama.updatedAt=nowIso()
+    dbStore.upsertCollectionItem('dramas',drama)
+    return {status:200,assets:[],removed}
+  })
 }
 
 /** 写入单场剧本记忆（摘要、人物状态变化、未解伏笔） */

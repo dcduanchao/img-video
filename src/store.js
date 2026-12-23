@@ -644,6 +644,22 @@ export async function acceptExtractedAssets(projectId,assets){
   target.assets=assets
   save(LS.dramas,state.dramas)
 }
+export async function clearProjectAssets(drama){
+  if(!drama?.id)throw Error('项目不存在')
+  if(canSyncServer()){
+    if(!await persistDramas(true,drama))throw Error('项目尚未成功同步，请刷新后重试')
+    const r=await fetch('/api/dramas/'+encodeURIComponent(drama.id)+'/assets/clear',{method:'POST'})
+    handlePossible401(r)
+    const result=await r.json().catch(()=>({}))
+    if(!r.ok||!Array.isArray(result.assets))throw Error(result.error||'清空资产失败')
+    await acceptExtractedAssets(drama.id,result.assets)
+    return result.removed
+  }
+  const removed=drama.assets?.length||0
+  drama.assets=[]
+  await persistDramas(true,drama)
+  return removed
+}
 export function persistDramas(immediate = false, targetDrama = null) {
   if (hydrating) return Promise.resolve(true)
   const target=targetDrama||state.dramas.find(d=>d.id===state.activeDramaId)

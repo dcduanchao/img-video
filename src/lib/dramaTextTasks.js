@@ -4,7 +4,7 @@ import { reactive } from 'vue'
 // project is selected when an asynchronous callback finishes.
 const records=reactive(new Map())
 export function textTaskScope(projectId,episodeId,kind){
-  return JSON.stringify([projectId||'',kind==='asset.extract'?'':episodeId||'',kind])
+  return JSON.stringify([projectId||'',['asset.extract','asset.clear'].includes(kind)?'':episodeId||'',kind])
 }
 export function textTaskState(projectId,episodeId,kind){
   const key=textTaskScope(projectId,episodeId,kind)

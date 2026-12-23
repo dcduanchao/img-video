@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createDatabase } from '../server/db.mjs'
 import { createExtractAssetsHandler } from '../server/novel.mjs'
-import { syncDramaAssetReferences, syncAssetsToStoryTables } from '../server/storyMemory.mjs'
+import { syncDramaAssetReferences, syncAssetsToStoryTables, clearDramaAssets } from '../server/storyMemory.mjs'
 import { textTaskState,finishTextTask } from '../src/lib/dramaTextTasks.js'
 import { createTaskRunner } from '../server/taskRunner.mjs'
 const ctx={isCancelled:()=>false,updateProgress:()=>{}}
@@ -73,4 +73,29 @@ test('切换项目或分集不会共享或关闭其他任务的状态',()=>{
   assert.notEqual(textTaskState('A','A1','scene.expand'),textTaskState('A','A2','scene.expand'))
   assert.notEqual(textTaskState('A','A1','storyboard.split'),textTaskState('B','B1','storyboard.split'))
   finishTextTask(b)
+})
+
+test('显式清空只清当前项目的资产、变体和绑定，保留编号高水位、剧本与分镜',t=>{
+  const {db,a,b}=setup(t)
+  a.episodes[0].shots=[{id:'shot',videoUrl:'/storage/existing.mp4'}]
+  db.upsertCollectionItem('dramas',a)
+  const previous=db.listStoryAssets('A')
+  const task=db.createPipelineTask({projectId:'A',kind:'asset.extract',payload:{}})
+  assert.equal(clearDramaAssets(db,'A').status,409)
+  assert.deepEqual(db.getDramaItem('A').assets,a.assets)
+  db.updatePipelineTask(task.id,{status:'cancelled'})
+  const result=clearDramaAssets(db,'A')
+  assert.equal(result.status,200);assert.equal(result.removed,2)
+  assert.deepEqual(db.getDramaItem('A').assets,[])
+  assert.deepEqual(db.getDramaItem('A').episodes,a.episodes)
+  assert.deepEqual(db.getDramaItem('B').assets,b.assets)
+  assert.equal(db.listStoryAssets('A').length,0)
+  assert.equal(db.db.prepare('SELECT COUNT(*) n FROM story_asset_variants WHERE project_id=?').get('A').n,0)
+  assert.equal(db.listStoryAssets('B').length,1)
+  // A re-created character must not inherit the old code or reference images.
+  syncAssetsToStoryTables(db,'A',[{type:'character',name:'女主',variants:[{label:'红衣'}]}])
+  const next=db.listStoryAssets('A')[0]
+  assert.ok(!previous.some(x=>x.code===next.code))
+  assert.equal(next.refAssetId,'');assert.equal(next.variants[0].refAssetId,'')
+  assert.equal(clearDramaAssets(db,'missing').status,404)
 })
