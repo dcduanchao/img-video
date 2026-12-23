@@ -1,0 +1,199 @@
+/**
+ * 剧情记忆库与全剧资产圣经管理（server/storyMemory.mjs）
+ * - 持久化记录每场的摘要、人物状态变化、未解伏笔
+ * - 全剧资产（角色/场景/道具）去重归并并支持变体（variant）
+ * - 按场次剧本内容按需筛选相关资产，大幅降低拆镜/扩写输入 Token
+ */
+import crypto from 'node:crypto'
+
+const nowIso = () => new Date().toISOString()
+const makeId = (prefix) => `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+
+export function assetDescription(a) {
+  return [
+    a.subjectNo && `<Subject ${a.subjectNo}>`,
+    a.appearance || a.summary || a.basePrompt,
+    a.outfit && `服装：${a.outfit}`,
+    a.voice && `音色：${a.voice}`,
+    a.owner && `所属：${a.owner}`,
+  ].filter(Boolean).join('，')
+}
+
+/** 规范化模型提取的资产数组，自动分配不冲突的 subjectNo */
+export function normalizeExtractedAssets(parsed, existingAssets = []) {
+  const subjects = new Map(
+    existingAssets
+      .filter((a) => a.type === 'character' && Number(a.subjectNo) > 0)
+      .map((a) => [a.name, Number(a.subjectNo)]),
+  )
+  const used = new Set(subjects.values())
+
+  function allocSubject(name, requested) {
+    if (subjects.has(name)) return subjects.get(name)
+    let n = Number(requested)
+    if (!Number.isSafeInteger(n) || n < 1 || used.has(n)) {
+      n = 1
+      while (used.has(n)) n++
+    }
+    used.add(n)
+    subjects.set(name, n)
+    return n
+  }
+
+  const normalizeKind = (arr, type) => (Array.isArray(arr) ? arr : [])
+    .filter((x) => x && String(x.name || '').trim())
+    .map((x) => {
+      const name = String(x.name).trim()
+      return {
+        type,
+        name,
+        ...(type === 'character' ? {
+          subjectNo: allocSubject(name, x.subjectNo),
+          aliases: Array.isArray(x.aliases) ? x.aliases.map(String).filter(Boolean) : [],
+          outfit: String(x.outfit || '').trim(),
+          voice: String(x.voice || '').trim(),
+        } : {}),
+        ...(type === 'prop' ? { owner: String(x.owner || '').trim() } : {}),
+        summary: String(x.summary || '').trim(),
+        appearance: String(x.appearance || '').trim(),
+        imagePrompt: String(x.imagePrompt || x.appearance || name).trim(),
+        variants: Array.isArray(x.variants) ? x.variants : [],
+      }
+    })
+
+  return [
+    ...normalizeKind(parsed?.characters, 'character'),
+    ...normalizeKind(parsed?.scenes || parsed?.locations, 'scene'),
+    ...normalizeKind(parsed?.props, 'prop'),
+  ]
+}
+
+/** 将提取的资产合并入规范化表 story_assets / story_asset_variants */
+export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
+  if (!projectId || !Array.isArray(extractedList) || !extractedList.length) return { added: 0, updated: 0 }
+  const existing = dbStore.listStoryAssets(projectId)
+  const byKey = new Map()
+  for (const a of existing) {
+    byKey.set(`${a.kind}::${a.name.toLowerCase()}`, a)
+    for (const al of a.aliases || []) {
+      byKey.set(`${a.kind}::${String(al).toLowerCase()}`, a)
+    }
+  }
+  const counts = { character: 0, location: 0, prop: 0 }
+  for (const a of existing) counts[a.kind] = (counts[a.kind] || 0) + 1
+
+  let added = 0
+  let updated = 0
+  const now = nowIso()
+
+  for (const item of extractedList) {
+    const kind = item.type === 'scene' ? 'location' : (item.type === 'prop' ? 'prop' : 'character')
+    const key = `${kind}::${item.name.toLowerCase()}`
+    const hit = byKey.get(key)
+    let assetId = hit?.id || ''
+    let code = hit?.code || ''
+
+    if (hit) {
+      const mergedAliases = [...new Set([...(hit.aliases || []), ...(item.aliases || [])])]
+      const basePrompt = hit.basePrompt || item.imagePrompt || item.appearance || ''
+      const meta = { ...(hit.meta || {}), subjectNo: item.subjectNo || hit.meta?.subjectNo, outfit: item.outfit || hit.meta?.outfit, owner: item.owner || hit.meta?.owner }
+      dbStore.db.prepare(`
+        UPDATE story_assets
+        SET aliases_json = ?, base_prompt = ?, voice_id = COALESCE(NULLIF(voice_id, ''), ?), meta_json = ?, updated_at = ?
+        WHERE id = ?
+      `).run(JSON.stringify(mergedAliases), basePrompt, item.voice || '', JSON.stringify(meta), now, hit.id)
+      updated++
+    } else {
+      counts[kind] = (counts[kind] || 0) + 1
+      const prefix = kind === 'character' ? 'C' : (kind === 'location' ? 'L' : 'P')
+      code = `${prefix}${String(counts[kind]).padStart(3, '0')}`
+      assetId = makeId('sa')
+      const meta = { subjectNo: item.subjectNo, outfit: item.outfit, owner: item.owner, summary: item.summary }
+      dbStore.db.prepare(`
+        INSERT OR REPLACE INTO story_assets
+          (id, project_id, code, kind, name, aliases_json, base_prompt, ref_asset_id, ref_url, voice_id, meta_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
+      `).run(assetId, projectId, code, kind, item.name, JSON.stringify(item.aliases || []), item.imagePrompt || item.appearance || '', item.voice || '', JSON.stringify(meta), now)
+      byKey.set(key, { id: assetId, code, kind, name: item.name, aliases: item.aliases || [], basePrompt: item.imagePrompt || '', meta })
+      added++
+    }
+
+    // 写入可选变体（如不同服装 / 昼夜）
+    if (Array.isArray(item.variants) && item.variants.length && assetId && code) {
+      item.variants.forEach((v, idx) => {
+        const label = String(typeof v === 'string' ? v : (v?.label || v?.name || '')).trim()
+        if (!label) return
+        const vCode = `${code}_V${idx + 1}`
+        const delta = String(typeof v === 'string' ? v : (v?.promptDelta || v?.prompt || label)).trim()
+        dbStore.db.prepare(`
+          INSERT OR REPLACE INTO story_asset_variants
+            (id, project_id, asset_id, code, label, prompt_delta, ref_asset_id, ref_url, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, '', '', ?)
+        `).run(makeId('sav'), projectId, assetId, vCode, label, delta, now)
+      })
+    }
+  }
+  return { added, updated }
+}
+
+/** 写入单场剧本记忆（摘要、人物状态变化、未解伏笔） */
+export function recordSceneMemory(dbStore, {
+  projectId,
+  episodeNum = 1,
+  sceneNum = 1,
+  sceneCode = '',
+  title = '',
+  outline = '',
+  scriptText = '',
+  summary = '',
+  states = [],
+  foreshadows = [],
+} = {}) {
+  if (!projectId) return
+  const now = nowIso()
+  const code = sceneCode || `E${String(episodeNum).padStart(2, '0')}_S${String(sceneNum).padStart(2, '0')}`
+  const existing = dbStore.getStoryScene(projectId, episodeNum, sceneNum)
+  const sceneId = existing?.id || makeId('sc')
+
+  dbStore.db.prepare(`
+    INSERT INTO story_scenes
+      (id, project_id, episode_num, scene_num, scene_code, title, outline, script_text, summary, status, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'expanded', ?)
+    ON CONFLICT(project_id, episode_num, scene_num) DO UPDATE SET
+      title = COALESCE(NULLIF(excluded.title, ''), story_scenes.title),
+      outline = COALESCE(NULLIF(excluded.outline, ''), story_scenes.outline),
+      script_text = excluded.script_text,
+      summary = excluded.summary,
+      status = 'expanded',
+      updated_at = excluded.updated_at
+  `).run(sceneId, projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, code, title, outline, scriptText, summary, now)
+
+  const insState = dbStore.db.prepare(`
+    INSERT INTO story_states (id, project_id, episode_num, scene_num, entity_code, state_type, content, resolved, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `)
+  for (const st of Array.isArray(states) ? states : []) {
+    const content = String(typeof st === 'string' ? st : (st?.content || st?.state || '')).trim()
+    if (!content) continue
+    const entity = String(typeof st === 'object' ? (st.entityCode || st.entity || st.character || '') : '').trim()
+    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, entity, 'character_state', content, now)
+  }
+  for (const fs of Array.isArray(foreshadows) ? foreshadows : []) {
+    const content = String(typeof fs === 'string' ? fs : (fs?.content || fs?.title || '')).trim()
+    if (!content) continue
+    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, '', 'foreshadow', content, now)
+  }
+}
+
+/** 按当前分块剧本内容精确筛选出场资产，避免把全书 60+ 资产全塞进 Prompt */
+export function selectRelevantAssets(allAssets = [], chunkText = '') {
+  if (!Array.isArray(allAssets) || !allAssets.length) return []
+  if (allAssets.length <= 12 || !chunkText) return allAssets
+  const text = String(chunkText)
+  const matched = allAssets.filter((a) => {
+    if (a.name && text.includes(a.name)) return true
+    if (Array.isArray(a.aliases) && a.aliases.some((al) => al && text.includes(al))) return true
+    return false
+  })
+  return matched.length ? matched : allAssets.slice(0, 12)
+}

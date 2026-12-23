@@ -15,6 +15,8 @@ import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
 import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
+import { createSplitStoryboardHandler } from './server/storyboard.mjs'
+import { createAnalyzeNovelHandler, createExpandSceneHandler, createExtractAssetsHandler } from './server/novel.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.PORT || 8787)
@@ -91,6 +93,10 @@ if (fs.existsSync(SKILLS_BUILTIN_DIR)) {
 const dbStore = createDatabase(DB_PATH, STORAGE)
 const SESSION_SECRET = dbStore.getOrCreateSessionSecret()
 const taskRunner = createTaskRunner(dbStore, { concurrency: Number(process.env.TASK_CONCURRENCY || 2) })
+taskRunner.registerHandler('novel.analyze', createAnalyzeNovelHandler({ dbStore, skillsDir: SKILLS_DIR }))
+taskRunner.registerHandler('scene.expand', createExpandSceneHandler({ dbStore, skillsDir: SKILLS_DIR }))
+taskRunner.registerHandler('asset.extract', createExtractAssetsHandler({ dbStore, skillsDir: SKILLS_DIR }))
+taskRunner.registerHandler('storyboard.split', createSplitStoryboardHandler({ dbStore, skillsDir: SKILLS_DIR }))
 
 function resolveMediaBin(name, envKey) {
   const fromEnv = String(process.env[envKey] || '').trim()

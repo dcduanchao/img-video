@@ -13,8 +13,11 @@ import {
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
-  persistDramas, openSkillInWorkshop, formatElapsed,
+  persistDramas, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
 } from '../store.js'
+import {
+  runTaskWithProgress, waitForTask, listBackgroundTasks, retryBackgroundTask, cancelBackgroundTask,
+} from '../lib/taskClient.js'
 import { findSkill } from '../lib/dramaSkills.js'
 import {
   DRAMA_STYLE_PRESETS, MAX_ENDFRAME_CHAIN_DEPTH, countScriptParagraphs, parseMultimodalShots,
@@ -27,6 +30,69 @@ import {
 
 const showNewProject = ref(false)
 const newForm = ref({ title: '', styleId: 'cinematic', aspect: '9:16', maxShotSeconds: 10 })
+
+// 长篇整本小说导入（走后端 novel.analyze 后台任务）
+const showNovelImport = ref(false)
+const novelFileInput = ref(null)
+const novelForm = ref({ title: '', styleId: 'cinematic', aspect: '9:16', maxShotSeconds: 10, targetEpisodes: 0, rawText: '' })
+const novelAnalyzing = ref(false)
+const novelProgress = ref('')
+const novelTaskId = ref('')
+const novelModelChoice = ref({ channelId: '', model: '' })
+const resolvedNovelText = computed(() => resolveChoice(textGroups.value, novelModelChoice.value, state.settings.promptEnhance))
+
+async function onNovelFile(e) {
+  const file = e.target.files?.[0]; e.target.value = ''
+  if (!file) return
+  if (file.size > 12 * 1024 * 1024) { toast('小说文件不能超过 12MB', 'error'); return }
+  const text = await file.text()
+  novelForm.value.rawText = text.trim()
+  if (!novelForm.value.title.trim()) {
+    novelForm.value.title = file.name.replace(/\.(txt|md|text)$/i, '').trim()
+  }
+  toast(`已载入《${novelForm.value.title || file.name}》（${novelForm.value.rawText.length} 字）`, 'success', 1800)
+}
+
+async function submitNovelAnalyze() {
+  if (novelAnalyzing.value) return
+  if (!state.server.ok || !state.server.db) { toast('长篇小说分析需要服务端 SQLite 在线', 'error'); return }
+  const choice = resolvedNovelText.value
+  if (!choice?.channelId || !choice?.model) { toast('请先选择文本模型', 'error'); return }
+  if (!novelForm.value.rawText.trim()) { toast('请先上传或粘贴小说原文', 'info'); return }
+  const preset = DRAMA_STYLE_PRESETS.find((p) => p.id === novelForm.value.styleId) || DRAMA_STYLE_PRESETS[0]
+  novelAnalyzing.value = true
+  novelProgress.value = '正在提交后台分析任务…'
+  try {
+    const done = await runTaskWithProgress({
+      projectId: 'novel_import',
+      kind: 'novel.analyze',
+      payload: {
+        title: novelForm.value.title.trim() || `长篇短剧 ${state.dramas.length + 1}`,
+        rawText: novelForm.value.rawText,
+        channelId: choice.channelId,
+        model: choice.model,
+        styleId: preset.id,
+        stylePrompt: preset.prompt,
+        aspect: novelForm.value.aspect,
+        maxShotSeconds: novelForm.value.maxShotSeconds,
+        targetEpisodes: Number(novelForm.value.targetEpisodes) || 0,
+        createDrama: true,
+      },
+      onTaskCreated: (t) => { novelTaskId.value = t.id },
+      onProgress: (t) => { novelProgress.value = t.progressMsg || `分析中 (${t.progressCurrent}/${t.progressTotal})…` },
+    })
+    await syncCollectionsFromServer(true)
+    showNovelImport.value = false
+    novelForm.value.rawText = ''
+    toast(`全书分析完成：${done.result?.chapterCount || 0} 章 → 生成 ${done.result?.episodeCount || 0} 集短剧项目`, 'success', 3600)
+  } catch (err) {
+    if (!err?.cancelled) toast('小说分析失败：' + (err.message || err), 'error', 4500)
+  } finally {
+    novelAnalyzing.value = false
+    novelProgress.value = ''
+    novelTaskId.value = ''
+  }
+}
 
 function episodeOrderNum(ep, fallbackIdx = 0) {
   const t = String(ep?.title || '')
@@ -323,6 +389,8 @@ function onStylePresetChange(styleId) {
 /* ------------------------------ 02 AI 改写 ------------------------------ */
 
 const rewriting = ref(false)
+const rewritingProgress = ref('')
+const rewritingTaskId = ref('')
 async function doRewrite() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
@@ -335,24 +403,57 @@ async function doRewrite() {
   }
   const skill = findSkill(state.localSkills, ep.rewriteSkillId, 'rewrite')
   rewriting.value = true
+  rewritingProgress.value = '提交后台扩写任务…'
   try {
-    const out = await runDramaRewrite({
-      channel,
-      model: choice.model,
-      sourceText: ep.sourceText,
-      skillBody: skill?.body || '',
-      stylePrompt: drama.stylePrompt,
-      aspect: drama.aspect,
-      maxShotSeconds: drama.maxShotSeconds,
-    })
-    ep.rewrittenScript = out
-    ep.updatedAt = nowIso()
-    persistDramas()
-    toast(`AI 改写完成（使用技能：${skill?.name || '默认'}）`, 'success')
+    if (state.server.ok && state.server.db) {
+      persistDramas(true, drama)
+      const done = await runTaskWithProgress({
+        projectId: drama.id,
+        kind: 'scene.expand',
+        payload: {
+          dramaId: drama.id,
+          episodeId: ep.id,
+          projectId: drama.novelProjectId || drama.id,
+          episodeNum: episodeOrderNum(ep, 0),
+          episodeTitle: ep.title,
+          channelId: choice.channelId,
+          model: choice.model,
+          sourceText: ep.sourceText,
+          skillId: ep.rewriteSkillId || '',
+          skillBody: skill?.body || '',
+          stylePrompt: drama.stylePrompt,
+          aspect: drama.aspect,
+          maxShotSeconds: drama.maxShotSeconds,
+        },
+        onTaskCreated: (t) => { rewritingTaskId.value = t.id },
+        onProgress: (t) => { rewritingProgress.value = t.progressMsg || '后台扩写中…' },
+      })
+      if (done.result?.rewrittenScript) {
+        ep.rewrittenScript = done.result.rewrittenScript
+        ep.updatedAt = nowIso()
+      }
+      toast(`AI 改写完成（后台已落库 · ${skill?.name || '默认'}）`, 'success')
+    } else {
+      const out = await runDramaRewrite({
+        channel,
+        model: choice.model,
+        sourceText: ep.sourceText,
+        skillBody: skill?.body || '',
+        stylePrompt: drama.stylePrompt,
+        aspect: drama.aspect,
+        maxShotSeconds: drama.maxShotSeconds,
+      })
+      ep.rewrittenScript = out
+      ep.updatedAt = nowIso()
+      persistDramas()
+      toast(`AI 改写完成（使用技能：${skill?.name || '默认'}）`, 'success')
+    }
   } catch (err) {
-    toast('改写失败：' + (err.message || err), 'error', 4200)
+    if (!err?.cancelled) toast('改写失败：' + (err.message || err), 'error', 4200)
   } finally {
     rewriting.value = false
+    rewritingProgress.value = ''
+    rewritingTaskId.value = ''
   }
 }
 
@@ -364,6 +465,8 @@ async function copyText(str, label = '已复制') {
 
 const assetFilter = ref('all')
 const extracting = ref(false)
+const extractingProgress = ref('')
+const extractingTaskId = ref('')
 const batchAssetRunning = ref(false)
 const assetBusyMap = ref({})
 const assetUploadTarget = ref(null)
@@ -387,15 +490,40 @@ async function doExtractAssets() {
   if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
   const skill = findSkill(state.localSkills, ep.extractSkillId, 'extract')
   extracting.value = true
+  extractingProgress.value = '提交后台资产提取任务…'
   try {
-    const extracted = await runDramaExtractAssets({
-      channel,
-      model: choice.model,
-      scriptText: ep.rewrittenScript || ep.sourceText,
-      existingAssets: drama.assets || [],
-      skillBody: skill?.body || '',
-      stylePrompt: drama.stylePrompt,
-    })
+    let extracted = []
+    if (state.server.ok && state.server.db) {
+      persistDramas(true, drama)
+      const done = await runTaskWithProgress({
+        projectId: drama.id,
+        kind: 'asset.extract',
+        payload: {
+          dramaId: drama.id,
+          episodeId: ep.id,
+          projectId: drama.novelProjectId || drama.id,
+          channelId: choice.channelId,
+          model: choice.model,
+          scriptText: ep.rewrittenScript || ep.sourceText,
+          existingAssets: drama.assets || [],
+          skillId: ep.extractSkillId || '',
+          skillBody: skill?.body || '',
+          stylePrompt: drama.stylePrompt,
+        },
+        onTaskCreated: (t) => { extractingTaskId.value = t.id },
+        onProgress: (t) => { extractingProgress.value = t.progressMsg || '后台提取资产中…' },
+      })
+      extracted = Array.isArray(done.result?.extracted) ? done.result.extracted : []
+    } else {
+      extracted = await runDramaExtractAssets({
+        channel,
+        model: choice.model,
+        scriptText: ep.rewrittenScript || ep.sourceText,
+        existingAssets: drama.assets || [],
+        skillBody: skill?.body || '',
+        stylePrompt: drama.stylePrompt,
+      })
+    }
     let added = 0
     for (const item of extracted) {
       const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
@@ -414,12 +542,14 @@ async function doExtractAssets() {
         added++
       }
     }
-    persistDramas()
+    persistDramas(true, drama)
     toast(`提取完成：新增 ${added} 项资产（共 ${drama.assets.length} 项）`, 'success')
   } catch (err) {
-    toast('提取资产失败：' + (err.message || err), 'error', 4200)
+    if (!err?.cancelled) toast('提取资产失败：' + (err.message || err), 'error', 4200)
   } finally {
     extracting.value = false
+    extractingProgress.value = ''
+    extractingTaskId.value = ''
   }
 }
 
@@ -589,6 +719,8 @@ function pickOutfitForAsset(asset) {
 
 const breaking = ref(false)
 const breakingProgress = ref('')
+const breakingTaskId = ref('')
+const resumableBreakTask = ref(null) // 失败但已有已完成分块断点的拆镜任务
 const batchVideoRunning = ref(false)
 const stopBatchFlag = ref(false)
 const shotBusyMap = ref({})
@@ -653,6 +785,76 @@ function toggleAutoChain(e) {
   toast(ep.autoChainSameScene ? '已开启同场景自动尾帧接戏（切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
 }
 
+async function attachTaskIfActive(drama, ep) {
+  if (!state.server.ok || !state.server.db || !drama?.id || !ep?.id) return
+  resumableBreakTask.value = null
+  try {
+    const tasks = await listBackgroundTasks({ projectId: drama.id, limit: 20 })
+    const activeBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && (t.status === 'running' || t.status === 'queued'))
+    if (activeBreak && !breaking.value) {
+      breaking.value = true
+      breakingTaskId.value = activeBreak.id
+      breakingProgress.value = activeBreak.progressMsg || '后台拆镜进行中…'
+      waitForTask(activeBreak.id, { onProgress: (t) => { breakingProgress.value = t.progressMsg || '后台拆镜中…' } })
+        .then((done) => {
+          if (Array.isArray(done.result?.shots) && done.result.shots.length) {
+            ep.shots = done.result.shots
+            toast(`后台拆镜完成：共 ${ep.shots.length} 个分镜`, 'success')
+          }
+        })
+        .catch((err) => {
+          if (err?.task?.checkpoint?.completedChunks && Object.keys(err.task.checkpoint.completedChunks).length > 0) {
+            resumableBreakTask.value = err.task
+          }
+          if (!err?.cancelled) toast('后台拆镜失败：' + (err.message || err), 'error', 4200)
+        })
+        .finally(() => { breaking.value = false; breakingProgress.value = ''; breakingTaskId.value = '' })
+      return
+    }
+    const failedBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && t.status === 'failed' && Object.keys(t.checkpoint?.completedChunks || {}).length > 0)
+    if (failedBreak) resumableBreakTask.value = failedBreak
+  } catch {}
+}
+
+watch(activeEpisode, (ep) => {
+  if (ep && activeDrama.value) attachTaskIfActive(activeDrama.value, ep)
+}, { immediate: true })
+
+async function resumeFailedStoryboard() {
+  const t = resumableBreakTask.value
+  const ep = activeEpisode.value
+  if (!t || !ep || breaking.value) return
+  breaking.value = true
+  breakingTaskId.value = t.id
+  breakingProgress.value = '正在从断点继续拆镜…'
+  try {
+    await retryBackgroundTask(t.id)
+    const done = await waitForTask(t.id, { onProgress: (x) => { breakingProgress.value = x.progressMsg || '从断点续跑中…' } })
+    resumableBreakTask.value = null
+    if (Array.isArray(done.result?.shots) && done.result.shots.length) {
+      ep.shots = done.result.shots
+      toast(`断点续跑完成：共 ${ep.shots.length} 个分镜`, 'success')
+    }
+  } catch (err) {
+    if (err?.task) resumableBreakTask.value = err.task
+    if (!err?.cancelled) toast('断点续跑失败：' + (err.message || err), 'error', 4200)
+  } finally {
+    breaking.value = false
+    breakingProgress.value = ''
+    breakingTaskId.value = ''
+  }
+}
+
+async function cancelActiveBreakTask() {
+  if (!breakingTaskId.value) return
+  try {
+    await cancelBackgroundTask(breakingTaskId.value)
+    toast('已发送取消拆镜请求', 'info', 1600)
+  } catch (err) {
+    toast('取消失败：' + (err.message || err), 'error')
+  }
+}
+
 async function doBreakStoryboards() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
@@ -661,32 +863,68 @@ async function doBreakStoryboards() {
   const channel = findChannel(choice.channelId)
   if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
   const skill = findSkill(state.localSkills, ep.storyboardSkillId, 'storyboard')
+  if (!canEditTimeline(ep)) return
   breaking.value = true
-  breakingProgress.value = '准备拆镜…'
+  breakingProgress.value = '提交后台拆镜任务…'
+  resumableBreakTask.value = null
   try {
-    const list = await runDramaBreakStoryboards({
-      channel,
-      model: choice.model,
-      scriptText: ep.rewrittenScript || ep.sourceText,
-      assets: drama.assets || [],
-      maxShotSeconds: drama.maxShotSeconds || 10,
-      skillBody: skill?.body || '',
-      stylePrompt: drama.stylePrompt,
-      aspect: drama.aspect,
-      onProgress: text => { breakingProgress.value = text },
-    })
-    if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
-    if (!canEditTimeline(ep)) return
-    ep.shots = list.map(normalizeNewShot)
-    if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
-    applyAutoChainModes(ep)
-    persistDramas()
-    toast(`已拆解出 ${ep.shots.length} 个分镜`, 'success')
+    if (state.server.ok && state.server.db) {
+      persistDramas(true, drama)
+      const done = await runTaskWithProgress({
+        projectId: drama.id,
+        kind: 'storyboard.split',
+        payload: {
+          dramaId: drama.id,
+          episodeId: ep.id,
+          projectId: drama.novelProjectId || drama.id,
+          episodeNum: episodeOrderNum(ep, 0),
+          channelId: choice.channelId,
+          model: choice.model,
+          scriptText: ep.rewrittenScript || ep.sourceText,
+          assets: drama.assets || [],
+          maxShotSeconds: drama.maxShotSeconds || 10,
+          skillId: ep.storyboardSkillId || '',
+          skillBody: skill?.body || '',
+          stylePrompt: drama.stylePrompt,
+          aspect: drama.aspect,
+          autoChainSameScene: ep.autoChainSameScene !== false,
+        },
+        onTaskCreated: (t) => { breakingTaskId.value = t.id },
+        onProgress: (t) => { breakingProgress.value = t.progressMsg || `拆镜 ${t.progressCurrent}/${t.progressTotal} 块…` },
+      })
+      const list = Array.isArray(done.result?.shots) ? done.result.shots : []
+      if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
+      ep.shots = list
+      if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+      toast(`后台拆镜完成：共 ${ep.shots.length} 个分镜（已逐块落库 SQLite）`, 'success')
+    } else {
+      const list = await runDramaBreakStoryboards({
+        channel,
+        model: choice.model,
+        scriptText: ep.rewrittenScript || ep.sourceText,
+        assets: drama.assets || [],
+        maxShotSeconds: drama.maxShotSeconds || 10,
+        skillBody: skill?.body || '',
+        stylePrompt: drama.stylePrompt,
+        aspect: drama.aspect,
+        onProgress: text => { breakingProgress.value = text },
+      })
+      if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
+      ep.shots = list.map(normalizeNewShot)
+      if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+      applyAutoChainModes(ep)
+      persistDramas(true, drama)
+      toast(`已拆解出 ${ep.shots.length} 个分镜`, 'success')
+    }
   } catch (err) {
-    toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
+    if (err?.task?.checkpoint?.completedChunks && Object.keys(err.task.checkpoint.completedChunks).length > 0) {
+      resumableBreakTask.value = err.task
+    }
+    if (!err?.cancelled) toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
   } finally {
     breaking.value = false
     breakingProgress.value = ''
+    breakingTaskId.value = ''
   }
 }
 
@@ -1239,7 +1477,60 @@ function sendExportToCanvas() {
         </div>
         <div class="dp-head-actions">
           <button class="btn btn-sm" @click="openSkillInWorkshop('')"><Wand2 :size="14" /> 管理短剧 Skills ({{ state.localSkills.length }})</button>
-          <button class="btn btn-dark btn-sm" @click="showNewProject = !showNewProject"><Plus :size="14" /> 新建短剧项目</button>
+          <button class="btn btn-sm" @click="showNovelImport = !showNovelImport; showNewProject = false"><FileText :size="14" /> 导入整本小说</button>
+          <button class="btn btn-dark btn-sm" @click="showNewProject = !showNewProject; showNovelImport = false"><Plus :size="14" /> 新建短剧项目</button>
+        </div>
+      </div>
+
+      <!-- 整本小说后台分析 & 自动分集卡片（novel.analyze） -->
+      <div v-if="showNovelImport" class="dp-create-card">
+        <div class="dp-form-grid">
+          <label>
+            <span>书名 / 剧名</span>
+            <input v-model="novelForm.title" class="input" placeholder="例如：簪上雪（留空取文件名）" />
+          </label>
+          <label>
+            <span>视觉画风</span>
+            <select v-model="novelForm.styleId" class="input">
+              <option v-for="p in DRAMA_STYLE_PRESETS" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </label>
+          <label>
+            <span>画幅比例</span>
+            <select v-model="novelForm.aspect" class="input">
+              <option value="9:16">9:16 竖屏短剧</option>
+              <option value="16:9">16:9 横屏电影</option>
+              <option value="1:1">1:1 方形</option>
+            </select>
+          </label>
+          <label>
+            <span>目标集数（0 自动）</span>
+            <input v-model.number="novelForm.targetEpisodes" type="number" min="0" max="120" class="input" />
+          </label>
+        </div>
+        <div style="margin-top: 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+          <button class="btn btn-sm" @click="novelFileInput?.click()"><Upload :size="13" /> 上传整本 txt / md</button>
+          <input ref="novelFileInput" type="file" accept=".txt,.md,.text" hidden @change="onNovelFile" />
+          <div style="min-width: 220px">
+            <ModelPicker :groups="textGroups" :model-value="resolvedNovelText" placeholder="选择分析用文本模型" compact @update:model-value="v => novelModelChoice = v" />
+          </div>
+          <span class="ep-info">当前已载入 {{ novelForm.rawText.length }} 字（后台分章 Map-Reduce 分析，关页面不中断）</span>
+        </div>
+        <textarea
+          v-model="novelForm.rawText"
+          class="textarea"
+          rows="4"
+          style="margin-top: 10px; width: 100%"
+          placeholder="可直接粘贴长篇小说原文，或点击上方「上传整本 txt / md」…"
+        ></textarea>
+        <div class="dp-create-foot">
+          <span v-if="novelProgress" class="ep-info" style="margin-right: auto">{{ novelProgress }}</span>
+          <button class="btn btn-sm" :disabled="novelAnalyzing" @click="showNovelImport = false">取消</button>
+          <button class="btn btn-dark btn-sm" :disabled="novelAnalyzing || !novelForm.rawText.trim()" @click="submitNovelAnalyze">
+            <Loader2 v-if="novelAnalyzing" :size="14" class="spin" />
+            <Sparkles v-else :size="14" />
+            {{ novelAnalyzing ? '后台分析中…' : '后台分析并自动分集' }}
+          </button>
         </div>
       </div>
 
@@ -1467,7 +1758,7 @@ function sendExportToCanvas() {
                 <button class="btn btn-dark btn-sm" :disabled="rewriting" @click="doRewrite">
                   <Loader2 v-if="rewriting" :size="13" class="spin" />
                   <Sparkles v-else :size="13" />
-                  {{ rewriting ? '改写中…' : 'AI 改写' }}
+                  {{ rewriting ? (rewritingProgress || '后台改写中…') : 'AI 改写' }}
                 </button>
                 <button class="btn btn-sm" :disabled="!activeEpisode.rewrittenScript" @click="copyText(activeEpisode.rewrittenScript, '已复制改写剧本')">
                   <Copy :size="13" /> 复制
@@ -1508,7 +1799,7 @@ function sendExportToCanvas() {
                 <button class="btn btn-dark btn-sm" :disabled="extracting" @click="doExtractAssets">
                   <Loader2 v-if="extracting" :size="13" class="spin" />
                   <Users v-else :size="13" />
-                  {{ extracting ? '提取中…' : 'AI 提取资产' }}
+                  {{ extracting ? (extractingProgress || '后台提取中…') : 'AI 提取资产' }}
                 </button>
                 <button class="btn btn-sm" :disabled="batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
                   <Loader2 v-if="batchAssetRunning" :size="13" class="spin" />
@@ -1606,7 +1897,13 @@ function sendExportToCanvas() {
                 <button class="btn btn-dark btn-sm" :disabled="breaking" @click="doBreakStoryboards">
                   <Loader2 v-if="breaking" :size="13" class="spin" />
                   <Scissors v-else :size="13" />
-                  {{ breaking ? (breakingProgress || '拆镜中…') : 'AI 拆解分镜' }}
+                  {{ breaking ? (breakingProgress || '后台拆镜中…') : 'AI 拆解分镜' }}
+                </button>
+                <button v-if="breaking && breakingTaskId" class="btn btn-sm danger" title="取消当前后台拆镜任务（已完成分块会保留在断点中）" @click="cancelActiveBreakTask">
+                  <Square :size="12" /> 取消
+                </button>
+                <button v-else-if="resumableBreakTask" class="btn btn-sm" style="border-color: rgba(24,160,88,.45); color: #19824a" title="从上次已落库的分块继续，不重做已完成块" @click="resumeFailedStoryboard">
+                  <RefreshCw :size="12" /> 从断点继续 ({{ Object.keys(resumableBreakTask.checkpoint?.completedChunks || {}).length }}/{{ resumableBreakTask.progressTotal || '?' }} 块)
                 </button>
                 <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
                 <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">

@@ -1,0 +1,357 @@
+/**
+ * 服务端分块拆镜引擎（storyboard.split）
+ * - 按场次 / Token 预算自动切块
+ * - 每块拆完立刻持久化 checkpoint 到 SQLite，失败/重启/重试从已完成分块继续，不重做已完成块
+ * - 按分块文本按需注入出场资产，大幅降低输入 Token
+ * - 截断/JSON 不完整时自动二分缩小批次重试
+ * - 完成后写入 story_shots 规范表，并同步回写对应 dramas 剧集
+ */
+import crypto from 'node:crypto'
+import { computeTokenBudget, estimateTokens } from './context.mjs'
+import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb } from './llm.mjs'
+import { assetDescription, selectRelevantAssets } from './storyMemory.mjs'
+
+const nowIso = () => new Date().toISOString()
+
+export function splitStoryboardScript(scriptText, { maxChars = 2400, maxScenes = 2 } = {}) {
+  const text = String(scriptText || '').trim()
+  if (!text) return []
+  const sceneRe = /^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场(?:\s|[:：、.．]|$)|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+(?:\s|[:：、.．]|$)|(?:Scene|SCENE)\s+\d+\b|\d+[-－]\d+\s|(?:INT|EXT)\.\s)/i
+  const scenes = []
+  let buffer = ''
+  let seenScene = false
+  for (const line of text.split('\n')) {
+    if (sceneRe.test(line)) {
+      if (seenScene && buffer.trim()) { scenes.push(buffer); buffer = '' }
+      seenScene = true
+    }
+    buffer += (buffer ? '\n' : '') + line
+  }
+  if (buffer.trim()) scenes.push(buffer)
+
+  const units = []
+  for (const part of scenes) {
+    let remaining = part
+    while (remaining.length > maxChars) {
+      const candidate = remaining.slice(0, maxChars)
+      const cut = Math.max(
+        candidate.lastIndexOf('\n'),
+        candidate.lastIndexOf('。'),
+        candidate.lastIndexOf('！'),
+        candidate.lastIndexOf('？'),
+        candidate.lastIndexOf('；'),
+      )
+      let end = cut >= maxChars / 3 ? cut + 1 : maxChars
+      if (/[\uD800-\uDBFF]/.test(remaining[end - 1])) end--
+      units.push({ text: remaining.slice(0, end), full: true })
+      remaining = remaining.slice(end)
+    }
+    if (remaining.trim()) units.push({ text: remaining, full: part.length > maxChars })
+  }
+
+  const chunks = []
+  let current = []
+  let length = 0
+  for (const unit of units) {
+    if (current.length && (unit.full || current.length >= maxScenes || length + unit.text.length + 1 > maxChars)) {
+      chunks.push(current.join('\n'))
+      current = []
+      length = 0
+    }
+    current.push(unit.text)
+    length += unit.text.length + 1
+    if (unit.full) {
+      chunks.push(current.join('\n'))
+      current = []
+      length = 0
+    }
+  }
+  if (current.length) chunks.push(current.join('\n'))
+  return chunks
+}
+
+function normalizeShot(s, i, maxShotSeconds) {
+  const rawDur = Number(s?.duration) || 5
+  const duration = Math.max(2, Math.min(rawDur, Number(maxShotSeconds) || 10))
+  return {
+    id: `shot_${Date.now()}_${i}_${crypto.randomBytes(2).toString('hex')}`,
+    clipId: s?.clipId,
+    clipDuration: s?.clipDuration,
+    startAt: s?.startAt,
+    referenceImages: Array.isArray(s?.referenceImages) ? s.referenceImages : [],
+    transition: String(s?.transition || '').trim(),
+    title: String(s?.title || `镜头 ${i + 1}`).trim(),
+    sceneName: String(s?.sceneName || s?.scene || '').trim(),
+    characters: Array.isArray(s?.characters) ? s.characters.map(String) : [],
+    props: Array.isArray(s?.props) ? s.props.map(String) : [],
+    duration,
+    shotSize: String(s?.shotSize || '中景').trim(),
+    cameraMove: String(s?.cameraMove || '平稳运镜').trim(),
+    blocking: String(s?.blocking || '').trim(),
+    dialogue: String(s?.dialogue || '').trim(),
+    description: String(s?.description || '').trim(),
+    keyframePrompt: String(s?.keyframePrompt || s?.description || '').trim(),
+    videoPrompt: String(s?.videoPrompt || s?.description || '').trim(),
+    driveMode: 'reference',
+    keyframeAssetId: '',
+    keyframeSrc: '',
+    videoUrl: '',
+    lastFrameUrl: '',
+    chainDepth: 0,
+    includeExport: true,
+    status: 'idle',
+    error: '',
+    progressText: '',
+  }
+}
+
+export function normalizeStoryboardPayload(parsed, maxShotSeconds = 10) {
+  const arr = Array.isArray(parsed?.shots)
+    ? parsed.shots
+    : (Array.isArray(parsed) ? parsed : [])
+  if (!arr.length) return []
+  return arr.map((s, i) => normalizeShot(s, i, maxShotSeconds))
+}
+
+function applyAutoChain(shots, enabled = true) {
+  if (!Array.isArray(shots)) return shots
+  for (let i = 0; i < shots.length; i++) {
+    const s = shots[i]
+    if (i === 0 || !enabled) {
+      if (s.driveMode === 'prev_frame') s.driveMode = 'reference'
+      continue
+    }
+    const prev = shots[i - 1]
+    const sameScene = Boolean(prev?.sceneName?.trim() && prev.sceneName.trim() === s?.sceneName?.trim() && (!s.transition || s.transition === 'CONTINUE'))
+    if (sameScene) {
+      if (!s.keyframeAssetId && !s.keyframeSrc) s.driveMode = 'prev_frame'
+    } else if (s.driveMode === 'prev_frame') {
+      s.driveMode = 'reference'
+    }
+  }
+  return shots
+}
+
+/** 创建 storyboard.split 后台任务处理器 */
+export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
+  return async function splitStoryboard(task, ctx) {
+    const p = task.payload || {}
+    const channel = resolveChannelConfig(dbStore, p.channelId)
+    const model = String(p.model || '').trim()
+    if (!model) throw new Error('未指定文本模型')
+
+    const scriptText = String(p.scriptText || '').trim()
+    if (!scriptText) throw new Error('剧本内容为空，无法拆镜')
+
+    const maxShotSeconds = Math.max(3, Number(p.maxShotSeconds) || 10)
+    const aspect = String(p.aspect || '9:16')
+    const stylePrompt = String(p.stylePrompt || '')
+    const allAssets = Array.isArray(p.assets) ? p.assets : []
+    const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'storyboard')
+
+    // 使用 context.mjs 动态预算计算块大小与单次最大输出
+    const budget = computeTokenBudget({
+      contextWindow: p.contextWindow || 32768,
+      maxOutputTokens: p.maxOutputTokens || 16384,
+      reasoningReserve: p.reasoningReserve || 2048,
+    })
+    const maxChunkChars = Math.max(900, Math.min(2600, Math.floor(budget.availableInput * 0.38)))
+
+    // 复用断点中的分块列表，确保重启/重试后索引严格一致
+    const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
+    const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
+      ? prevCp.chunks
+      : splitStoryboardScript(scriptText, { maxChars: maxChunkChars, maxScenes: 2 })
+    if (!chunks.length) throw new Error('未切分出有效剧本内容')
+
+    const completedChunks = { ...(prevCp.completedChunks || {}) }
+    const countDone = () => Object.keys(completedChunks).length
+    const countShots = () => Object.values(completedChunks).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0)
+
+    const contexts = chunks.map((_, i) => (i === 0
+      ? ''
+      : `\n上一块剧本结尾（仅用于衔接人物位置、道具状态与剧情进度，禁止重复生成其中内容）：\n${chunks[i - 1].slice(-600)}`))
+
+    const saveCheckpoint = (msg) => {
+      ctx.updateProgress({
+        current: countDone(),
+        total: chunks.length,
+        msg,
+        checkpoint: { chunks, completedChunks },
+      })
+    }
+
+    saveCheckpoint(countDone() > 0
+      ? `从断点恢复：已完成 ${countDone()}/${chunks.length} 块（${countShots()} 镜）…`
+      : `开始拆镜：共 ${chunks.length} 块（每批目标 ${budget.shotsPerBatch} 镜）`)
+
+    function buildSystemForChunk(chunkText) {
+      const relevant = selectRelevantAssets(allAssets, chunkText)
+      const assetList = relevant.length
+        ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}：${assetDescription(a)}`).join('\n')
+        : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
+      return [
+        skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
+        `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长上限：${maxShotSeconds} 秒（超过必须拆成连续镜头）\n- 单次建议产出：${budget.shotsPerBatch} 镜以内（保证完整输出不截断）`,
+        stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
+        `\n# 本块相关资产（共 ${relevant.length}/${allAssets.length} 项，请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
+      ].filter(Boolean).join('\n')
+    }
+
+    async function processChunk(chunk, label, previousContext, depth = 0) {
+      let lastErr
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (ctx.isCancelled()) return []
+        const system = buildSystemForChunk(chunk)
+        const userContent = `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}`
+        const inputEst = estimateTokens(system) + estimateTokens(userContent)
+        if (inputEst > budget.availableInput && depth < 4 && chunk.length >= 400) {
+          const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
+          if (smaller.length > 1) {
+            const sub = []
+            for (let j = 0; j < smaller.length; j++) {
+              const subCtx = j === 0 ? previousContext : `\n上一小块结尾（仅衔接）：\n${smaller[j - 1].slice(-500)}`
+              sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, depth + 1))
+            }
+            return sub
+          }
+        }
+        try {
+          const raw = await serverChatCompletion(channel, model, [
+            { role: 'system', content: system },
+            { role: 'user', content: userContent },
+          ], {
+            temperature: 0.4,
+            maxTokens: budget.maxOutputTokens,
+            requireComplete: true,
+          })
+          const parsed = parseLlmJson(raw, { strict: true })
+          const normalized = normalizeStoryboardPayload(parsed, maxShotSeconds)
+          if (!normalized.length || normalized.some((s) => !s.videoPrompt && !s.description)) {
+            throw new Error('当前块未返回有效分镜')
+          }
+          return normalized
+        } catch (err) {
+          lastErr = err
+          if (err.code === 'OUTPUT_LIMIT' || /截断|JSON|输出|context.*length|token.*limit/i.test(err.message || '')) {
+            if (depth < 4 && chunk.length >= 320) {
+              const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
+              if (smaller.length > 1) {
+                const sub = []
+                for (let j = 0; j < smaller.length; j++) {
+                  const subCtx = j === 0 ? previousContext : `\n上一小块结尾（仅衔接）：\n${smaller[j - 1].slice(-500)}`
+                  sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, depth + 1))
+                }
+                return sub
+              }
+            }
+          }
+          if (attempt < 3) {
+            const rateLimited = err.status === 429 || /429|rate.?limit|too many/i.test(err.message || '')
+            await new Promise((r) => setTimeout(r, (rateLimited ? 2500 : 400) * attempt))
+          }
+        }
+      }
+      throw new Error(`第 ${label} 块拆镜失败：${lastErr?.message || lastErr}`)
+    }
+
+    // 并发池执行未完成块（默认 3 路，已完成块直接跳过）
+    const pendingIndices = []
+    for (let i = 0; i < chunks.length; i++) {
+      if (!Array.isArray(completedChunks[String(i)])) pendingIndices.push(i)
+    }
+
+    const pool = Math.max(1, Math.min(Number(p.concurrency) || 3, 4, pendingIndices.length || 1))
+    let cursor = 0
+    let failure = null
+
+    async function worker() {
+      while (!failure && !ctx.isCancelled() && cursor < pendingIndices.length) {
+        const idx = pendingIndices[cursor++]
+        saveCheckpoint(`拆镜 ${countDone()}/${chunks.length} 块 · 已得 ${countShots()} 镜 · 正在拆第 ${idx + 1} 块`)
+        try {
+          const shots = await processChunk(chunks[idx], String(idx + 1), contexts[idx])
+          if (ctx.isCancelled()) return
+          completedChunks[String(idx)] = shots
+          saveCheckpoint(`拆镜 ${countDone()}/${chunks.length} 块 · 已得 ${countShots()} 镜（第 ${idx + 1} 块已落库）`)
+        } catch (err) {
+          failure = failure || err
+        }
+      }
+    }
+
+    await Promise.all(Array.from({ length: pool }, worker))
+    if (ctx.isCancelled()) return { cancelled: true, completedChunks: countDone(), totalChunks: chunks.length }
+    if (failure) throw failure
+
+    // 按块序合并并重排 clipId / 镜号
+    const merged = []
+    let nextClipId = 1
+    for (let i = 0; i < chunks.length; i++) {
+      const list = completedChunks[String(i)] || []
+      const clipMap = new Map()
+      for (const s of list) {
+        const copy = { ...s }
+        if (copy.clipId != null) {
+          const key = String(copy.clipId)
+          if (!clipMap.has(key)) clipMap.set(key, nextClipId++)
+          copy.clipId = clipMap.get(key)
+        }
+        merged.push(copy)
+      }
+    }
+    applyAutoChain(merged, p.autoChainSameScene !== false)
+
+    // 1. 逐镜落库 story_shots 规范表
+    const projectId = String(p.projectId || p.dramaId || '')
+    const epNum = Number(p.episodeNum) || 1
+    if (projectId) {
+      dbStore.withTx(() => {
+        dbStore.db.prepare('DELETE FROM story_shots WHERE project_id = ? AND episode_num = ?').run(projectId, epNum)
+        const ins = dbStore.db.prepare(`
+          INSERT INTO story_shots
+            (id, project_id, scene_id, episode_num, scene_num, shot_index, shot_code,
+             location_variant_id, character_variant_ids, prop_ids, duration, camera, action, dialogue,
+             prompt, keyframe_url, video_url, last_frame_url, status, data_json, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'draft', ?, ?)
+        `)
+        const now = nowIso()
+        merged.forEach((s, idx) => {
+          const shotCode = `E${String(epNum).padStart(2, '0')}_${String(idx + 1).padStart(3, '0')}`
+          ins.run(
+            s.id, projectId, String(p.sceneId || ''), epNum, 1, idx + 1, shotCode,
+            s.sceneName || '', JSON.stringify(s.characters || []), JSON.stringify(s.props || []),
+            s.duration || 5, `${s.shotSize || ''} ${s.cameraMove || ''}`.trim(), s.description || '',
+            s.dialogue || '', s.videoPrompt || '', JSON.stringify(s), now,
+          )
+        })
+      })
+    }
+
+    // 2. 同步回写 dramas 集合中对应剧集的 shots（即使浏览器关闭也直接落盘）
+    if (p.dramaId && p.episodeId) {
+      updateDramaInDb(dbStore, p.dramaId, (drama) => {
+        const ep = (drama.episodes || []).find((e) => e.id === p.episodeId)
+        if (!ep) return
+        ep.shots = merged
+        if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
+        ep.updatedAt = nowIso()
+      })
+    }
+
+    ctx.updateProgress({
+      current: chunks.length,
+      total: chunks.length,
+      msg: `拆镜完成：共 ${chunks.length} 块 · ${merged.length} 镜`,
+      checkpoint: { chunks, completedChunks, done: true },
+    })
+
+    return {
+      dramaId: p.dramaId || '',
+      episodeId: p.episodeId || '',
+      shotCount: merged.length,
+      chunkCount: chunks.length,
+      shots: merged,
+    }
+  }
+}
