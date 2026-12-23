@@ -236,6 +236,13 @@ export function createDatabase(dbPath, storageDir) {
     );
     CREATE INDEX IF NOT EXISTS idx_pipeline_tasks_status ON pipeline_tasks(status, priority DESC, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_pipeline_tasks_proj ON pipeline_tasks(project_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS pipeline_task_chunks (
+      task_id TEXT NOT NULL,
+      section TEXT NOT NULL,
+      chunk_key TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      PRIMARY KEY(task_id, section, chunk_key)
+    );
   `)
 
   function withTx(fn) {
@@ -339,6 +346,8 @@ export function createDatabase(dbPath, storageDir) {
       return count
     })
   }
+
+  function getDramaItem(id) {return safeJsonParse(db.prepare('SELECT data FROM dramas WHERE id=?').get(id)?.data,null)}
 
   function upsertCollectionItem(name, item) {
     if (!ALLOWED_COLLECTIONS.has(name)) throw new Error(`不支持的集合：${name}`)
@@ -525,6 +534,48 @@ export function createDatabase(dbPath, storageDir) {
 
   /* ------------------------------ 长篇流水线 & 后台任务 DAO ------------------------------ */
 
+  const chunkSections = new Set(['chapters','chunks','analyzed','parts','volumeSummaries','episodesByVolume','extractedByChunk','completedChunks','memoryByChunk'])
+  const checkpointCache = new Map()
+
+  function hydrateCheckpoint(id, raw) {
+    const cp = safeJsonParse(raw, {})
+    const sections = cp._sections
+    if (!sections) return cp // 兼容旧版未分表的断点
+    delete cp._sections
+    for (const [section, type] of Object.entries(sections)) cp[section] = type === 'array' ? [] : {}
+    for (const row of db.prepare('SELECT section, chunk_key, data_json FROM pipeline_task_chunks WHERE task_id=?').all(id)) {
+      if (cp[row.section]) cp[row.section][row.chunk_key] = safeJsonParse(row.data_json, null)
+    }
+    return cp
+  }
+
+  function writeCheckpoint(id, cp) {
+    const previous = checkpointCache.get(id) || new Map()
+    const next = new Map()
+    const meta = { _sections: {} }
+    const upsert = db.prepare(`INSERT INTO pipeline_task_chunks(task_id,section,chunk_key,data_json) VALUES(?,?,?,?)
+      ON CONFLICT(task_id,section,chunk_key) DO UPDATE SET data_json=excluded.data_json`)
+    const remove = db.prepare('DELETE FROM pipeline_task_chunks WHERE task_id=? AND section=? AND chunk_key=?')
+    for (const [section, value] of Object.entries(cp || {})) {
+      if (!chunkSections.has(section) || !value || typeof value !== 'object') { meta[section] = value; continue }
+      meta._sections[section] = Array.isArray(value) ? 'array' : 'object'
+      for (const [key, item] of Object.entries(value)) {
+        const composite = section + ':' + key
+        // 同一批次对象引用不变；仅新增或替换的块序列化写库。
+        const prior = previous.get(composite)
+        if (!prior || prior.item !== item) {
+          const json = JSON.stringify(item)
+          if (!prior || prior.json !== json) upsert.run(id, section, key, json)
+          next.set(composite, { item, json, section, key })
+        } else next.set(composite, prior)
+      }
+    }
+    // 进程重启时没有内存缓存；依据数据库真实 key 清理被删除的旧分块。
+    const oldKeys = checkpointCache.has(id) ? previous.values() : db.prepare('SELECT section,chunk_key AS key FROM pipeline_task_chunks WHERE task_id=?').all(id)
+    for (const entry of oldKeys) if (!next.has(entry.section + ':' + entry.key)) remove.run(id, entry.section, entry.key)
+    return { meta: JSON.stringify(meta), next }
+  }
+
   function rowToTask(r) {
     if (!r) return null
     return {
@@ -534,7 +585,7 @@ export function createDatabase(dbPath, storageDir) {
       status: r.status,
       priority: r.priority,
       payload: safeJsonParse(r.payload_json, {}),
-      checkpoint: safeJsonParse(r.checkpoint_json, {}),
+      checkpoint: hydrateCheckpoint(r.id, r.checkpoint_json),
       result: safeJsonParse(r.result_json, null),
       progressCurrent: r.progress_current,
       progressTotal: r.progress_total,
@@ -559,68 +610,85 @@ export function createDatabase(dbPath, storageDir) {
         created_at, started_at, finished_at, updated_at
       ) VALUES (?, ?, ?, 'queued', ?, ?, '{}', 'null', 0, 0, '已加入后台队列', '', 0, ?, ?, '', '', ?)
     `).run(taskId, String(projectId || ''), String(kind), Number(priority) || 0, JSON.stringify(payload ?? {}), Math.max(1, Number(maxAttempts) || 3), now, now)
-    return getPipelineTask(taskId)
+    return getPipelineTaskSummary(taskId)
   }
 
   function getPipelineTask(id) {
     return rowToTask(db.prepare('SELECT * FROM pipeline_tasks WHERE id = ?').get(String(id || '')))
   }
 
+  // 列表及 SSE 不携带原文、完整断点或结果，只保留 UI 需要的元数据。
+  const summaryColumns = `id, project_id, kind, status, priority, progress_current, progress_total,
+    progress_msg, error, attempts, max_attempts, created_at, started_at, finished_at, updated_at,
+    json_extract(payload_json,'$.episodeId') AS episode_id,
+    json_extract(payload_json,'$.dramaId') AS drama_id,
+    json_extract(payload_json,'$.channelId') AS channel_id,
+    json_extract(payload_json,'$.title') AS title,
+    COALESCE((SELECT COUNT(*) FROM pipeline_task_chunks c WHERE c.task_id=pipeline_tasks.id AND c.section='completedChunks'),0)
+      + CASE WHEN json_extract(checkpoint_json,'$._sections') IS NULL
+        THEN (SELECT COUNT(*) FROM json_each(checkpoint_json,'$.completedChunks')) ELSE 0 END AS chunk_count`
+
+  function summaryRow(r) {
+    if (!r) return null
+    return {
+      id:r.id, projectId:r.project_id, kind:r.kind, status:r.status, priority:r.priority,
+      payload:{ episodeId:r.episode_id, dramaId:r.drama_id, channelId:r.channel_id, title:r.title },
+      checkpoint:{ completedChunks:r.chunk_count ? { saved:true } : {}, completedChunkCount:r.chunk_count },
+      progressCurrent:r.progress_current, progressTotal:r.progress_total, progressMsg:r.progress_msg,
+      error:r.error, attempts:r.attempts, maxAttempts:r.max_attempts, createdAt:r.created_at,
+      startedAt:r.started_at, finishedAt:r.finished_at, updatedAt:r.updated_at,
+    }
+  }
+  function getPipelineTaskSummary(id, { result = false } = {}) {
+    const summary = summaryRow(db.prepare(`SELECT ${summaryColumns} FROM pipeline_tasks WHERE id=?`).get(id))
+    if (summary && result && summary.status === 'done') summary.result = safeJsonParse(db.prepare('SELECT result_json FROM pipeline_tasks WHERE id=?').get(id)?.result_json, null)
+    return summary
+  }
+  function findActivePipelineTask(projectId, kind, episodeId = '') {
+    const row = db.prepare(`SELECT id FROM pipeline_tasks WHERE project_id=? AND kind=?
+      AND status IN ('queued','running') AND COALESCE(json_extract(payload_json,'$.episodeId'),'')=? ORDER BY created_at DESC LIMIT 1`)
+      .get(projectId, kind, episodeId)
+    return row ? getPipelineTaskSummary(row.id) : null
+  }
+
   function listPipelineTasks({ projectId = '', status = '', limit = 50 } = {}) {
-    const clauses = []
-    const params = []
+    const clauses = [], params = []
     if (projectId) { clauses.push('project_id = ?'); params.push(String(projectId)) }
     if (status) { clauses.push('status = ?'); params.push(String(status)) }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
     const cap = Math.max(1, Math.min(200, Number(limit) || 50))
-    const rows = db.prepare(`SELECT * FROM pipeline_tasks ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cap)
-    return rows.map(rowToTask)
+    return db.prepare(`SELECT ${summaryColumns} FROM pipeline_tasks ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cap).map(summaryRow)
   }
 
   function updatePipelineTask(id, patch = {}) {
-    const cur = getPipelineTask(id)
-    if (!cur) return null
-    const now = nowIso()
-    const next = {
-      status: patch.status ?? cur.status,
-      checkpoint: patch.checkpoint !== undefined ? patch.checkpoint : cur.checkpoint,
-      result: patch.result !== undefined ? patch.result : cur.result,
-      progressCurrent: patch.progressCurrent !== undefined ? Number(patch.progressCurrent) || 0 : cur.progressCurrent,
-      progressTotal: patch.progressTotal !== undefined ? Number(patch.progressTotal) || 0 : cur.progressTotal,
-      progressMsg: patch.progressMsg !== undefined ? String(patch.progressMsg) : cur.progressMsg,
-      error: patch.error !== undefined ? String(patch.error) : cur.error,
-      attempts: patch.attempts !== undefined ? Number(patch.attempts) || 0 : cur.attempts,
-      startedAt: patch.startedAt !== undefined ? String(patch.startedAt) : cur.startedAt,
-      finishedAt: patch.finishedAt !== undefined ? String(patch.finishedAt) : cur.finishedAt,
-    }
-    db.prepare(`
-      UPDATE pipeline_tasks
-      SET status = ?, checkpoint_json = ?, result_json = ?, progress_current = ?, progress_total = ?,
-          progress_msg = ?, error = ?, attempts = ?, started_at = ?, finished_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      next.status,
-      JSON.stringify(next.checkpoint ?? {}),
-      JSON.stringify(next.result ?? null),
-      next.progressCurrent,
-      next.progressTotal,
-      next.progressMsg,
-      next.error,
-      next.attempts,
-      next.startedAt,
-      next.finishedAt,
-      now,
-      cur.id,
-    )
-    return getPipelineTask(cur.id)
+    if (!db.prepare('SELECT 1 FROM pipeline_tasks WHERE id=?').get(id)) return null
+    const fields = { status:'status', result:'result_json', progressCurrent:'progress_current', progressTotal:'progress_total',
+      progressMsg:'progress_msg', error:'error', attempts:'attempts', startedAt:'started_at', finishedAt:'finished_at' }
+    let checkpoint
+    withTx(() => {
+      const sets = ['updated_at=?'], args = [nowIso()]
+      if (patch.checkpoint !== undefined) {
+        checkpoint = writeCheckpoint(id, patch.checkpoint)
+        sets.push('checkpoint_json=?'); args.push(checkpoint.meta)
+      }
+      for (const [key, col] of Object.entries(fields)) {
+        if (patch[key] === undefined) continue
+        sets.push(col + '=?')
+        args.push(key === 'result' ? JSON.stringify(patch[key] ?? null) : patch[key])
+      }
+      db.prepare(`UPDATE pipeline_tasks SET ${sets.join(',')} WHERE id=?`).run(...args,id)
+    })
+    if (checkpoint) checkpointCache.set(id, checkpoint.next)
+    if (['done','failed','cancelled'].includes(patch.status)) checkpointCache.delete(id)
+    return getPipelineTaskSummary(id)
   }
 
   function claimNextQueuedTask() {
     return withTx(() => {
       const row = db.prepare(`
-        SELECT * FROM pipeline_tasks
-        WHERE status = 'queued'
-        ORDER BY priority DESC, created_at ASC
+        SELECT q.* FROM pipeline_tasks q
+        WHERE q.status = 'queued' AND (q.project_id='' OR NOT EXISTS(SELECT 1 FROM pipeline_tasks r WHERE r.status='running' AND r.project_id=q.project_id))
+        ORDER BY q.priority DESC, q.created_at ASC
         LIMIT 1
       `).get()
       if (!row) return null
@@ -752,22 +820,21 @@ export function createDatabase(dbPath, storageDir) {
     }
   }
 
-  function listStoryStates(projectId, { upToEpisode = 999999, unresolvedOnly = false } = {}) {
+  function getPreviousStoryScene(projectId, episodeNum, sceneNum) {
+    const row = db.prepare(`SELECT episode_num, scene_num FROM story_scenes WHERE project_id = ?
+      AND (episode_num < ? OR (episode_num = ? AND scene_num < ?))
+      ORDER BY episode_num DESC, scene_num DESC LIMIT 1`).get(projectId, episodeNum, episodeNum, sceneNum)
+    return row ? getStoryScene(projectId, row.episode_num, row.scene_num) : null
+  }
+
+  function listStoryStates(projectId, { upToEpisode = 999999, beforeEpisode, beforeScene = 1, unresolvedOnly = false } = {}) {
     const extra = unresolvedOnly ? ' AND resolved = 0' : ''
-    return db.prepare(`
-      SELECT * FROM story_states
-      WHERE project_id = ? AND episode_num <= ?${extra}
-      ORDER BY episode_num ASC, scene_num ASC, created_at ASC
-    `).all(String(projectId || ''), Number(upToEpisode) || 999999).map((r) => ({
-      id: r.id,
-      projectId: r.project_id,
-      episodeNum: r.episode_num,
-      sceneNum: r.scene_num,
-      entityCode: r.entity_code,
-      stateType: r.state_type,
-      content: r.content,
-      resolved: Boolean(r.resolved),
-      createdAt: r.created_at,
+    const condition = beforeEpisode == null ? 'episode_num <= ?' : '(episode_num < ? OR (episode_num = ? AND scene_num < ?))'
+    const args = beforeEpisode == null ? [Number(upToEpisode) || 999999] : [Number(beforeEpisode), Number(beforeEpisode), Number(beforeScene)]
+    return db.prepare(`SELECT * FROM story_states WHERE project_id = ? AND ${condition}${extra}
+      ORDER BY episode_num ASC, scene_num ASC, created_at ASC`).all(String(projectId || ''), ...args).map((r) => ({
+      id: r.id, projectId: r.project_id, episodeNum: r.episode_num, sceneNum: r.scene_num,
+      entityCode: r.entity_code, stateType: r.state_type, content: r.content, resolved: Boolean(r.resolved), createdAt: r.created_at,
     }))
   }
 
@@ -782,6 +849,7 @@ export function createDatabase(dbPath, storageDir) {
     listCollection,
     replaceCollection,
     upsertCollectionItem,
+    getDramaItem,
     deleteCollectionItem,
     clearCollection,
     putAssetRecord,
@@ -795,6 +863,8 @@ export function createDatabase(dbPath, storageDir) {
     // Phase 1: 规范化长篇表 & 持久化后台任务
     createPipelineTask,
     getPipelineTask,
+    getPipelineTaskSummary,
+    findActivePipelineTask,
     listPipelineTasks,
     updatePipelineTask,
     claimNextQueuedTask,
@@ -803,6 +873,7 @@ export function createDatabase(dbPath, storageDir) {
     upsertNovelProject,
     listStoryAssets,
     getStoryScene,
+    getPreviousStoryScene,
     listStoryStates,
     close: () => db.close(),
   }

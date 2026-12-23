@@ -27,9 +27,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     } finally { busy.delete(owner.id) }
   }
   function route(owner, fallback, inputs) {
-    const manual = inputs.video ? owner.videoModel : owner.imageModel
-    return manual?.model && manual.channelId ? fallback :
-      routeWorkflow(state.settings.comfyui, project.value, inputs) || fallback
+    return routeWorkflow(state.settings.comfyui, project.value, inputs) || fallback
   }
   function checkpoint(owner, field, choice, depth = 0) {
     if (owner.pendingJob) throw new Error('已有未完成任务，请恢复或解除关联')
@@ -132,7 +130,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
         : prepareShotVideoPayload({ shot: owner, assets: drama.assets })
       if (payload.missing.length) throw new Error('缺少参考图 ' + payload.missing.join('、'))
       const refs = payload.references
-      const choice = route(owner, owner.imageModel?.model ? owner.imageModel : defaultImage.value, { count: refs.length })
+      const choice = route(owner, defaultImage.value, { count: refs.length })
       const onSubmitted = checkpoint(owner, field, choice)
       const prompt = sheet ? await assetPrompt(owner, true) : owner.endPrompt?.trim()
       if (!prompt) throw new Error('请先填写或编译目标尾帧提示词')

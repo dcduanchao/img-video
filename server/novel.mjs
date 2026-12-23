@@ -7,8 +7,8 @@
  */
 import crypto from 'node:crypto'
 import { computeTokenBudget, trimToTokenBudget, estimateTokens, assembleSceneContext } from './context.mjs'
-import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb } from './llm.mjs'
-import { assetDescription, normalizeExtractedAssets, syncAssetsToStoryTables, recordSceneMemory } from './storyMemory.mjs'
+import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget } from './llm.mjs'
+import { assetDescription, normalizeExtractedAssets, syncAssetsToStoryTables, recordSceneMemory, selectRelevantAssets, syncDramaAssetReferences } from './storyMemory.mjs'
 
 const nowIso = () => new Date().toISOString()
 const makeId = (prefix) => `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
@@ -61,10 +61,51 @@ export function splitNovelIntoChapters(rawText, { maxChapterChars = 2800 } = {})
 
 /* ============================== 1. novel.analyze ============================== */
 
+export function splitExpandedScenes(text) {
+  const result=[];let title='',lines=[]
+  const heading=/^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场(?:\s|[:：、.．]|$)|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+(?:\s|[:：、.．]|$)|(?:Scene|SCENE)\s+\d+|(?:INT|EXT)\.\s)/
+  for(const line of String(text||'').split('\n')){
+    if(heading.test(line)&&lines.join('\n').trim()){result.push({title,scriptText:lines.join('\n').trim()});lines=[]}
+    if(heading.test(line))title=line.trim()
+    lines.push(line)
+  }
+  if(lines.join('\n').trim())result.push({title,scriptText:lines.join('\n').trim()})
+  return result
+}
+
+export function allocateEpisodeSources(chapters, count) {
+  const target = Math.max(1, Math.min(120, Math.floor(Number(count) || 1)))
+  if (!chapters.length) return []
+  // When episodes outnumber chapters, partition the longest chapter further; do not repeat its full source.
+  const units = chapters.map(ch => ({ chapterIndex: ch.index, title: ch.title, text: ch.text }))
+  while (units.length < target) {
+    const best = units.reduce((b, x, i) => x.text.length > units[b].text.length ? i : b, 0)
+    const unit = units[best]
+    if (unit.text.length < 2) throw new Error('原文内容过少，无法划分指定集数')
+    let mid = Math.floor(unit.text.length / 2)
+    const cut = Math.max(unit.text.lastIndexOf('。', mid), unit.text.lastIndexOf('\n', mid))
+    if (cut > mid / 2) mid = cut + 1
+    if (/[\uD800-\uDBFF]/.test(unit.text[mid-1])) mid--
+    if (mid < 1) mid = Math.floor(unit.text.length / 2)
+    units.splice(best, 1, { ...unit, text:unit.text.slice(0,mid) }, { ...unit, text:unit.text.slice(mid) })
+  }
+  return Array.from({length:target}, (_, i) => {
+    const start = Math.floor(i * units.length / target), end = Math.floor((i+1)*units.length / target)
+    const parts = units.slice(start,end)
+    return { episodeNum:i+1, chapterIndexes:[...new Set(parts.map(x=>x.chapterIndex))],
+      sourceText:parts.map(x=>`【${x.title}】\n${x.text}`).join('\n\n'), parts }
+  })
+}
+
+function fitAllEntries(items, maxTokens, format = x => x) {
+  const each = Math.max(1, Math.floor(maxTokens / Math.max(1,items.length)) - 2)
+  return items.map(x=>trimToTokenBudget(format(x),each)).join('\n')
+}
+
 export function createAnalyzeNovelHandler({ dbStore }) {
   return async function analyzeNovel(task, ctx) {
     const p = task.payload || {}
-    const channel = resolveChannelConfig(dbStore, p.channelId)
+    const channel = {...resolveChannelConfig(dbStore,p.channelId),signal:ctx.signal}
     const model = String(p.model || '').trim()
     if (!model) throw new Error('未指定文本模型')
 
@@ -81,9 +122,10 @@ export function createAnalyzeNovelHandler({ dbStore }) {
 
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
     const projectId = String(prevCp.projectId || p.projectId || makeId('np'))
+    const analysisBudget=getModelBudget(channel,model,{maxOutputTokens:4096})
     const chapters = Array.isArray(prevCp.chapters) && prevCp.chapters.length
       ? prevCp.chapters
-      : splitNovelIntoChapters(rawText, { maxChapterChars: 2800 })
+      : splitNovelIntoChapters(rawText, { maxChapterChars:Math.max(250,Math.min(2800,Math.floor((analysisBudget.availableInput-650)*0.45))) })
     if (!chapters.length) throw new Error('未切分出有效章节')
 
     dbStore.upsertNovelProject({ id: projectId, title, styleId, stylePrompt, aspect, maxShotSeconds })
@@ -103,7 +145,7 @@ export function createAnalyzeNovelHandler({ dbStore }) {
 
     const analyzed = { ...(prevCp.analyzed || {}) }
     const volumeSummaries = { ...(prevCp.volumeSummaries || {}) }
-    const episodesByVolume = { ...(prevCp.episodesByVolume || {}) }
+    const episodesByVolume = prevCp.planningVersion === 2 ? {...(prevCp.episodesByVolume || {})} : {}
     let worldBible = prevCp.worldBible || null
 
     const CHAPTERS_PER_VOLUME = Math.max(4, Math.min(20, Number(p.chaptersPerVolume) || 12))
@@ -118,7 +160,11 @@ export function createAnalyzeNovelHandler({ dbStore }) {
     }
 
     // 总步骤 = 逐章分析 + 逐卷汇总 + 1次全书世界观 + 逐卷分集规划
-    const totalSteps = chapters.length + volumes.length + 1 + volumes.length
+    const totalTargetEps = targetEpisodes > 0 ? targetEpisodes : Math.max(1, Math.min(80, Math.ceil(chapters.length / 1.5)))
+    const episodeSources = allocateEpisodeSources(chapters,totalTargetEps)
+    const planningBatches = []
+    for (let i=0;i<episodeSources.length;i+=4) planningBatches.push(episodeSources.slice(i,i+4))
+    const totalSteps = chapters.length + volumes.length + 1 + planningBatches.length
     const doneSteps = () => (
       Object.keys(analyzed).length
       + Object.keys(volumeSummaries).length
@@ -129,14 +175,12 @@ export function createAnalyzeNovelHandler({ dbStore }) {
       current: doneSteps(),
       total: totalSteps,
       msg,
-      checkpoint: { projectId, chapters, analyzed, volumeSummaries, worldBible, episodesByVolume },
+      checkpoint: { projectId, chapters, analyzed, volumeSummaries, worldBible, episodesByVolume, planningVersion:2 },
     })
 
     // Map 阶段：逐章提取事件、人物、地点、伏笔（每章写 checkpoint）
-    for (let i = 0; i < chapters.length; i++) {
-      if (ctx.isCancelled()) return { cancelled: true, projectId }
-      const ch = chapters[i]
-      if (analyzed[String(ch.index)]) continue
+    async function analyzeChapter(ch) {
+      if (ctx.isCancelled() || analyzed[String(ch.index)]) return
       saveCp(`分析第 ${ch.index}/${chapters.length} 章：${ch.title}`)
 
       const raw = await serverChatCompletion(channel, model, [
@@ -145,9 +189,10 @@ export function createAnalyzeNovelHandler({ dbStore }) {
           content: '你是专业小说改编策划。请分析当前章节并严格输出 JSON：{ "summary": "120字内剧情摘要", "events": ["关键事件"], "characters": [{"name":"姓名","aliases":["别名"],"state":"本章状态"}], "locations": ["地点名"], "props": ["关键道具"], "foreshadows": ["伏笔"] }。',
         },
         { role: 'user', content: `【${ch.title}】\n\n${ch.text}` },
-      ], { temperature: 0.3, maxTokens: 4096 })
+      ], { temperature: 0.3, maxTokens: 4096, requireComplete:true })
 
-      const parsed = parseLlmJson(raw)
+      const parsed = parseLlmJson(raw, { strict:true })
+      if (!String(parsed?.summary || '').trim()) throw new Error('章节摘要未返回有效内容')
       analyzed[String(ch.index)] = {
         index: ch.index,
         title: ch.title,
@@ -180,10 +225,20 @@ export function createAnalyzeNovelHandler({ dbStore }) {
       saveCp(`已完成 ${Object.keys(analyzed).length}/${chapters.length} 章分析`)
     }
 
+    let chapterCursor=0, chapterFailure=null
+    const pool=Math.min(3,Math.max(1,Number(channel.maxConcurrent)||2),chapters.length)
+    await Promise.all(Array.from({length:pool},async()=>{
+      while(!chapterFailure && !ctx.isCancelled() && chapterCursor<chapters.length) {
+        const ch=chapters[chapterCursor++]
+        try { await analyzeChapter(ch) } catch(err) { chapterFailure ||= err }
+      }
+    }))
+    if (chapterFailure) throw chapterFailure
+
     if (ctx.isCancelled()) return { cancelled: true, projectId }
 
     // Reduce 阶段 1：按卷递归汇总（每卷 12 章），确保超长小说绝不丢弃后半部剧情
-    const budget = computeTokenBudget({ contextWindow: 32768, maxOutputTokens: 8192, reasoningReserve: 1024 })
+    const budget = getModelBudget(channel,model,{maxOutputTokens:8192,reasoningReserve:1024})
     for (const vol of volumes) {
       if (ctx.isCancelled()) return { cancelled: true, projectId }
       if (volumeSummaries[String(vol.volumeNum)]) continue
@@ -198,8 +253,8 @@ export function createAnalyzeNovelHandler({ dbStore }) {
           role: 'system',
           content: '你是小说总编剧。请将本卷各章摘要汇总为紧凑的卷级大纲，严格输出 JSON：{ "title": "本卷标题", "summary": "250字内本卷主线剧情", "majorEvents": ["核心转折事件"], "characterArcs": ["主要人物关系与状态变化"], "unresolvedForeshadows": ["本卷遗留伏笔"] }。',
         },
-        { role: 'user', content: `书名：《${title}》第 ${vol.volumeNum} 卷（第 ${vol.chapterRange[0]}~${vol.chapterRange[1]} 章）：\n\n${trimToTokenBudget(volDigest, Math.floor(budget.availableInput * 0.72))}` },
-      ], { temperature: 0.3, maxTokens: 4096 })
+        { role: 'user', content: `书名：《${title}》第 ${vol.volumeNum} 卷（第 ${vol.chapterRange[0]}~${vol.chapterRange[1]} 章）：\n\n${fitAllEntries(volDigest.split('\n'), Math.floor(budget.availableInput * 0.72))}` },
+      ], { temperature: 0.3, maxTokens: 4096, requireComplete:true })
 
       const vp = parseLlmJson(vRaw)
       volumeSummaries[String(vol.volumeNum)] = {
@@ -222,100 +277,72 @@ export function createAnalyzeNovelHandler({ dbStore }) {
     // Reduce 阶段 2：基于全部卷摘要生成全书世界观（超多卷时再压缩一次，绝不直接截断后半本书）
     if (!worldBible) {
       saveCp('基于全书卷级摘要生成世界观与人物关系…')
-      let volLines = volumeOutline.map((v) => `第${v.volumeNum}卷《${v.title}》（第${v.chapterRange[0]}~${v.chapterRange[1]}章）：${v.summary} | 关键事件：${v.majorEvents.join('；')} | 人物变化：${v.characterArcs.join('；')}`)
-      let fullVolText = volLines.join('\n')
-      if (estimateTokens(fullVolText) > Math.floor(budget.availableInput * 0.7)) {
-        // 极端超长书（例如 50+ 卷）：先每卷压缩到 90 字再汇总，确保覆盖从第 1 卷到终卷
-        fullVolText = volumeOutline.map((v) => `第${v.volumeNum}卷（${v.chapterRange[0]}~${v.chapterRange[1]}章）：${v.summary.slice(0, 90)}`).join('\n')
+      let volLines = volumeOutline.map(v => `第${v.volumeNum}卷《${v.title}》（第${v.chapterRange[0]}~${v.chapterRange[1]}章）：${v.summary} | 关键事件：${v.majorEvents.join('；')} | 人物变化：${v.characterArcs.join('；')}`)
+      const maxDigest = Math.floor(budget.availableInput * 0.7)
+      while (estimateTokens(volLines.join('\n')) > maxDigest && volLines.length > 8) {
+        const reduced=[]
+        for(let i=0;i<volLines.length;i+=8) {
+          if(ctx.isCancelled()) return {cancelled:true,projectId}
+          const batch=volLines.slice(i,i+8)
+          const summary=await serverChatCompletion(channel,model,[
+            {role:'system',content:'按顺序综合这组卷摘要，保留每卷关键事件和人物变化，只输出摘要。'},
+            {role:'user',content:fitAllEntries(batch,maxDigest)}
+          ],{temperature:0.2,maxTokens:2048,requireComplete:true})
+          reduced.push(summary)
+        }
+        volLines=reduced
       }
+      const fullVolText=fitAllEntries(volLines,maxDigest)
       const wbRaw = await serverChatCompletion(channel, model, [
         {
           role: 'system',
           content: '你是短剧总编剧。请根据全书各卷摘要提炼统一的世界观与人物关系，严格输出 JSON：{ "era": "时代背景", "tone": "整体基调", "coreConflict": "核心冲突", "mainCharacters": [{"name":"姓名","role":"定位","relation":"关系"}], "timeline": ["阶段性主线节点"] }。',
         },
         { role: 'user', content: `书名：《${title}》（共 ${chapters.length} 章，${volumes.length} 卷）：\n\n${fullVolText}` },
-      ], { temperature: 0.3, maxTokens: 4096 })
+      ], { temperature: 0.3, maxTokens: 4096, requireComplete:true })
       worldBible = parseLlmJson(wbRaw) || {}
       dbStore.upsertNovelProject({ id: projectId, title, worldBible, volumeOutline })
       saveCp('全书世界观已生成，准备按卷分批规划分集大纲…')
     }
 
-    // Reduce 阶段 3：按卷分批规划分集大纲（每卷单次规划，永不因 60+ 集爆输出 Token）
-    const totalTargetEps = targetEpisodes > 0
-      ? targetEpisodes
-      : Math.max(1, Math.min(80, Math.ceil(chapters.length / 1.5)))
-
-    let assignedEps = 0
-    let nextEpOffset = 1
-    for (let vi = 0; vi < volumes.length; vi++) {
-      if (ctx.isCancelled()) return { cancelled: true, projectId }
-      const vol = volumes[vi]
-      const volMeta = volumeSummaries[String(vol.volumeNum)]
-      const remainVols = volumes.length - vi
-      const volEpCount = remainVols === 1
-        ? Math.max(1, totalTargetEps - assignedEps)
-        : Math.max(1, Math.round((vol.chapters.length / chapters.length) * totalTargetEps))
-      assignedEps += volEpCount
-
-      if (!Array.isArray(episodesByVolume[String(vol.volumeNum)])) {
-        saveCp(`规划第 ${vol.volumeNum}/${volumes.length} 卷分集大纲（第 ${nextEpOffset}~${nextEpOffset + volEpCount - 1} 集）…`)
-        const prevVolSummary = vi > 0 ? (volumeSummaries[String(vol.volumeNum - 1)]?.summary || '') : ''
-        const volChapDigest = vol.chapters.map((c) => {
-          const a = analyzed[String(c.index)]
-          return `第${c.index}章《${c.title}》：${a?.summary || ''} | 事件：${(a?.events || []).join('；')}`
-        }).join('\n')
-
-        const epRaw = await serverChatCompletion(channel, model, [
-          {
-            role: 'system',
-            content: `你是短剧总编剧。请为当前卷规划 ${volEpCount} 集短剧大纲（集号从第 ${nextEpOffset} 集连续编号到第 ${nextEpOffset + volEpCount - 1} 集），严格输出 JSON：
-{
-  "episodes": [
-    { "episodeNum": ${nextEpOffset}, "title": "第 ${nextEpOffset} 集", "summary": "本集核心冲突与结尾钩子", "chapterIndexes": [${vol.chapterRange[0]}], "scenes": [{"sceneNum":1,"title":"场次名","outline":"场次任务"}] }
-  ]
-}`,
-          },
-          {
-            role: 'user',
-            content: `书名：《${title}》\n世界观：${trimToTokenBudget(JSON.stringify(worldBible), 600)}\n${prevVolSummary ? `上一卷结尾摘要：${prevVolSummary}\n` : ''}当前第 ${vol.volumeNum} 卷《${volMeta?.title || ''}》摘要：${volMeta?.summary || ''}\n\n本卷各章明细：\n${trimToTokenBudget(volChapDigest, Math.floor(budget.availableInput * 0.65))}`,
-          },
-        ], { temperature: 0.4, maxTokens: 8192 })
-
-        const epParsed = parseLlmJson(epRaw)
-        const volEps = Array.isArray(epParsed?.episodes) && epParsed.episodes.length
-          ? epParsed.episodes.map((e, idx) => ({
-            ...e,
-            episodeNum: nextEpOffset + idx,
-            title: e.title || `第 ${nextEpOffset + idx} 集`,
-          }))
-          : vol.chapters.map((c, idx) => ({
-            episodeNum: nextEpOffset + idx,
-            title: `第 ${nextEpOffset + idx} 集`,
-            summary: analyzed[String(c.index)]?.summary || '',
-            chapterIndexes: [c.index],
-            scenes: [],
-          }))
-        episodesByVolume[String(vol.volumeNum)] = volEps
-        saveCp(`已完成第 ${vol.volumeNum}/${volumes.length} 卷分集规划`)
-      }
-      nextEpOffset += episodesByVolume[String(vol.volumeNum)].length
+    // 章节覆盖、总集数与顺序由程序控制，模型只提供每集剧情大纲。
+    for (let i=0;i<planningBatches.length;i++) {
+      if (ctx.isCancelled()) return {cancelled:true,projectId}
+      const batch=planningBatches[i], key=String(i+1)
+      if (Array.isArray(episodesByVolume[key]) && episodesByVolume[key].length===batch.length) continue
+      saveCp(`规划第 ${batch[0].episodeNum}~${batch.at(-1).episodeNum} 集大纲…`)
+      const digest=fitAllEntries(batch,Math.floor(budget.availableInput*0.65),ep=>{
+        const summaries=ep.chapterIndexes.map(idx=>analyzed[String(idx)]?.summary||'').join('；')
+        return `第${ep.episodeNum}集，章节${ep.chapterIndexes.join(',')}，摘要：${summaries}，对应原文节选：${ep.sourceText.slice(0,300)}`
+      })
+      const raw=await serverChatCompletion(channel,model,[
+        {role:'system',content:`为指定的 ${batch.length} 集按顺序规划，严格输出 JSON {"episodes":[{"episodeNum":1,"title":"标题","summary":"看点与钩子","scenes":[{"sceneNum":1,"title":"场次名","outline":"场次任务"}]}]}。不得改变集数或章节分配。`},
+        {role:'user',content:`书名：《${title}》\n世界观：${trimToTokenBudget(JSON.stringify(worldBible),800)}\n${digest}`}
+      ],{temperature:0.4,maxTokens:8192,requireComplete:true})
+      const parsed=parseLlmJson(raw,{strict:true})
+      // 数量不对不丢章节：保留程序分配，缺失大纲用原章摘要明确兜底。
+      const proposed=Array.isArray(parsed?.episodes)?parsed.episodes:[]
+      const byNum=new Map(proposed.map(e=>[Number(e.episodeNum),e]))
+      episodesByVolume[key]=batch.map((ep,j)=>{
+        const proposal=byNum.get(ep.episodeNum)||(proposed.length===batch.length?proposed[j]:null)
+        return {episodeNum:ep.episodeNum,title:proposal?.title||`第 ${ep.episodeNum} 集`,
+          summary:proposal?.summary||ep.chapterIndexes.map(idx=>analyzed[String(idx)]?.summary||'').join('；'),
+          chapterIndexes:ep.chapterIndexes,scenes:Array.isArray(proposal?.scenes)?proposal.scenes:[],
+          outlineNeedsReview:!proposal||!Array.isArray(proposal.scenes)||!proposal.scenes.length}
+      })
+      saveCp(`已完成第 ${batch[0].episodeNum}~${batch.at(-1).episodeNum} 集规划`)
     }
-
-    const episodesPlan = volumes.flatMap((v) => episodesByVolume[String(v.volumeNum)] || [])
+    const episodesPlan=planningBatches.flatMap((_,i)=>episodesByVolume[String(i+1)]||[])
+    if (episodesPlan.length!==totalTargetEps) throw new Error('生成集数与指定数量不一致')
     dbStore.upsertNovelProject({ id: projectId, title, worldBible, volumeOutline, episodeOutline: episodesPlan })
 
     // 可选：直接生成对应的短剧项目（dramas 表），每集预填对应章节原文，方便直接在短剧工坊继续制作
-    let dramaId = String(p.dramaId || '')
+    let dramaId = String(p.dramaId || prevCp.dramaId || ('drama_novel_' + task.id))
     if (p.createDrama !== false) {
       dramaId = dramaId || makeId('drama')
       const dramaEpisodes = episodesPlan.map((ep, idx) => {
         const epNum = Number(ep.episodeNum) || (idx + 1)
-        const idxs = Array.isArray(ep.chapterIndexes) && ep.chapterIndexes.length ? ep.chapterIndexes : [Math.min(chapters.length, idx + 1)]
-        const sourceText = idxs
-          .map((ci) => chapters.find((c) => c.index === Number(ci)))
-          .filter(Boolean)
-          .map((c) => `【${c.title}】\n${c.text}`)
-          .join('\n\n')
+        const sourceText=episodeSources[idx]?.sourceText || ep.summary || ''
         return {
           id: makeId('ep'),
           index: epNum,
@@ -337,7 +364,8 @@ export function createAnalyzeNovelHandler({ dbStore }) {
         }
       })
 
-      dbStore.upsertCollectionItem('dramas', {
+      const existingDrama=dbStore.listCollection('dramas').find(d=>d.id===dramaId)
+      if (!existingDrama) dbStore.upsertCollectionItem('dramas', {
         id: dramaId,
         novelProjectId: projectId,
         title,
@@ -357,7 +385,7 @@ export function createAnalyzeNovelHandler({ dbStore }) {
       current: totalSteps,
       total: totalSteps,
       msg: `全书分析完成：${chapters.length} 章 → ${episodesPlan.length} 集`,
-      checkpoint: { projectId, dramaId, done: true },
+      checkpoint: { projectId, dramaId, chapters, analyzed, volumeSummaries, worldBible, episodesByVolume, planningVersion:2, done: true },
     })
 
     return {
@@ -377,7 +405,7 @@ export function createAnalyzeNovelHandler({ dbStore }) {
 export function createExpandSceneHandler({ dbStore, skillsDir }) {
   return async function expandScene(task, ctx) {
     const p = task.payload || {}
-    const channel = resolveChannelConfig(dbStore, p.channelId)
+    const channel = {...resolveChannelConfig(dbStore,p.channelId),signal:ctx.signal}
     const model = String(p.model || '').trim()
     if (!model) throw new Error('未指定文本模型')
 
@@ -389,8 +417,8 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
     const stylePrompt = String(p.stylePrompt || '')
     const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'rewrite')
 
-    const budget = computeTokenBudget({ contextWindow: 32768, maxOutputTokens: 12288, reasoningReserve: 1536 })
-    const maxChunkChars = Math.max(1200, Math.min(2800, Math.floor(budget.availableInput * 0.45)))
+    const budget = getModelBudget(channel,model,{maxOutputTokens:12288,reasoningReserve:1536})
+    const maxChunkChars = Math.max(300, Math.min(2800, Math.floor(budget.availableInput * 0.35)))
 
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
     const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
@@ -398,6 +426,7 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       : (sourceText.length <= maxChunkChars ? [sourceText] : splitNovelIntoChapters(sourceText, { maxChapterChars: maxChunkChars }).map((c) => c.text))
 
     const parts = { ...(prevCp.parts || {}) }
+    const memoryByChunk = { ...(prevCp.memoryByChunk || {}) }
     let rollingSummary = String(prevCp.rollingSummary || p.previousSummary || '')
 
     // 从 SQLite 精确组装本集/本场的正式剧情记忆（世界观、大纲、出场人物状态、未解伏笔）
@@ -409,7 +438,7 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       const proj = dbStore.getNovelProject(projectId)
       if (proj) {
         try {
-          const assembled = assembleSceneContext(dbStore, { projectId, episodeNum: epNum, sceneNum: scNum, budget })
+          const assembled = assembleSceneContext(dbStore, { projectId, episodeNum: epNum, sceneNum: scNum, budget, sourceText })
           const ctxParts = []
           if (assembled.sections.worldText && assembled.sections.worldText !== '{}') {
             ctxParts.push(`【全剧世界观与本集大纲】\n${assembled.sections.worldText}`)
@@ -423,7 +452,7 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
           if (ctxParts.length) structuredContextBlock = `\n${ctxParts.join('\n\n')}`
         } catch {}
       } else {
-        const states = dbStore.listStoryStates(projectId, { upToEpisode: epNum })
+        const states = dbStore.listStoryStates(projectId, { beforeEpisode:epNum,beforeScene:scNum })
         if (states.length) {
           structuredContextBlock = `\n【人物状态与未解伏笔】\n${trimToTokenBudget(JSON.stringify(states.slice(-12).map((s) => ({ ep: s.episodeNum, entity: s.entityCode, type: s.stateType, content: s.content }))), 700)}`
         }
@@ -445,60 +474,79 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
         current: Object.keys(parts).length,
         total: chunks.length,
         msg: chunks.length > 1 ? `扩写第 ${i + 1}/${chunks.length} 段（携带滚动前情记忆）…` : 'AI 正在扩写剧本…',
-        checkpoint: { chunks, parts, rollingSummary },
+        checkpoint: { chunks, parts, rollingSummary, memoryByChunk },
       })
 
       const prevTail = i > 0 && parts[String(i - 1)] ? `\n【上一段剧本结尾（仅衔接，勿重复）】\n${parts[String(i - 1)].slice(-350)}` : ''
-      const memBlock = rollingSummary ? `\n【前情提要】\n${trimToTokenBudget(rollingSummary, 450)}` : ''
+      const priorRecords=Object.values(memoryByChunk).flat().slice(-8)
+      const recentState=fitAllEntries(priorRecords.flatMap(r=>r.states||[]),600,x=>JSON.stringify(x))
+      const memBlock = (rollingSummary ? `\n【前情提要】\n${trimToTokenBudget(rollingSummary, 450)}` : '')+(recentState?'\n【已发生的人物状态】\n'+recentState:'')
 
-      const out = await serverChatCompletion(channel, model, [
-        { role: 'system', content: system },
-        { role: 'user', content: `请按规范改写以下原始内容为分场剧本：${memBlock}${prevTail}\n\n【当前原文】\n${chunks[i]}` },
-      ], { temperature: 0.7, maxTokens: 12288 })
-
-      parts[String(i)] = String(out || '').trim()
-      // 更新滚动记忆（轻量压缩尾部）
-      rollingSummary = `${rollingSummary ? rollingSummary.slice(-260) + '\n' : ''}${parts[String(i)].slice(0, 220)}`
+      async function expandPart(text, depth=0, carry='') {
+        try {
+          return await serverChatCompletion(channel, model, [
+            {role:'system',content:system},
+            {role:'user',content:`请按规范改写以下原始内容为分场剧本：${memBlock}${prevTail}${carry}\n\n【当前原文】\n${text}`}
+          ],{temperature:0.7,maxTokens:budget.maxOutputTokens,requireComplete:true})
+        } catch(err) {
+          if(depth>=5 || text.length<300 || !/截断|输入预算|context|token.*limit/i.test(err.message||'')) throw err
+          const sub=splitNovelIntoChapters(text,{maxChapterChars:Math.ceil(text.length/2)}).map(x=>x.text)
+          if(sub.length<=1) throw err
+          const results=[]
+          for(const part of sub) {
+            if(ctx.isCancelled()) throw new Error('任务已取消')
+            results.push(await expandPart(part,depth+1,results.length?'\n前段结尾：'+results.at(-1).slice(-500):carry))
+          }
+          return results.join('\n\n')
+        }
+      }
+      parts[String(i)] = String(await expandPart(chunks[i])).trim()
+      if(ctx.isCancelled()) return {cancelled:true}
+      // 仅用末尾作临时衔接，正式状态在每个分块提取并保存。
+      rollingSummary = parts[String(i)].slice(-450)
+      if (p.extractMemory !== false) {
+        const expandedScenes=splitExpandedScenes(parts[String(i)])
+        const records=[]
+        for(let si=0;si<expandedScenes.length;si++){
+          const memoryInputs=splitNovelIntoChapters(expandedScenes[si].scriptText,{maxChapterChars:Math.max(300,Math.min(1800,Math.floor(getModelBudget(channel,model,{maxOutputTokens:2048}).availableInput*0.4)))}).map(x=>x.text)
+          for(const memoryText of memoryInputs){
+            if(ctx.isCancelled()) return {cancelled:true}
+            const mRaw=await serverChatCompletion(channel,model,[
+              {role:'system',content:'提炼剧本摘要、人物状态变化与伏笔，严格 JSON {"summary":"100字内摘要","states":[{"entityCode":"角色名","content":"状态变化"}],"foreshadows":["未解伏笔"]}。'},
+              {role:'user',content:memoryText}
+            ],{temperature:0.2,maxTokens:2048,requireComplete:true})
+            const mem=parseLlmJson(mRaw,{strict:true}); records.push({...mem,sceneIndex:si})
+          }
+        }
+        memoryByChunk[String(i)]=records
+        rollingSummary=records.map(x=>x.summary||'').join('；').slice(-450)||rollingSummary
+      }
 
       ctx.updateProgress({
         current: Object.keys(parts).length,
         total: chunks.length,
         msg: chunks.length > 1 ? `已完成 ${Object.keys(parts).length}/${chunks.length} 段扩写` : '扩写完成，正在写入数据库…',
-        checkpoint: { chunks, parts, rollingSummary },
+        checkpoint: { chunks, parts, rollingSummary, memoryByChunk },
       })
     }
 
     const finalScript = chunks.map((_, i) => parts[String(i)] || '').filter(Boolean).join('\n\n')
     if (projectId) {
-      // 轻量抽取本集/本场的人物状态变化与伏笔写入 story_states，供后续场次精确查询
-      let memSummary = finalScript.slice(0, 200)
-      let memStates = []
-      let memForeshadows = []
-      if (p.extractMemory !== false) {
-        try {
-          const mRaw = await serverChatCompletion(channel, model, [
-            {
-              role: 'system',
-              content: '从以下剧本中提炼本场/本集摘要、人物状态变化与新埋伏笔，严格输出 JSON：{ "summary": "100字内摘要", "states": [{"entityCode":"角色名","content":"状态变化"}], "foreshadows": ["未解伏笔"] }。',
-            },
-            { role: 'user', content: trimToTokenBudget(finalScript, 2500) },
-          ], { temperature: 0.2, maxTokens: 1024 })
-          const mp = parseLlmJson(mRaw)
-          if (mp?.summary) memSummary = String(mp.summary).trim()
-          if (Array.isArray(mp?.states)) memStates = mp.states
-          if (Array.isArray(mp?.foreshadows)) memForeshadows = mp.foreshadows
-        } catch {}
+      let sceneIndex=scNum
+      for (let i=0;i<chunks.length;i++){
+        const scenes=splitExpandedScenes(parts[String(i)])
+        for(let j=0;j<scenes.length;j++){
+          const scene=scenes[j],records=(memoryByChunk[String(i)]||[]).filter(x=>(x.sceneIndex||0)===j)
+          recordSceneMemory(dbStore,{
+            projectId,episodeNum:epNum,sceneNum:sceneIndex++,
+            title:scene.title||String(p.episodeTitle||''),
+            scriptText:scene.scriptText,summary:records.map(x=>x.summary||'').filter(Boolean).join('；')||scene.scriptText.slice(-200),
+            states:records.flatMap(x=>Array.isArray(x.states)?x.states:[]),
+            foreshadows:records.flatMap(x=>Array.isArray(x.foreshadows)?x.foreshadows:[])
+          })
+        }
       }
-      recordSceneMemory(dbStore, {
-        projectId,
-        episodeNum: epNum,
-        sceneNum: scNum,
-        title: String(p.episodeTitle || ''),
-        scriptText: finalScript,
-        summary: memSummary,
-        states: memStates,
-        foreshadows: memForeshadows,
-      })
+
     }
 
     if (p.dramaId && p.episodeId) {
@@ -524,7 +572,7 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
 export function createExtractAssetsHandler({ dbStore, skillsDir }) {
   return async function extractAssets(task, ctx) {
     const p = task.payload || {}
-    const channel = resolveChannelConfig(dbStore, p.channelId)
+    const channel = {...resolveChannelConfig(dbStore,p.channelId),signal:ctx.signal}
     const model = String(p.model || '').trim()
     if (!model) throw new Error('未指定文本模型')
 
@@ -536,9 +584,11 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
     const existingAssets = Array.isArray(p.existingAssets) ? [...p.existingAssets] : []
 
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
+    const assetBudget=getModelBudget(channel,model,{maxOutputTokens:16384})
+    const assetChunkChars=Math.max(300,Math.min(3600,Math.floor(assetBudget.availableInput*0.25)))
     const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
       ? prevCp.chunks
-      : (scriptText.length <= 4500 ? [scriptText] : splitNovelIntoChapters(scriptText, { maxChapterChars: 3600 }).map((c) => c.text))
+      : (scriptText.length <= assetChunkChars ? [scriptText] : splitNovelIntoChapters(scriptText, { maxChapterChars: assetChunkChars }).map((c) => c.text))
 
     const extractedByChunk = { ...(prevCp.extractedByChunk || {}) }
     let runningAssets = [...existingAssets]
@@ -560,7 +610,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
       })
 
       const existingSummary = runningAssets.length
-        ? `\n# 项目已有资产（同名或别名请复用已有名称与编号，禁止重复创建；换装/昼夜变化可写入 variants）\n${runningAssets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')}`
+        ? `\n# 项目已有资产（同名或别名请复用已有名称与编号，禁止重复创建；换装/昼夜变化可写入 variants）\n${fitAllEntries(selectRelevantAssets(runningAssets,chunks[i]),Math.min(3500,Math.floor(assetBudget.availableInput*0.2)),a=>`- [${a.type}] ${a.name}：${assetDescription(a)}`) + '\n已有资产名称索引：' + fitAllEntries(runningAssets,Math.min(1800,Math.floor(assetBudget.availableInput*0.12)),a=>a.name)}`
         : ''
 
       const system = [
@@ -572,7 +622,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
       const raw = await serverChatCompletion(channel, model, [
         { role: 'system', content: system },
         { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${chunks[i]}` },
-      ], { temperature: 0.3, maxTokens: 16384 })
+      ], { temperature: 0.3, maxTokens: 16384, requireComplete:true })
 
       const normalized = normalizeExtractedAssets(parseLlmJson(raw), runningAssets)
       extractedByChunk[String(i)] = normalized
@@ -594,6 +644,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
 
     let added = 0
     let totalCount = allExtracted.length
+    let savedAssets = null
     if (p.dramaId) {
       const updatedDrama = updateDramaInDb(dbStore, p.dramaId, (drama) => {
         if (!Array.isArray(drama.assets)) drama.assets = []
@@ -614,9 +665,10 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
             added++
           }
         }
+        syncDramaAssetReferences(dbStore,drama)
         totalCount = drama.assets.length
       })
-      if (updatedDrama) totalCount = updatedDrama.assets.length
+      if (updatedDrama) {totalCount = updatedDrama.assets.length; savedAssets=updatedDrama.assets}
     }
 
     return {
@@ -624,6 +676,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
       added,
       totalCount,
       extracted: allExtracted,
+      assets:savedAssets,
     }
   }
 }

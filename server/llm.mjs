@@ -3,6 +3,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { computeTokenBudget, estimateMessagesTokens } from './context.mjs'
 
 /** 从 SQLite settings 读取渠道配置 */
 export function resolveChannelConfig(dbStore, channelId) {
@@ -12,7 +13,8 @@ export function resolveChannelConfig(dbStore, channelId) {
     || channels.find((c) => c && c.id === channelId)
   if (!ch) throw new Error(`未找到渠道配置：${channelId || '(空)'}`)
   if (!ch.apiUrl) throw new Error(`渠道「${ch.name || channelId}」未配置 API 地址`)
-  return ch
+  if (ch.enabled === false) throw new Error('渠道已禁用：' + ch.name)
+  return { ...ch }
 }
 
 /** 读取本地 skills 目录下的 SKILL.md 正文（剥离 YAML frontmatter） */
@@ -75,24 +77,65 @@ export function parseLlmJson(raw, { strict = false } = {}) {
   throw new Error('模型输出不是合法 JSON')
 }
 
+// 同时限制整个进程及每个渠道的文本请求，避免两级并发相乘。
+const waiting = [], activeByChannel = new Map()
+let activeText = 0
+const globalTextLimit = Math.max(1,Math.min(16,Number(process.env.TEXT_CONCURRENCY)||3))
+function drainTextQueue() {
+  for(let i=0;i<waiting.length && activeText<globalTextLimit;) {
+    const w=waiting[i]
+    if(w.signal?.aborted) {waiting.splice(i,1);w.reject(new Error('任务已取消'));continue}
+    if((activeByChannel.get(w.key)||0)>=w.limit) {i++;continue}
+    waiting.splice(i,1);w.signal?.removeEventListener('abort',w.abort);activeText++
+    activeByChannel.set(w.key,(activeByChannel.get(w.key)||0)+1)
+    let released=false
+    w.resolve(()=>{if(released)return;released=true;activeText--;const n=(activeByChannel.get(w.key)||1)-1;if(n)activeByChannel.set(w.key,n);else activeByChannel.delete(w.key);drainTextQueue()})
+  }
+}
+function acquireTextSlot(channel, signal) {
+  return new Promise((resolve,reject)=>{
+    if(signal?.aborted){reject(new Error('任务已取消'));return}
+    const key=String(channel.id||channel.apiUrl)
+    const w={key,limit:Math.max(1,Math.min(globalTextLimit,Number(channel.maxConcurrent)||2)),signal,resolve,reject}
+    w.abort=()=>{const i=waiting.indexOf(w);if(i>=0)waiting.splice(i,1);reject(new Error('任务已取消'));drainTextQueue()}
+    signal?.addEventListener('abort',w.abort,{once:true})
+    waiting.push(w);drainTextQueue()
+  })
+}
+export function getModelBudget(channel,model,options={}) {
+  const modelLimits=channel?.modelLimits?.[model]||{}
+  return computeTokenBudget({
+    ...options,
+    contextWindow:Math.min(Number(options.contextWindow)||Infinity,Number(modelLimits.contextWindow||channel.textContextWindow)||32768),
+    maxOutputTokens:Math.min(Number(options.maxOutputTokens)||16384,Number(modelLimits.maxOutputTokens||channel.textMaxOutputTokens)||16384),
+    reasoningReserve:options.reasoningReserve ?? (Number(modelLimits.reasoningReserve??channel.textReasoningReserve)||0),
+  })
+}
+
 /**
  * 服务端直连 OpenAI 兼容 /chat/completions（无 CORS，支持 store:false、截断检测与 400 兼容回退）
  */
 export async function serverChatCompletion(channel, model, messages, {
   temperature = 0.5,
   maxTokens = 16384,
-  requireComplete = false,
+  requireComplete = true,
   stateless = true,
   timeoutMs = 240000,
+  signal = channel.signal,
 } = {}) {
+  const budget=getModelBudget(channel,model,{maxOutputTokens:maxTokens})
+  if(estimateMessagesTokens(messages)>budget.availableInput) throw new Error('模型输入预算不足，请缩小当前分块或调整渠道参数')
+  maxTokens=budget.maxOutputTokens
+  const release=await acquireTextSlot(channel,signal)
+  try {
   const baseUrl = String(channel.apiUrl || '').replace(/\/+$/, '')
   const url = `${baseUrl}/chat/completions`
   const headers = { 'Content-Type': 'application/json' }
   if (channel.apiKey) headers.Authorization = `Bearer ${channel.apiKey}`
 
-  async function doCall({ includeStore, includeMaxTokens }) {
+  async function doCall({ includeStore, tokenField='max_tokens' }) {
     const body = { model, messages, temperature }
-    if (includeMaxTokens && Number(maxTokens) > 0) body.max_tokens = Number(maxTokens)
+    if (Number(maxTokens) > 0) body[tokenField] = Number(maxTokens)
     if (includeStore && stateless) body.store = false
 
     const ac = new AbortController()
@@ -102,7 +145,7 @@ export async function serverChatCompletion(channel, model, messages, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: ac.signal,
+        signal: signal ? AbortSignal.any([signal,ac.signal]) : ac.signal,
       })
       const rawText = await r.text()
       let json = null
@@ -113,13 +156,16 @@ export async function serverChatCompletion(channel, model, messages, {
     }
   }
 
-  let r = await doCall({ includeStore: true, includeMaxTokens: true })
-  if (!r.ok && r.status === 400) {
-    r = await doCall({ includeStore: false, includeMaxTokens: true })
+  let includeStore=true
+  let r=await doCall({includeStore})
+  const errorBody=()=>String(r.json?.error?.message||r.rawText||'')
+  if(!r.ok && r.status===400 && /store|unknown.*field|extra.*field|unrecognized/i.test(errorBody())) {
+    includeStore=false;r=await doCall({includeStore})
   }
-  if (!r.ok && r.status === 400) {
-    r = await doCall({ includeStore: false, includeMaxTokens: false })
+  if(!r.ok && r.status===400 && /max_completion_tokens|unsupported.*max_tokens|unknown.*max_tokens/i.test(errorBody())) {
+    r=await doCall({includeStore,tokenField:'max_completion_tokens'})
   }
+  // 不移除输出限制来重试：防止不受控的输出及额度消耗
   if (!r.ok) {
     const msg = r.json?.error?.message || r.rawText?.slice(0, 240) || `HTTP ${r.status}`
     const err = new Error(`模型请求失败 (${r.status})：${msg}`)
@@ -141,13 +187,13 @@ export async function serverChatCompletion(channel, model, messages, {
     if (joined) return joined
   }
   throw new Error('模型未返回有效文本内容')
+  } finally { release() }
 }
 
 /** 同步回写 dramas 集合中的单个剧集（避免整表覆盖） */
 export function updateDramaInDb(dbStore, dramaId, mutator) {
   if (!dramaId) return null
-  const all = dbStore.listCollection('dramas')
-  const drama = all.find((d) => d.id === dramaId)
+  const drama = dbStore.getDramaItem(dramaId)
   if (!drama) return null
   mutator(drama)
   drama.updatedAt = new Date().toISOString()

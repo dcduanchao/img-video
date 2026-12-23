@@ -8,7 +8,7 @@
  */
 import crypto from 'node:crypto'
 import { computeTokenBudget, estimateTokens } from './context.mjs'
-import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb } from './llm.mjs'
+import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget } from './llm.mjs'
 import { assetDescription, selectRelevantAssets, resolveEntityIdsForShot } from './storyMemory.mjs'
 
 const nowIso = () => new Date().toISOString()
@@ -106,11 +106,22 @@ function normalizeShot(s, i, maxShotSeconds) {
 }
 
 export function normalizeStoryboardPayload(parsed, maxShotSeconds = 10) {
-  const arr = Array.isArray(parsed?.shots)
-    ? parsed.shots
-    : (Array.isArray(parsed) ? parsed : [])
-  if (!arr.length) return []
-  return arr.map((s, i) => normalizeShot(s, i, maxShotSeconds))
+  const clips = Array.isArray(parsed?.clips) ? parsed.clips
+    : [{ shots: Array.isArray(parsed) ? parsed : parsed?.shots }]
+  let index = 0
+  return clips.flatMap((clip, i) => {
+    if (!Array.isArray(clip?.shots) || !clip.shots.length) throw new Error(`第 ${i + 1} 个片段缺少分镜 JSON`)
+    return clip.shots.map(shot => {
+      if (!shot || typeof shot !== 'object' || Array.isArray(shot)) throw new Error('分镜 JSON 格式错误')
+      return normalizeShot({
+        ...shot,
+        clipId: clip.clipId ?? shot.clipId ?? (parsed?.clips ? i + 1 : null),
+        clipDuration: Number(clip.duration || shot.clipDuration) || null,
+        referenceImages: shot.referenceImages ?? clip.referenceImages,
+        transition: String(shot.transition || '').trim().toUpperCase(),
+      }, index++, maxShotSeconds)
+    })
+  })
 }
 
 function applyAutoChain(shots, enabled = true) {
@@ -136,7 +147,7 @@ function applyAutoChain(shots, enabled = true) {
 export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
   return async function splitStoryboard(task, ctx) {
     const p = task.payload || {}
-    const channel = resolveChannelConfig(dbStore, p.channelId)
+    const channel = {...resolveChannelConfig(dbStore,p.channelId),signal:ctx.signal}
     const model = String(p.model || '').trim()
     if (!model) throw new Error('未指定文本模型')
 
@@ -150,8 +161,8 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'storyboard')
 
     // 使用 context.mjs 动态预算计算块大小与单次最大输出
-    const budget = computeTokenBudget({
-      contextWindow: p.contextWindow || 32768,
+    const budget = getModelBudget(channel,model,{
+      contextWindow: p.contextWindow,
       maxOutputTokens: p.maxOutputTokens || 16384,
       reasoningReserve: p.reasoningReserve || 2048,
     })
@@ -161,9 +172,14 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
     const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
       ? prevCp.chunks
-      : splitStoryboardScript(scriptText, { maxChars: maxChunkChars, maxScenes: 2 })
+      : splitStoryboardScript(scriptText, { maxChars: maxChunkChars, maxScenes: 1 })
     if (!chunks.length) throw new Error('未切分出有效剧本内容')
 
+    const sceneIndices=[];let sceneNum=0
+    for(const chunk of chunks){
+      if(!sceneNum||/^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+|Scene\s+\d+|(?:INT|EXT)\.)/i.test(chunk))sceneNum++
+      sceneIndices.push(sceneNum)
+    }
     const completedChunks = { ...(prevCp.completedChunks || {}) }
     const countDone = () => Object.keys(completedChunks).length
     const countShots = () => Object.values(completedChunks).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0)
@@ -204,7 +220,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         if (ctx.isCancelled()) return []
         const system = buildSystemForChunk(chunk)
         const userContent = `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}`
-        const inputEst = estimateTokens(system) + estimateTokens(userContent)
+        const inputEst = estimateTokens(system) + estimateTokens(userContent) + 32
         if (inputEst > budget.availableInput && depth < 4 && chunk.length >= 400) {
           const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
           if (smaller.length > 1) {
@@ -216,6 +232,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
             return sub
           }
         }
+        if (inputEst > budget.availableInput) throw new Error('当前分块和必要资产超过模型输入预算，请缩短技能或调整模型上下文')
         try {
           const raw = await serverChatCompletion(channel, model, [
             { role: 'system', content: system },
@@ -291,12 +308,14 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       const list = completedChunks[String(i)] || []
       const clipMap = new Map()
       for (const s of list) {
-        const copy = { ...s }
-        if (copy.clipId != null) {
+        const copy = { ...s, sceneNum: sceneIndices[i] || 1 }
+        if (copy.clipId == null) copy.clipId = nextClipId++
+        else {
           const key = String(copy.clipId)
           if (!clipMap.has(key)) clipMap.set(key, nextClipId++)
           copy.clipId = clipMap.get(key)
         }
+        if (/^镜头\s*\d+$/.test(copy.title)) copy.title = '镜头 ' + (merged.length + 1)
         merged.push(copy)
       }
     }
@@ -326,7 +345,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         merged.forEach((s, idx) => {
           const shotCode = `E${String(epNum).padStart(2, '0')}_${String(idx + 1).padStart(3, '0')}`
           ins.run(
-            s.id, projectId, String(p.sceneId || ''), epNum, 1, idx + 1, shotCode,
+            s.id, projectId, String(dbStore.getStoryScene(projectId,epNum,s.sceneNum)?.id||p.sceneId||''), epNum, s.sceneNum||1, idx + 1, shotCode,
             s.locationVariantId || s.sceneName || '',
             JSON.stringify(s.characterVariantIds?.length ? s.characterVariantIds : (s.characters || [])),
             JSON.stringify(s.propIds?.length ? s.propIds : (s.props || [])),

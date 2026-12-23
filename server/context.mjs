@@ -53,14 +53,16 @@ export function computeTokenBudget({
   minShots = 8,
   maxShots = 16,
 } = {}) {
-  const ctx = Math.max(4096, Number(contextWindow) || 32768)
-  const out = Math.max(1024, Math.min(ctx - 1024, Number(maxOutputTokens) || 16384))
-  const margin = Math.max(256, Number(safetyMargin) || 1536)
-  const reasoning = Math.max(0, Math.min(out - 512, Number(reasoningReserve) || 0))
-  const availableInput = Math.max(1024, ctx - out - margin)
-  const effectiveOutput = Math.max(512, out - reasoning)
-  const rawBatch = Math.floor(effectiveOutput / Math.max(120, Number(avgTokensPerShot) || 420))
-  const shotsPerBatch = Math.max(minShots, Math.min(maxShots, rawBatch))
+  const integer = (value, fallback) => Number.isFinite(Number(value)) ? Math.floor(Number(value)) : fallback
+  const ctx = Math.max(2048, integer(contextWindow, 32768))
+  const margin = Math.min(Math.floor(ctx / 4), Math.max(128, integer(safetyMargin, 1536)))
+  const reservedInput = Math.max(512, Math.min(1024, Math.floor(ctx / 4)))
+  const out = Math.max(512, Math.min(ctx - margin - reservedInput, integer(maxOutputTokens, 16384)))
+  const reasoning = Math.max(0, Math.min(out - 256, integer(reasoningReserve, 2048)))
+  const availableInput = ctx - out - margin
+  const effectiveOutput = out - reasoning
+  const rawBatch = Math.floor(effectiveOutput / Math.max(120, integer(avgTokensPerShot, 420)))
+  const shotsPerBatch = Math.max(1, Math.min(Math.max(1, integer(maxShots, 16)), rawBatch))
   return {
     contextWindow: ctx,
     maxOutputTokens: out,
@@ -77,12 +79,21 @@ export function trimToTokenBudget(text, maxTokens) {
   const s = String(text || '').trim()
   if (!s || maxTokens <= 0) return ''
   if (estimateTokens(s) <= maxTokens) return s
-  const ratio = maxTokens / Math.max(1, estimateTokens(s))
-  let end = Math.max(20, Math.floor(s.length * ratio * 0.92))
+  // 混合中英文时字符比例并不可靠，二分查找满足实际估算预算的前缀。
+  let lo = 0, hi = s.length
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (estimateTokens(s.slice(0, mid) + '…') <= maxTokens) lo = mid
+    else hi = mid - 1
+  }
+  let end = lo
+  if (end && /[\uD800-\uDBFF]/.test(s[end - 1])) end--
   const slice = s.slice(0, end)
   const cut = Math.max(slice.lastIndexOf('\n'), slice.lastIndexOf('。'), slice.lastIndexOf('！'), slice.lastIndexOf('？'))
-  if (cut >= slice.length * 0.55) end = cut + 1
-  return s.slice(0, end).trim() + '…'
+  if (cut >= slice.length * 0.7) end = cut + 1
+  const result = s.slice(0, end).trim() + '…'
+  return estimateTokens(result) <= maxTokens ? result : ''
+
 }
 
 /**
@@ -94,14 +105,13 @@ export function assembleSceneContext(dbStore, {
   sceneNum,
   budget = computeTokenBudget(),
   systemReserveTokens = 1500,
+  sourceText = '',
 } = {}) {
   const project = dbStore.getNovelProject(projectId)
   if (!project) throw new Error(`未找到长篇项目：${projectId}`)
 
   const scene = dbStore.getStoryScene(projectId, episodeNum, sceneNum)
-  const prevScene = sceneNum > 1
-    ? dbStore.getStoryScene(projectId, episodeNum, sceneNum - 1)
-    : (episodeNum > 1 ? dbStore.getStoryScene(projectId, episodeNum - 1, 999) : null)
+  const prevScene = dbStore.getPreviousStoryScene(projectId, episodeNum, sceneNum)
 
   const allAssets = dbStore.listStoryAssets(projectId)
   const wantedCodes = new Set([
@@ -110,7 +120,7 @@ export function assembleSceneContext(dbStore, {
     scene?.locationVariantId || '',
   ].filter(Boolean))
 
-  const haystack = `${scene?.title || ''} ${scene?.outline || ''} ${scene?.scriptText || ''}`
+  const haystack = `${scene?.title || ''} ${scene?.outline || ''} ${scene?.scriptText || ''} ${sourceText}`
   const matchedAssets = allAssets.filter((a) => {
     if (wantedCodes.has(a.code) || a.variants.some((v) => wantedCodes.has(v.code))) return true
     if (a.name && haystack.includes(a.name)) return true
@@ -118,14 +128,14 @@ export function assembleSceneContext(dbStore, {
   })
 
   const entityCodes = new Set(matchedAssets.map((a) => a.code))
-  const states = dbStore.listStoryStates(projectId, { upToEpisode: episodeNum })
-  const relevantStates = states.filter((st) => st.stateType === 'foreshadow' ? !st.resolved : (!entityCodes.size || entityCodes.has(st.entityCode)))
+  const states = dbStore.listStoryStates(projectId, { beforeEpisode: episodeNum, beforeScene: sceneNum })
+  const relevantStates = states.filter((st) => st.stateType === 'foreshadow' ? !st.resolved : (!entityCodes.size || entityCodes.has(st.entityCode) || matchedAssets.some(a => a.name === st.entityCode || a.aliases?.includes(st.entityCode))))
 
   const epOutline = Array.isArray(project.episodeOutline)
     ? project.episodeOutline.find((e) => Number(e.episodeNum || e.index) === Number(episodeNum))
     : null
 
-  const usable = Math.max(1024, budget.availableInput - systemReserveTokens)
+  const usable = Math.max(0, budget.availableInput - systemReserveTokens)
   const allocations = {
     worldAndEpisode: Math.floor(usable * 0.16),
     assets: Math.floor(usable * 0.24),

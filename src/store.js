@@ -1,3 +1,4 @@
+import { diffDrama } from '../server/dramaPatch.mjs'
 import { preferredDramaVideo } from './lib/dramaProduction.js'
 import { reactive, computed, watch, nextTick } from 'vue'
 import { putAsset, loadAllAssets, clearAssets } from './lib/db.js'
@@ -521,7 +522,7 @@ export async function syncCollectionsFromServer(force = false) {
   try {
     const [gr, dr] = await Promise.all([
       fetch('/api/state/collection/gallery', { cache: 'no-store' }),
-      !state.activeEpisodeId ? fetch('/api/state/collection/dramas', { cache: 'no-store' }) : Promise.resolve(null),
+      !state.activeEpisodeId && !dramaSaveChains.size && !dramaSaveTimers.size ? fetch('/api/state/collection/dramas', { cache: 'no-store' }) : Promise.resolve(null),
     ])
     if (gr) {
       handlePossible401(gr)
@@ -543,7 +544,7 @@ export async function syncCollectionsFromServer(force = false) {
         }
       }
     }
-    if (dr && !state.activeEpisodeId) {
+    if (dr && !state.activeEpisodeId && !dramaSaveChains.size && !dramaSaveTimers.size) {
       handlePossible401(dr)
       if (dr.ok) {
         const dd = await dr.json()
@@ -551,6 +552,7 @@ export async function syncCollectionsFromServer(force = false) {
           hydrating = true
           try {
             state.dramas = dd.items
+            resetDramaBaselines(dd.items)
             await nextTick()
           } finally { hydrating = false }
           save(LS.dramas, state.dramas)
@@ -603,13 +605,43 @@ export function persistAll(immediate = false) {
     // 所有集合（history / gallery / canvases / dramas）均按单条原子同步，禁止在 persistAll 中整表覆盖
   }
 }
+const dramaBaselines=new Map(), dramaSaveTimers=new Map(), dramaSaveChains=new Map()
+const dramaClone=x=>JSON.parse(JSON.stringify(x))
+function resetDramaBaselines(items) {
+  dramaBaselines.clear()
+  for(const d of items||[])dramaBaselines.set(d.id,dramaClone(d))
+}
+async function flushDrama(target) {
+  const id=target.id
+  const prior=dramaSaveChains.get(id)||Promise.resolve()
+  const saveTask=prior.catch(()=>{}).then(async()=>{
+    const snapshot=dramaClone(target), base=dramaBaselines.get(id)
+    const patch=base?diffDrama(base,snapshot):null
+    if(patch&&!patch.length)return true
+    const payload=base?{id,patch}:{item:snapshot,createOnly:true}
+    try {
+      const r=await fetch('/api/state/collection/dramas/item',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+      handlePossible401(r)
+      if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.error||'项目同步失败')}
+      dramaBaselines.set(id,snapshot)
+      return true
+    } catch(err) {
+      toast(err.message||'项目同步失败，请刷新后重试','error',5200)
+      return false
+    }
+  })
+  dramaSaveChains.set(id,saveTask)
+  try{return await saveTask}finally{if(dramaSaveChains.get(id)===saveTask)dramaSaveChains.delete(id)}
+}
 export function persistDramas(immediate = false, targetDrama = null) {
-  if (hydrating) return
-  save(LS.dramas, state.dramas)
-  const target = targetDrama || state.dramas.find((d) => d.id === state.activeDramaId) || null
-  if (target?.id) {
-    syncCollectionItemDebounced('dramas', () => target, immediate === true ? 0 : 450)
-  }
+  if (hydrating) return Promise.resolve(true)
+  const target=targetDrama||state.dramas.find(d=>d.id===state.activeDramaId)
+  if(!canSyncServer()) {save(LS.dramas,state.dramas);return Promise.resolve(true)}
+  if (!target?.id) return Promise.resolve(true)
+  clearTimeout(dramaSaveTimers.get(target.id))
+  if(immediate===true)return flushDrama(target)
+  dramaSaveTimers.set(target.id,setTimeout(()=>{dramaSaveTimers.delete(target.id);flushDrama(target)},450))
+  return Promise.resolve(true)
 }
 export function persistCanvases(immediate = false, targetCanvas = null) {
   if (hydrating) return
@@ -758,6 +790,7 @@ async function hydrateFromServer() {
             state.gallery = Array.isArray(boot.gallery) ? boot.gallery : []
             state.canvases = Array.isArray(boot.canvases) ? boot.canvases : []
             state.dramas = Array.isArray(boot.dramas) ? boot.dramas : []
+            resetDramaBaselines(state.dramas)
             for (const a of boot.assets || []) {
               const prev = state.assets[a.id]
               state.assets[a.id] = { url: a.url, blob: prev?.blob || null, mime: a.mime || prev?.mime || '', name: a.name || prev?.name || '' }
@@ -777,6 +810,7 @@ async function hydrateFromServer() {
           save(LS.studio, state.studio)
         } else if (hasLocalData) {
           await migrateLocalToServer(localAssets)
+          resetDramaBaselines(state.dramas)
         }
       }
     } catch (e) {
@@ -923,6 +957,7 @@ export function deleteDramaProject(id) {
     state.activeEpisodeId = ''
   }
   save(LS.dramas, state.dramas)
+  clearTimeout(dramaSaveTimers.get(id)); dramaSaveTimers.delete(id); dramaBaselines.delete(id)
   deleteCollectionItemFromServer('dramas', id)
 }
 

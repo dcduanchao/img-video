@@ -110,7 +110,7 @@ function openAdd() {
   channelModal.draft = {
     id: uid('ch'), name: '自定义 OpenAI', apiUrl: p.apiUrl, apiKey: '',
     protocol: p.protocol || 'auto', modelsText: (p.models || []).join('\n'), videoModelsText: (p.videoModels || []).join('\n'),
-    textModelsText: (p.textModels || []).join('\n'), refLimit: 0, maxConcurrent: 3, enabled: true, apiFormat: 'auto',
+    textModelsText: (p.textModels || []).join('\n'), refLimit: 0, maxConcurrent: 3, textContextWindow:32768, textMaxOutputTokens:16384, enabled: true, apiFormat: 'auto',
     imageExtraParams: [],
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
@@ -119,7 +119,7 @@ function openEdit(c) {
   channelModal.mode = 'edit'; channelModal.draft = {
     id: c.id, name: c.name, apiUrl: c.apiUrl || '', apiKey: c.apiKey || '', protocol: c.protocol || 'auto',
     modelsText: (c.models || []).join('\n'), videoModelsText: (c.videoModels || []).join('\n'),
-    textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, maxConcurrent: Number(c.maxConcurrent) || 3, enabled: c.enabled !== false,
+    textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, maxConcurrent: Number(c.maxConcurrent) || 3, textContextWindow:c.textContextWindow||32768, textMaxOutputTokens:c.textMaxOutputTokens||16384, modelLimits:c.modelLimits, enabled: c.enabled !== false,
     imageExtraParams: normalizeExtraParamRows(c.imageExtraParams),
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
@@ -139,6 +139,7 @@ function saveChannel() {
     id: d.id, name: d.name.trim(), apiUrl: d.apiUrl.trim().replace(/\/+$/, ''), apiKey: d.apiKey.trim(), protocol: d.protocol,
     models, videoModels, textModels, refLimit: Number(d.refLimit) || 8, maxConcurrent: Math.max(1, Math.min(32, Math.floor(Number(d.maxConcurrent) || 3))), enabled: d.enabled !== false,
     imageExtraParams,
+    textContextWindow:Math.max(2048,Number(d.textContextWindow)||32768), textMaxOutputTokens:Math.max(512,Number(d.textMaxOutputTokens)||16384), modelLimits:d.modelLimits,
   }
   const idx = state.settings.channels.findIndex((c) => c.id === d.id)
   if (idx >= 0) state.settings.channels[idx] = payload
@@ -1419,7 +1420,9 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div class="form-row text-model-row"><label><MessageSquareText :size="13" /> 文本 / 提示词增强模型 <span class="muted">· 每行一个；与图像、视频模型分开指定，供提示词增强选择</span></label><textarea v-model="channelModal.draft.textModelsText" class="textarea mono" rows="4" placeholder="gpt-4o-mini&#10;qwen-plus&#10;deepseek-chat"></textarea></div>
             <div class="form-grid two">
               <div class="form-row"><label>参考图上限 <span class="muted">· 0 表示使用全局默认</span></label><input v-model.number="channelModal.draft.refLimit" type="number" min="0" max="20" class="input" /></div>
-              <div class="form-row"><label>最大并发数 <span class="muted">· 批量生图/生视频同时请求数</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
+              <div class="form-row"><label>最大并发数 <span class="muted">· 单渠道请求并发上限</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
+              <div class="form-row"><label>文本模型上下文上限（tokens）</label><input v-model.number="channelModal.draft.textContextWindow" type="number" min="2048" class="input" /></div>
+              <div class="form-row"><label>文本模型单次输出上限（tokens）</label><input v-model.number="channelModal.draft.textMaxOutputTokens" type="number" min="512" class="input" /></div>
             </div>
             <div class="form-grid two">
               <div class="form-row"><label>渠道状态</label><label class="toggle-row"><input v-model="channelModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>{{ channelModal.draft.enabled ? '启用，可在工作台选择' : '停用，隐藏在工作台之外' }}</span></label></div>

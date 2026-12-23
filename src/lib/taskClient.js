@@ -41,7 +41,7 @@ export async function retryBackgroundTask(taskId) {
 /**
  * 订阅后台任务 SSE 进度流，返回关闭函数。
  */
-export function subscribeTaskStream({ taskId = '', projectId = '', onSnapshot, onTask, onError } = {}) {
+export function subscribeTaskStream({ taskId = '', projectId = '', onSnapshot, onTask, onError, onOpen } = {}) {
   if (typeof EventSource === 'undefined') return () => {}
   const qs = new URLSearchParams()
   if (taskId) qs.set('taskId', taskId)
@@ -59,6 +59,7 @@ export function subscribeTaskStream({ taskId = '', projectId = '', onSnapshot, o
       if (task?.id) onTask?.(task)
     } catch {}
   })
+  es.onopen = () => onOpen?.()
   es.onerror = (err) => { onError?.(err) }
   return () => { try { es.close() } catch {} }
 }
@@ -75,53 +76,41 @@ export async function runTaskWithProgress({ projectId = '', kind, payload = {}, 
 /** 等待已存在的后台任务完成（用于刚提交或刷新页面后自动续接） */
 export function waitForTask(taskId, { onProgress } = {}) {
   return new Promise((resolve, reject) => {
-    let settled = false
-    let pollTimer = null
-    let unsub = () => {}
-
-    const cleanup = () => {
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
-      try { unsub() } catch {}
-    }
-
-    const handle = (t) => {
-      if (!t || t.id !== taskId || settled) return
+    let settled = false, finishing = false, pollTimer = null, unsub = () => {}, polling = false
+    const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null }
+    const cleanup = () => { stopPoll(); unsub() }
+    const handle = async (t) => {
+      if (!t || t.id !== taskId || settled || finishing) return
       onProgress?.(t)
       if (t.status === 'done') {
-        settled = true
-        cleanup()
-        resolve(t)
-      } else if (t.status === 'failed') {
-        settled = true
-        cleanup()
-        const err = new Error(t.error || '后台任务执行失败')
-        err.task = t
-        reject(err)
-      } else if (t.status === 'cancelled') {
-        settled = true
-        cleanup()
-        const err = new Error('任务已取消')
-        err.cancelled = true
-        err.task = t
-        reject(err)
+        finishing = true
+        try {
+          const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}?result=1`, { cache:'no-store' })
+          const j = await r.json()
+          if (!r.ok || !j?.task?.result) throw new Error(j?.error || '任务结果暂未读取成功')
+          settled = true; cleanup(); resolve(j.task)
+        } catch { finishing = false; startPoll() }
+      } else if (t.status === 'failed' || t.status === 'cancelled') {
+        settled = true; cleanup()
+        const err = new Error(t.status === 'cancelled' ? '任务已取消' : t.error || '后台任务执行失败')
+        err.cancelled = t.status === 'cancelled'; err.task = t; reject(err)
       }
     }
-
-    unsub = subscribeTaskStream({
-      taskId,
-      onSnapshot: (list) => { const hit = list.find((x) => x.id === taskId); if (hit) handle(hit) },
-      onTask: handle,
-    })
-
-    // 兜底轮询（防止反代缓冲或短时断连漏掉终态事件）
-    pollTimer = setInterval(async () => {
-      if (settled) return
+    async function poll() {
+      if (settled || finishing || polling) return
+      polling = true
       try {
-        const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { cache: 'no-store' })
+        const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { cache:'no-store' })
         if (!r.ok) return
-        const j = await r.json()
-        if (j?.task) handle(j.task)
-      } catch {}
-    }, 3000)
+        const j = await r.json(); if (j.task) await handle(j.task)
+      } catch {} finally { polling = false }
+    }
+    function startPoll() { if (!pollTimer && !settled) { pollTimer = setInterval(poll, 3000); poll() } }
+    unsub = subscribeTaskStream({
+      taskId, onSnapshot: list => { stopPoll(); const t=list.find(x=>x.id===taskId); if(t) handle(t) },
+      onTask:t => { stopPoll(); handle(t) }, onError:startPoll,
+    })
+    // 连接建立或收到 EventSource 事件后关掉轮询，断连自动恢复。
+    startPoll()
   })
 }

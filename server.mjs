@@ -13,6 +13,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
+import { syncDramaAssetReferences } from './server/storyMemory.mjs'
+import { applyDramaPatch } from './server/dramaPatch.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
 import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
 import { createSplitStoryboardHandler } from './server/storyboard.mjs'
@@ -702,7 +704,18 @@ async function handleStateCollectionItemPost(req, res, name) {
   try {
     if (!ALLOWED_COLLECTIONS.has(name)) return sendJson(res, 400, { error: `不支持的集合：${name}` })
     const payload = await readJson(req)
-    const item = payload?.item ?? payload
+    let item = payload?.item ?? payload
+    if (name === 'dramas' && (payload?.patch || payload?.createOnly)) {
+      const id=String(payload.id||item?.id||'')
+      if (!id) return sendJson(res,400,{error:'缺少项目ID'})
+      const current=dbStore.getDramaItem(id)
+      if (payload.createOnly && current) return sendJson(res,409,{error:'项目已存在，请刷新'})
+      if (payload.patch) {
+        if (!current) return sendJson(res,404,{error:'项目不存在'})
+        try { item=applyDramaPatch(current,payload.patch) } catch(err) { return sendJson(res,409,{error:err.message}) }
+      }
+    }
+    if(name==='dramas' && (!payload?.patch || payload.patch.some(op=>op.path?.[0]==='assets'))) syncDramaAssetReferences(dbStore,item)
     const id = dbStore.upsertCollectionItem(name, item)
     sendJson(res, 200, { ok: true, name, id })
   } catch (err) {
@@ -1124,7 +1137,7 @@ const server = http.createServer(async (req, res) => {
       const rest = p.slice('/api/tasks/'.length).split('/').map((s) => decodeURIComponent(s))
       const taskId = rest[0] || ''
       if (rest.length === 1 && req.method === 'GET') {
-        const task = taskRunner.getTask(taskId)
+        const task = taskRunner.getTaskSummary(taskId, { result: urlObj.searchParams.get('result') === '1' })
         if (!task) return sendJson(res, 404, { error: '任务不存在' })
         return sendJson(res, 200, { ok: true, task })
       }

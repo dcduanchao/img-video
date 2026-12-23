@@ -406,7 +406,7 @@ async function doRewrite() {
   rewritingProgress.value = '提交后台扩写任务…'
   try {
     if (state.server.ok && state.server.db) {
-      persistDramas(true, drama)
+      if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
       const done = await runTaskWithProgress({
         projectId: drama.id,
         kind: 'scene.expand',
@@ -494,7 +494,7 @@ async function doExtractAssets() {
   try {
     let extracted = []
     if (state.server.ok && state.server.db) {
-      persistDramas(true, drama)
+      if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
       const done = await runTaskWithProgress({
         projectId: drama.id,
         kind: 'asset.extract',
@@ -513,6 +513,7 @@ async function doExtractAssets() {
         onTaskCreated: (t) => { extractingTaskId.value = t.id },
         onProgress: (t) => { extractingProgress.value = t.progressMsg || '后台提取资产中…' },
       })
+      if (done.result?.assets) { drama.assets = done.result.assets; toast(`提取完成：共 ${drama.assets.length} 项资产`, 'success'); return }
       extracted = Array.isArray(done.result?.extracted) ? done.result.extracted : []
     } else {
       extracted = await runDramaExtractAssets({
@@ -625,27 +626,10 @@ async function generateAssetImage(asset) {
   }
 }
 
-function resolveShotImageChoice(shot) {
-  if (shot?.imageModel?.channelId && shot?.imageModel?.model) {
-    return resolveChoice(imageGroups.value, shot.imageModel, resolvedImage.value)
-  }
-  return resolvedImage.value
-}
-function resolveShotVideoChoice(shot) {
-  if (shot?.videoModel?.channelId && shot?.videoModel?.model) {
-    return resolveChoice(videoGroups.value, shot.videoModel, resolvedVideo.value)
-  }
-  return resolvedVideo.value
-}
-function setShotImageModel(shot, v) { shot.imageModel = v; persistDramas() }
-function setShotVideoModel(shot, v) { shot.videoModel = v; persistDramas() }
-function setAssetImageModel(asset, v) { asset.imageModel = v; persistDramas() }
-function resolveAssetImageChoice(asset) {
-  if (asset?.imageModel?.channelId && asset?.imageModel?.model) {
-    return resolveChoice(imageGroups.value, asset.imageModel, resolvedImage.value)
-  }
-  return resolvedImage.value
-}
+// 每集只在顶栏选择模型，忽略历史保存的卡片级覆盖项。
+function resolveShotImageChoice() { return resolvedImage.value }
+function resolveShotVideoChoice() { return resolvedVideo.value }
+function resolveAssetImageChoice() { return resolvedImage.value }
 
 async function batchGenerateAssets() {
   const drama = activeDrama.value
@@ -790,6 +774,20 @@ async function attachTaskIfActive(drama, ep) {
   resumableBreakTask.value = null
   try {
     const tasks = await listBackgroundTasks({ projectId: drama.id, limit: 20 })
+    const active=(kind)=>tasks.find(t=>t.kind===kind&&t.payload?.episodeId===ep.id&&['running','queued'].includes(t.status))
+    const rewrite=active('scene.expand'), extract=active('asset.extract')
+    if(rewrite&&!rewriting.value){
+      rewriting.value=true;rewritingTaskId.value=rewrite.id
+      waitForTask(rewrite.id,{onProgress:t=>{rewritingProgress.value=t.progressMsg}}).then(done=>{
+        if(done.result?.rewrittenScript)ep.rewrittenScript=done.result.rewrittenScript
+      }).catch(err=>{if(!err.cancelled)toast(err.message,'error')}).finally(()=>{rewriting.value=false;rewritingTaskId.value='';rewritingProgress.value=''})
+    }
+    if(extract&&!extracting.value){
+      extracting.value=true;extractingTaskId.value=extract.id
+      waitForTask(extract.id,{onProgress:t=>{extractingProgress.value=t.progressMsg}}).then(done=>{
+        if(Array.isArray(done.result?.assets))drama.assets=done.result.assets
+      }).catch(err=>{if(!err.cancelled)toast(err.message,'error')}).finally(()=>{extracting.value=false;extractingTaskId.value='';extractingProgress.value=''})
+    }
     const activeBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && (t.status === 'running' || t.status === 'queued'))
     if (activeBreak && !breaking.value) {
       breaking.value = true
@@ -811,10 +809,25 @@ async function attachTaskIfActive(drama, ep) {
         .finally(() => { breaking.value = false; breakingProgress.value = ''; breakingTaskId.value = '' })
       return
     }
-    const failedBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && t.status === 'failed' && Object.keys(t.checkpoint?.completedChunks || {}).length > 0)
+    const failedBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && ['failed','cancelled'].includes(t.status) && Object.keys(t.checkpoint?.completedChunks || {}).length > 0)
     if (failedBreak) resumableBreakTask.value = failedBreak
   } catch {}
 }
+
+watch(() => state.server.ok && state.server.db, async ready => {
+  if(!ready||novelAnalyzing.value)return
+  try {
+    const tasks=await listBackgroundTasks({projectId:'novel_import',limit:20})
+    const active=tasks.find(t=>t.kind==='novel.analyze'&&['queued','running'].includes(t.status))
+    if(!active)return
+    novelAnalyzing.value=true;novelTaskId.value=active.id;showNovelImport.value=true
+    novelProgress.value=active.progressMsg||'恢复后台小说分析…'
+    await waitForTask(active.id,{onProgress:t=>{novelProgress.value=t.progressMsg}})
+    await syncCollectionsFromServer(true)
+    showNovelImport.value=false;toast('后台小说分析完成','success')
+  } catch(err) { if(!err?.cancelled)toast(err.message,'error') }
+  finally {novelAnalyzing.value=false;novelTaskId.value='';novelProgress.value=''}
+},{immediate:true})
 
 watch(activeEpisode, (ep) => {
   if (ep && activeDrama.value) attachTaskIfActive(activeDrama.value, ep)
@@ -869,7 +882,7 @@ async function doBreakStoryboards() {
   resumableBreakTask.value = null
   try {
     if (state.server.ok && state.server.db) {
-      persistDramas(true, drama)
+      if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
       const done = await runTaskWithProgress({
         projectId: drama.id,
         kind: 'storyboard.split',
@@ -1215,7 +1228,7 @@ async function batchGenerateVideos() {
       toast(`已拆分为 ${chains.length} 条独立链并发执行（由各渠道并发上限与 ComfyUI 地址池调度）`, 'info', 2600)
     }
     // 同一工作流连续入队，接戏链内部仍按镜头顺序执行。
-    const family = ([{ s }]) => s.videoModel?.model || (s.frameOnly ? 'FL2VA' : 'Ref2VA')
+    const family = ([{ s }]) => (s.frameOnly ? 'FL2VA' : (resolvedVideo.value?.model || 'Ref2VA'))
     chains.sort((a, b) => family(a).localeCompare(family(b)))
     await Promise.all(chains.map(runChain))
     if (stopBatchFlag.value) toast('已停止批量生成', 'info')
@@ -1859,9 +1872,6 @@ function sendExportToCanvas() {
                       </template>
                     </div>
                     <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
-                    <div class="ac-model-row">
-                      <ModelPicker :groups="imageGroups" :model-value="resolveAssetImageChoice(a)" placeholder="跟随顶栏图片模型" compact @update:model-value="setAssetImageModel(a, $event)" />
-                    </div>
                     <div class="ac-actions">
                       <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id]" @click="generateAssetImage(a)">
                         <Loader2 v-if="assetBusyMap[a.id]" :size="12" class="spin" />
@@ -1972,17 +1982,6 @@ function sendExportToCanvas() {
                   <label class="sc-field">指定参考图（按顺序，逗号分隔）
                     <input class="input sm" :value="(s.referenceImages || []).join('，')" @change="s.referenceImages = $event.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)" />
                   </label>
-                  <div class="sc-model-row">
-                    <div class="sc-model-slot">
-                      <span>首帧模型</span>
-                      <ModelPicker :groups="imageGroups" :model-value="resolveShotImageChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotImageModel(s, $event)" />
-                    </div>
-                    <div class="sc-model-slot">
-                      <span>视频模型</span>
-                      <ModelPicker :groups="videoGroups" :model-value="resolveShotVideoChoice(s)" placeholder="跟随顶栏" compact @update:model-value="setShotVideoModel(s, $event)" />
-                    </div>
-                  </div>
-
                   <div class="sc-body">
                     <div class="sc-left">
                       <div class="sc-field">

@@ -110,7 +110,7 @@ export async function runDramaRewrite({ channel, model, sourceText, skillBody, s
   const text = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请按规范改写以下原始内容：\n\n${clean}` },
-  ], { temperature: 0.7, maxTokens: 12288 })
+  ], { temperature: 0.7, maxTokens: Math.min(12288,Number(channel.textMaxOutputTokens)||12288), requireComplete:true })
   return String(text || '').trim()
 }
 
@@ -131,7 +131,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
   const raw = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${clean}` },
-  ], { temperature: 0.3, maxTokens: 65536 })
+  ], { temperature: 0.3, maxTokens: Math.min(16384,Number(channel.textMaxOutputTokens)||16384), requireComplete:true })
 
   return normalizeAssets(parseLlmJson(raw), existingAssets)
 }
@@ -267,7 +267,7 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
         const raw = await chatCompletion(channel, model, [
           { role: 'system', content: system },
           { role: 'user', content: `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}` },
-        ], { temperature: 0.4, maxTokens: 131072, requireComplete: true })
+        ], { temperature: 0.4, maxTokens: Math.min(16384,Number(channel.textMaxOutputTokens)||16384), requireComplete: true })
         // 拆镜不接受从残缺 JSON 内部截取出的局部对象。
         const json = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
         let parsed
@@ -420,10 +420,13 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   if (frameOnly) assets = []
   const linkedAssets = []
   const seen = new Set()
+  const requestedCodes = [shot.locationVariantId,...(shot.characterVariantIds||[]),...(shot.propIds||[])].filter(Boolean)
+  const codeMatch = a=>a.storyCode&&requestedCodes.some(code=>code===a.storyCode||code.startsWith(a.storyCode+'_V'))
   const addAsset = (a) => {
     if (!a || seen.has(a.id) || (!a.assetId && !a.src)) return
     seen.add(a.id)
-    const look = a.looks?.find(x => x.name === shot.looks?.[a.id])
+    const code=requestedCodes.find(x=>a.storyCode&&x.startsWith(a.storyCode+'_V'))
+    const look = a.looks?.find(x => x.name === shot.looks?.[a.id]) || a.looks?.find(x=>code&&x.storyVariantCode===code)
     const selected = look ? { ...a, ...look, name: a.name } : a
     const image = selected.useSheet && selected.sheet ? selected.sheet : selected
     linkedAssets.push({ ...selected, assetId: image.assetId, src: image.src })
@@ -443,6 +446,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
       || (shot.characters || []).includes(a.name)
       || (shot.props || []).includes(a.name)
       || (shot.videoPrompt || '').includes(`@${a.name}`)
+      || codeMatch(a)
     ) {
       addAsset(a)
     }

@@ -43,13 +43,15 @@ export function normalizeExtractedAssets(parsed, existingAssets = []) {
   const normalizeKind = (arr, type) => (Array.isArray(arr) ? arr : [])
     .filter((x) => x && String(x.name || '').trim())
     .map((x) => {
-      const name = String(x.name).trim()
+      const supplied = String(x.name).trim()
+      const prior = existingAssets.find(a => a.type === type && (a.name === supplied || a.aliases?.includes(supplied) || x.aliases?.includes(a.name)))
+      const name = prior?.name || supplied
       return {
         type,
         name,
         ...(type === 'character' ? {
           subjectNo: allocSubject(name, x.subjectNo),
-          aliases: Array.isArray(x.aliases) ? x.aliases.map(String).filter(Boolean) : [],
+          aliases: [...new Set([...(prior?.aliases || []), ...(Array.isArray(x.aliases) ? x.aliases.map(String).filter(Boolean) : []), ...(supplied !== name ? [supplied] : [])])].filter(a => a !== name),
           outfit: String(x.outfit || '').trim(),
           voice: String(x.voice || '').trim(),
         } : {}),
@@ -80,7 +82,7 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
     }
   }
   const counts = { character: 0, location: 0, prop: 0 }
-  for (const a of existing) counts[a.kind] = (counts[a.kind] || 0) + 1
+  for (const a of existing) counts[a.kind] = Math.max(counts[a.kind] || 0, Number(String(a.code).match(/\d+$/)?.[0]) || 0)
 
   let added = 0
   let updated = 0
@@ -89,7 +91,7 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
   for (const item of extractedList) {
     const kind = item.type === 'scene' ? 'location' : (item.type === 'prop' ? 'prop' : 'character')
     const key = `${kind}::${item.name.toLowerCase()}`
-    const hit = byKey.get(key)
+    const hit = byKey.get(key) || (item.aliases || []).map(al => byKey.get(`${kind}::${String(al).toLowerCase()}`)).find(Boolean)
     let assetId = hit?.id || ''
     let code = hit?.code || ''
 
@@ -102,6 +104,8 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
         SET aliases_json = ?, base_prompt = ?, voice_id = COALESCE(NULLIF(voice_id, ''), ?), meta_json = ?, updated_at = ?
         WHERE id = ?
       `).run(JSON.stringify(mergedAliases), basePrompt, item.voice || '', JSON.stringify(meta), now, hit.id)
+      const merged = { ...hit, aliases: mergedAliases, basePrompt, meta }
+      for (const name of [hit.name, item.name, ...mergedAliases]) byKey.set(`${kind}::${String(name).toLowerCase()}`, merged)
       updated++
     } else {
       counts[kind] = (counts[kind] || 0) + 1
@@ -114,23 +118,29 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
           (id, project_id, code, kind, name, aliases_json, base_prompt, ref_asset_id, ref_url, voice_id, meta_json, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
       `).run(assetId, projectId, code, kind, item.name, JSON.stringify(item.aliases || []), item.imagePrompt || item.appearance || '', item.voice || '', JSON.stringify(meta), now)
-      byKey.set(key, { id: assetId, code, kind, name: item.name, aliases: item.aliases || [], basePrompt: item.imagePrompt || '', meta })
+      const addedAsset = { id: assetId, code, kind, name: item.name, aliases: item.aliases || [], basePrompt: item.imagePrompt || '', meta }
+      for (const name of [item.name, ...(item.aliases || [])]) byKey.set(`${kind}::${String(name).toLowerCase()}`, addedAsset)
       added++
     }
 
     // 写入可选变体（如不同服装 / 昼夜）
     if (Array.isArray(item.variants) && item.variants.length && assetId && code) {
-      item.variants.forEach((v, idx) => {
+      const stored = dbStore.db.prepare('SELECT * FROM story_asset_variants WHERE project_id=? AND asset_id=?').all(projectId, assetId)
+      let seq = Math.max(0, ...stored.map(v => Number(v.code.match(/_V(\d+)$/)?.[1]) || 0))
+      for (const v of item.variants) {
         const label = String(typeof v === 'string' ? v : (v?.label || v?.name || '')).trim()
-        if (!label) return
-        const vCode = `${code}_V${idx + 1}`
+        if (!label) continue
         const delta = String(typeof v === 'string' ? v : (v?.promptDelta || v?.prompt || label)).trim()
+        const old = stored.find(x => x.label.trim().toLowerCase() === label.toLowerCase())
+        if (old) continue // 已建档版本及其定妆参考图不可由提取任务覆盖
+        const vCode = `${code}_V${++seq}`
         dbStore.db.prepare(`
-          INSERT OR REPLACE INTO story_asset_variants
+          INSERT INTO story_asset_variants
             (id, project_id, asset_id, code, label, prompt_delta, ref_asset_id, ref_url, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, '', '', ?)
         `).run(makeId('sav'), projectId, assetId, vCode, label, delta, now)
-      })
+        stored.push({ code: vCode, label })
+      }
     }
   }
   return { added, updated }
@@ -155,6 +165,7 @@ export function recordSceneMemory(dbStore, {
   const existing = dbStore.getStoryScene(projectId, episodeNum, sceneNum)
   const sceneId = existing?.id || makeId('sc')
 
+  return dbStore.withTx(() => {
   dbStore.db.prepare(`
     INSERT INTO story_scenes
       (id, project_id, episode_num, scene_num, scene_code, title, outline, script_text, summary, status, updated_at)
@@ -168,21 +179,33 @@ export function recordSceneMemory(dbStore, {
       updated_at = excluded.updated_at
   `).run(sceneId, projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, code, title, outline, scriptText, summary, now)
 
+  const previousStates = dbStore.db.prepare('SELECT * FROM story_states WHERE project_id=? AND episode_num=? AND scene_num=?').all(projectId, Number(episodeNum)||1, Number(sceneNum)||1)
+  const resolved = new Set(previousStates.filter(s => s.resolved).map(s => s.content))
+  dbStore.db.prepare('DELETE FROM story_states WHERE project_id=? AND episode_num=? AND scene_num=?').run(projectId, Number(episodeNum)||1, Number(sceneNum)||1)
   const insState = dbStore.db.prepare(`
     INSERT INTO story_states (id, project_id, episode_num, scene_num, entity_code, state_type, content, resolved, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
+  const allAssets = dbStore.listStoryAssets(projectId)
+  const seen = new Set()
   for (const st of Array.isArray(states) ? states : []) {
     const content = String(typeof st === 'string' ? st : (st?.content || st?.state || '')).trim()
     if (!content) continue
     const entity = String(typeof st === 'object' ? (st.entityCode || st.entity || st.character || '') : '').trim()
-    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, entity, 'character_state', content, now)
+    const canon = allAssets.find(a => a.kind === 'character' && (a.code === entity || a.name === entity || a.aliases?.includes(entity)))?.code || entity
+    const key = canon + ':' + content
+    if (seen.has(key)) continue
+    seen.add(key)
+    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, canon, 'character_state', content, 0, now)
   }
   for (const fs of Array.isArray(foreshadows) ? foreshadows : []) {
     const content = String(typeof fs === 'string' ? fs : (fs?.content || fs?.title || '')).trim()
     if (!content) continue
-    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, '', 'foreshadow', content, now)
+    if (seen.has('foreshadow:' + content)) continue
+    seen.add('foreshadow:' + content)
+    insState.run(makeId('st'), projectId, Number(episodeNum) || 1, Number(sceneNum) || 1, '', 'foreshadow', content, resolved.has(content) ? 1 : 0, now)
   }
+  })
 }
 
 /** 按当前分块剧本内容精确筛选出场资产，避免把全书 60+ 资产全塞进 Prompt */
@@ -233,7 +256,7 @@ export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
     if (variants.length) {
       const labelHit = variants.find((v) => v.label && contextText.includes(v.label))
       if (labelHit?.code) return labelHit.code
-      return variants[0].code
+      return hit.asset.code // 未命中具体版本时使用主资产，不擅自切换服装
     }
     return hit.asset.code
   }
@@ -257,5 +280,37 @@ export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
     locationVariantId,
     characterVariantIds: [...charSet],
     propIds: [...propSet],
+  }
+}
+
+// Keep the normalized asset registry and the actual workbench reference images
+// connected. User-selected looks retain stable variant codes across re-extraction.
+export function syncDramaAssetReferences(dbStore,drama) {
+  const projectId=drama.novelProjectId||drama.id
+  if(!projectId||!Array.isArray(drama.assets))return
+  const kindOf=a=>a.type==='scene'?'location':a.type
+  let registry=dbStore.listStoryAssets(projectId)
+  const find=a=>registry.find(x=>x.kind===kindOf(a)&&(x.code===a.storyCode||x.name===a.name||x.aliases?.includes(a.name)))
+  const newAssets=drama.assets.filter(a=>a.name&&['character','scene','prop'].includes(a.type)&&!find(a))
+  if(newAssets.length) { syncAssetsToStoryTables(dbStore,projectId,newAssets);registry=dbStore.listStoryAssets(projectId) }
+  for(const a of drama.assets){
+    const hit=find(a);if(!hit)continue
+    a.storyCode=hit.code
+    // An actual reference from the workbench is authoritative for this asset.
+    if(a.assetId||a.src) dbStore.db.prepare('UPDATE story_assets SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
+      .run(a.assetId||'',a.src||'',nowIso(),hit.id)
+    for(const look of a.looks||[]){
+      if(!look.name)continue
+      let variant=hit.variants.find(v=>v.code===look.storyVariantCode||v.label===look.name)
+      if(!variant){
+        syncAssetsToStoryTables(dbStore,projectId,[{...a,variants:[{label:look.name,promptDelta:look.appearance||look.imagePrompt||look.outfit||look.name}]}])
+        registry=dbStore.listStoryAssets(projectId)
+        variant=find(a)?.variants.find(v=>v.label===look.name)
+      }
+      if(!variant)continue
+      look.storyVariantCode=variant.code
+      if(look.assetId||look.src) dbStore.db.prepare('UPDATE story_asset_variants SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
+        .run(look.assetId||'',look.src||'',nowIso(),variant.id)
+    }
   }
 }

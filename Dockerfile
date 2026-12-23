@@ -8,6 +8,7 @@ RUN npm ci
 COPY index.html vite.config.js ./
 COPY public ./public
 COPY src ./src
+COPY server/dramaPatch.mjs ./server/dramaPatch.mjs
 RUN npm run build
 
 # Stage 2: 轻量生产运行镜像（仅依赖 Node 24 内置模块与 ffmpeg）

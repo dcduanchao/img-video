@@ -1,21 +1,21 @@
 <script setup>
-import { computed, onMounted, onBeforeUnmount } from 'vue'
+import { computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import { state, initStore, toggleSidebar } from './store.js'
 import AppSidebar from './components/AppSidebar.vue'
 import Topbar from './components/Topbar.vue'
 import StudioView from './components/StudioView.vue'
-import GalleryView from './components/GalleryView.vue'
-import CanvasView from './components/CanvasView.vue'
-import EcommerceView from './components/EcommerceView.vue'
-import OutfitView from './components/OutfitView.vue'
-import SettingsView from './components/SettingsView.vue'
-import PptView from './components/PptView.vue'
-import SuiteView from './components/SuiteView.vue'
-import SkillsView from './components/SkillsView.vue'
-import DramaView from './components/DramaView.vue'
-import UsageView from './components/UsageView.vue'
-import TemplateDrawer from './components/TemplateDrawer.vue'
-import OutfitGalleryPicker from './components/OutfitGalleryPicker.vue'
+const GalleryView = defineAsyncComponent(() => import('./components/GalleryView.vue'))
+const CanvasView = defineAsyncComponent(() => import('./components/CanvasView.vue'))
+const EcommerceView = defineAsyncComponent(() => import('./components/EcommerceView.vue'))
+const OutfitView = defineAsyncComponent(() => import('./components/OutfitView.vue'))
+const SettingsView = defineAsyncComponent(() => import('./components/SettingsView.vue'))
+const PptView = defineAsyncComponent(() => import('./components/PptView.vue'))
+const SuiteView = defineAsyncComponent(() => import('./components/SuiteView.vue'))
+const SkillsView = defineAsyncComponent(() => import('./components/SkillsView.vue'))
+const DramaView = defineAsyncComponent(() => import('./components/DramaView.vue'))
+const UsageView = defineAsyncComponent(() => import('./components/UsageView.vue'))
+const TemplateDrawer = defineAsyncComponent(() => import('./components/TemplateDrawer.vue'))
+const OutfitGalleryPicker = defineAsyncComponent(() => import('./components/OutfitGalleryPicker.vue'))
 import Lightbox from './components/Lightbox.vue'
 import ToastHost from './components/ToastHost.vue'
 import ShortcutHelp from './components/ShortcutHelp.vue'

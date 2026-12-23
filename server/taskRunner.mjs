@@ -8,6 +8,7 @@
 export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
   const handlers = new Map() // kind -> async (task, ctx) => result
   const cancelledIds = new Set()
+  const controllers = new Map()
   const sseClients = new Set() // { res, taskId, projectId, heartbeat }
   const maxConcurrent = Math.max(1, Math.min(8, Number(concurrency) || 2))
 
@@ -22,7 +23,7 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
       if (client.taskId && payload?.id && payload.id !== client.taskId) continue
       if (client.projectId && payload?.projectId && payload.projectId !== client.projectId) continue
       try {
-        client.res.write(dataStr)
+        if (!client.res.write(dataStr)) detachClient(client) // 慢客户端重连即可补最新快照
       } catch {
         detachClient(client)
       }
@@ -47,17 +48,17 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
 
     // 推送初始快照
     const snapshot = taskId
-      ? [dbStore.getPipelineTask(taskId)].filter(Boolean)
+      ? [dbStore.getPipelineTaskSummary(taskId)].filter(Boolean)
       : dbStore.listPipelineTasks({ projectId, limit: 30 })
     res.write(`event: snapshot\ndata: ${JSON.stringify({ tasks: snapshot })}\n\n`)
 
     const heartbeat = setInterval(() => {
-      try { res.write(': ping\n\n') } catch { detachClient(client) }
+      try { if (!res.write(': ping\n\n')) detachClient(client) } catch { detachClient(client) }
     }, 20000)
     const client = { res, taskId: String(taskId || ''), projectId: String(projectId || ''), heartbeat }
     sseClients.add(client)
 
-    req.on('close', () => detachClient(client))
+    res.on('close', () => detachClient(client))
     req.on('error', () => detachClient(client))
   }
 
@@ -80,7 +81,7 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
       const task = dbStore.claimNextQueuedTask()
       if (!task) break
       running++
-      broadcast('task', task)
+      broadcast('task', dbStore.getPipelineTaskSummary(task.id))
       executeTask(task).finally(() => {
         running = Math.max(0, running - 1)
         schedulePump()
@@ -100,8 +101,10 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
       return
     }
 
+    const controller = new AbortController()
+    controllers.set(task.id, controller)
     const ctx = {
-      dbStore,
+      dbStore, signal:controller.signal,
       isCancelled: () => cancelledIds.has(task.id),
       updateProgress: ({ current, total, msg, checkpoint } = {}) => {
         const updated = dbStore.updatePipelineTask(task.id, {
@@ -147,8 +150,8 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
         broadcast('task', cancelled)
         return
       }
-      const latest = dbStore.getPipelineTask(task.id)
-      const canAutoRetry = latest && latest.attempts < latest.maxAttempts && !/不支持|缺少|无效/.test(msg)
+      const latest = dbStore.getPipelineTaskSummary(task.id)
+      const canAutoRetry = latest && latest.attempts < latest.maxAttempts && !/不支持|缺少|无效|输入预算|未指定|未找到|401|403/.test(msg)
       const next = dbStore.updatePipelineTask(task.id, {
         status: canAutoRetry ? 'queued' : 'failed',
         error: msg,
@@ -156,12 +159,14 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
         ...(canAutoRetry ? {} : { finishedAt: new Date().toISOString() }),
       })
       broadcast('task', next)
-    }
+    } finally { controllers.delete(task.id) }
   }
 
   function enqueueTask({ projectId = '', kind, payload = {}, priority = 0, maxAttempts = 3 }) {
     if (!kind) throw new Error('缺少任务类型 kind')
     if (!handlers.has(String(kind))) throw new Error(`不支持的任务类型：${kind}`)
+    const active = projectId && kind !== 'novel.analyze' && dbStore.findActivePipelineTask(projectId, kind, String(payload?.episodeId || ''))
+    if (active) return active
     const task = dbStore.createPipelineTask({ projectId, kind, payload, priority, maxAttempts })
     broadcast('task', task)
     schedulePump()
@@ -169,7 +174,7 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
   }
 
   function cancelTask(id) {
-    const task = dbStore.getPipelineTask(id)
+    const task = dbStore.getPipelineTaskSummary(id)
     if (!task) return null
     if (task.status === 'queued') {
       const updated = dbStore.updatePipelineTask(id, {
@@ -182,6 +187,7 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
     }
     if (task.status === 'running') {
       cancelledIds.add(id)
+      controllers.get(id)?.abort()
       const updated = dbStore.updatePipelineTask(id, { progressMsg: '正在取消…' })
       broadcast('task', updated)
       return updated
@@ -190,9 +196,9 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
   }
 
   function retryTask(id) {
-    const task = dbStore.getPipelineTask(id)
+    const task = dbStore.getPipelineTaskSummary(id)
     if (!task) return null
-    if (task.status === 'running' || task.status === 'queued') return task
+    if (['running','queued','done'].includes(task.status)) return task
     cancelledIds.delete(id)
     const updated = dbStore.updatePipelineTask(id, {
       status: 'queued',
@@ -240,6 +246,7 @@ export function createTaskRunner(dbStore, { concurrency = 2 } = {}) {
     retryTask,
     attachSseClient,
     getTask: (id) => dbStore.getPipelineTask(id),
+    getTaskSummary: (id, options) => dbStore.getPipelineTaskSummary(id, options),
     listTasks: (opts) => dbStore.listPipelineTasks(opts),
     start,
     stop,
