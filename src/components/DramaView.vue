@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
+import { needsSequentialVideo, executeVideoQueue } from '../lib/dramaVideoQueue.js'
 import { textTaskState, finishTextTask } from '../lib/dramaTextTasks.js'
 import { projectAssetScripts, mergeExtractedAssets, replaceExtractedAssets } from '../../server/assetExtraction.mjs'
 import {
@@ -368,7 +369,7 @@ async function locateBatchItem(id) {
 const characters = computed(() => (activeDrama.value?.assets || []).filter(a => a.type === 'character' && a.looks?.length))
 function working(owner) {
   return prod.busy.has(owner.id) || !!assetBusyMap.value[owner.id] ||
-    ['vid_', 'kf_', 'opt_'].some(prefix => shotBusyMap.value[prefix + owner.id])
+    ['vid_', 'kf_', 'opt_', 'ext_'].some(prefix => shotBusyMap.value[prefix + owner.id])
 }
 async function inspectAll() {
   const ep = activeEpisode.value
@@ -809,11 +810,11 @@ function applyAutoChainModes(ep) {
 
 function toggleAutoChain(e) {
   const ep = activeEpisode.value
-  if (!ep) return
+  if (!ep || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(working)) return
   ep.autoChainSameScene = !!e.target.checked
   applyAutoChainModes(ep)
   persistDramas()
-  toast(ep.autoChainSameScene ? '已开启同场景自动尾帧接戏（切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
+  toast(ep.autoChainSameScene ? '已开启顺序接戏（整集逐镜生成，切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
 }
 
 async function attachTaskIfActive(drama,ep) {
@@ -1102,7 +1103,8 @@ async function generateShotVideo(shot, idx, batch=null) {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || !shot || ep.shots[idx] !== shot) return false
-  if (working(shot) || shot.pendingJob || (!batch&&shotInBatch(shot.id))) {
+  if(!batch&&needsSequentialVideo(ep)&&ep.shots.some(working)){toast('顺序接戏模式，请等待当前镜头完成','info');return false}
+  if (working(shot) || shot.pendingJob || (!batch&&(batchVideoRunning.value||shotInBatch(shot.id)))) {
     updateBatchTask(batch,shot.id,'skipped','镜头已有旧任务关联或正在执行')
     toast('该镜头已有任务，旧任务可在卡片解除关联', 'info')
     return false
@@ -1116,6 +1118,7 @@ async function generateShotVideo(shot, idx, batch=null) {
 
   try {
     const prevShot = idx > 0 ? ep.shots[idx - 1] : null
+    if(shot.driveMode==='prev_frame'&&(!prevShot?.videoUrl||working(prevShot)||prevShot.pendingJob))throw Error('请等待上一镜视频生成及尾帧准备完成')
     if(shot.driveMode==='keyframe'&&shot.wardrobeFrameStale)throw Error('该镜头服装已修改，请重新生成首帧')
     if(shot.driveMode==='prev_frame'&&prevShot?.wardrobeVideoStale)throw Error('上一镜服装已修改，请先重新生成上一镜视频或改为参考图模式')
     const degraded = shot.driveMode === 'prev_frame' && prevShot?.chainDepth >= MAX_ENDFRAME_CHAIN_DEPTH
@@ -1200,8 +1203,10 @@ async function generateShotVideo(shot, idx, batch=null) {
         shot.lastFrameUrl = await extractVideoFrame(shot.videoUrl, 'last')
       } catch {}
     }
+    const nextShot=ep.shots[idx+1]
+    if(nextShot?.driveMode==='prev_frame'&&!nextShot.videoUrl&&!shot.lastFrameUrl)throw Error('本镜视频已保存，但尾帧抽取失败，请先抽尾帧再继续接戏')
     shot.progressText = ''
-    persistDramas()
+    if(!await persistDramas(true,drama))throw Error('视频已生成，但尾帧/项目保存失败，请同步后继续')
     if (ep.autoReview && activeEpisode.value === ep) await prod.inspect(shot, drama, ep)
     updateBatchTask(batch,shot.id,'done','视频已保存',{host:item.channelName,model:item.model})
     toast(`镜头 ${idx + 1} 视频已生成`, 'success', 1800)
@@ -1211,7 +1216,7 @@ async function generateShotVideo(shot, idx, batch=null) {
     shot.error = String(err.message || err)
     updateBatchTask(batch,shot.id,'failed',shot.error)
     shot.progressText = ''
-    persistDramas()
+    persistDramas(true,drama)
     toast(`镜头 ${idx + 1} 生成失败：${shot.error}`, 'error', 4200)
     return false
   } finally {
@@ -1240,66 +1245,41 @@ async function batchGenerateKeyframes() {
   finally{endBatch(batch,failure?{phase:'failed',message:failure}:undefined)}
 }
 
+const sequentialVideo=computed(()=>needsSequentialVideo(activeEpisode.value))
+const sequentialVideoBusy=computed(()=>sequentialVideo.value&&Boolean(activeEpisode.value?.shots.some(working)))
 async function batchGenerateVideos() {
-  const ep = activeEpisode.value,drama=activeDrama.value
-  if (!ep || !drama || batchVideoRunning.value || batchKeyframeRunning.value) return
-  const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
-  if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
+  const ep=activeEpisode.value,drama=activeDrama.value
+  if(!ep||!drama||batchVideoRunning.value||batchKeyframeRunning.value)return
+  if(ep.shots.some(working))return toast('请先等待本集正在执行的镜头任务','info')
+  const pending=ep.shots.map((s,i)=>({s,i})).filter(({s})=>!s.videoUrl)
+  if(!pending.length)return toast('所有镜头均已出片','info')
+  const serial=needsSequentialVideo(ep)
   const batch=beginBatch(drama.id,ep.id,'video',pending.map(({s,i})=>({id:s.id,label:`#${i+1} ${s.title||'镜头'}`,model:resolvedVideo.value?.model})))
   if(!batch)return
-  batch.stopRequested=false
-
-  // 智能链式分组：prev_frame 接戏镜头留在同一串行链内，独立镜头 / 不同场景分成多条链并行执行！
-  const chains = []
-  let currentChain = []
-  for (let i = 0; i < ep.shots.length; i++) {
-    const s = ep.shots[i]
-    const startsNew = i === 0 || s.driveMode !== 'prev_frame'
-    if (startsNew && currentChain.length) {
-      chains.push(currentChain)
-      currentChain = []
-    }
-    if (!s.videoUrl) currentChain.push({ s, i })
-  }
-  if (currentChain.length) chains.push(currentChain)
-
-  let ok = 0,failure
-  const runChain = async (chain) => {
-    for (let ii=0;ii<chain.length;ii++) {
-      const {s,i}=chain[ii]
-      if (batch.stopRequested || ep !== activeEpisode.value) {
-        for(const x of chain.slice(ii))updateBatchTask(batch,x.s.id,'skipped',batch.stopRequested?'批次已停止':'已切换剧集');break
+  batch.stopRequested=false;batch.serial=serial
+  let ok=0,failure
+  try{
+    const parallelism=serial?1:await generationConcurrency(resolvedVideo.value,drama.videoHosts)
+    if(serial)toast('接戏模式：按镜头顺序逐条生成，前一镜完成后再开始下一镜','info',3000)
+    await executeVideoQueue(pending,{
+      serial,parallelism,
+      stopReason:()=>batch.stopRequested?'批次已停止':ep!==activeEpisode.value?'已切换剧集':'',
+      onSkip:({s},reason)=>updateBatchTask(batch,s.id,'skipped',reason),
+      run:async({s,i})=>{
+        if(s.pendingJob||working(s)){updateBatchTask(batch,s.id,'skipped','已有旧任务关联或正在执行');return false}
+        const success=await generateShotVideo(s,i,batch)
+        if(success)ok++
+        else updateBatchTask(batch,s.id,'failed',s.error||'生成失败')
+        return success
       }
-      if (s.pendingJob || working(s)) {
-        updateBatchTask(batch,s.id,'skipped','已有旧任务关联或正在执行')
-        for(const x of chain.slice(ii+1))updateBatchTask(batch,x.s.id,'skipped','前一镜未完成，接戏链暂停')
-        break
-      }
-      const success = await generateShotVideo(s, i, batch)
-      if (success) ok++
-      else {
-        updateBatchTask(batch,s.id,'failed',s.error||'生成失败')
-        for(const x of chain.slice(ii+1))updateBatchTask(batch,x.s.id,'skipped','前一镜失败，接戏链暂停')
-        break
-      }
-    }
-  }
-
-  try {
-    if (chains.length > 1) {
-      toast(`已拆分为 ${chains.length} 条独立链并发执行（由各渠道并发上限与 ComfyUI 地址池调度）`, 'info', 2600)
-    }
-    // 同一工作流连续入队，接戏链内部仍按镜头顺序执行。
-    const family = ([{ s }]) => (s.frameOnly ? 'FL2VA' : (resolvedVideo.value?.model || 'Ref2VA'))
-    chains.sort((a, b) => family(a).localeCompare(family(b)))
-    await runBounded(chains,await generationConcurrency(resolvedVideo.value,activeDrama.value?.videoHosts),runChain)
-    if (batch.stopRequested) toast('已停止批量生成', 'info')
-    else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
-  } catch(err){failure=err.message||'批量生视频失败';toast(failure,'error')} finally {
-    endBatch(batch,failure?{phase:'failed',message:failure}:{phase:'skipped',message:batch.stopRequested?'批次已停止':'未启动'})
-  }
+    })
+    if(batch.stopRequested)toast('已停止后续镜头提交','info')
+    else toast(`本批完成 ${ok}/${pending.length} 个镜头`,ok>0?'success':'info')
+  }catch(err){failure=err.message||'生视频失败';toast(failure,'error')}
+  finally{endBatch(batch,failure?{phase:'failed',message:failure}:{phase:'skipped',message:batch.stopRequested?'批次已停止':'未启动'})}
 }
 function useNextFrame(s, i) {
+  if(batchVideoRunning.value||working(s))return
   const next = activeEpisode.value.shots[i + 1]
   s.targetFrame = { assetId: next.keyframeAssetId, src: next.keyframeSrc }
   if (s.driveMode === 'reference') s.driveMode = 'keyframe'
@@ -1353,11 +1333,12 @@ function getShotInputPreviews(shot, idx) {
 }
 
 async function manualExtractLastFrame(shot, idx) {
-  if (!shot?.videoUrl) return
+  const drama=activeDrama.value
+  if (!shot?.videoUrl || !drama || batchVideoRunning.value || working(shot)) return
   shotBusyMap.value = { ...shotBusyMap.value, [`ext_${shot.id}`]: true }
   try {
     shot.lastFrameUrl = await extractVideoFrame(shot.videoUrl, 'last')
-    persistDramas()
+    persistDramas(true,drama)
     toast(`已抽取镜头 #${idx + 1} 尾帧`, 'success', 1400)
   } catch (err) {
     toast('抽尾帧失败：' + (err.message || err), 'error', 3600)
@@ -2000,7 +1981,7 @@ function sendExportToCanvas() {
                 <select v-model="activeEpisode.videoPromptSkillId" class="input sm skill-select" title="视频提示词 Skill">
                   <option v-for="skill in videoPromptSkills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
                 </select>
-                <button class="btn btn-dark btn-sm" :disabled="breaking" @click="doBreakStoryboards">
+                <button class="btn btn-dark btn-sm" :disabled="breaking || batchVideoRunning || batchKeyframeRunning" @click="doBreakStoryboards">
                   <Loader2 v-if="breaking" :size="13" class="spin" />
                   <Scissors v-else :size="13" />
                   {{ breaking ? (breakingProgress || '后台拆镜中…') : 'AI 拆解分镜' }}
@@ -2013,7 +1994,7 @@ function sendExportToCanvas() {
                 </button>
                 <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
                 <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">
-                  <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" @change="toggleAutoChain" />
+                  <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" :disabled="batchVideoRunning || batchKeyframeRunning" @change="toggleAutoChain" />
                   <span>同场景自动尾帧接戏</span>
                 </label>
                 <button class="btn btn-sm" :disabled="batchKeyframeRunning || batchVideoRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
@@ -2021,10 +2002,10 @@ function sendExportToCanvas() {
                   <ImageIcon v-else :size="13" />
                   {{ batchKeyframeRunning ? '生首帧中…' : '批量并发生首帧' }}
                 </button>
-                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" title="独立镜头并发执行，接戏镜头自动串行等待尾帧" @click="batchGenerateVideos">
-                  <Play :size="13" /> 批量并发生视频
+                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" :title="sequentialVideo ? '按镜头顺序执行，前一镜完成才开始下一镜' : '独立镜头按模型配置并发'" @click="batchGenerateVideos">
+                  <Play :size="13" /> {{ sequentialVideo ? '顺序生视频' : '批量并发生视频' }}
                 </button>
-                <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> 停止批量</button>
+                <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> {{ videoBatch?.serial ? '停止顺序生成' : '停止批量' }}</button>
                 <button class="btn btn-sm" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
               </div>
             </div>
@@ -2033,7 +2014,7 @@ function sendExportToCanvas() {
               <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts"
                 :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" @inspect-all="inspectAll" />
               <DramaBatchPanel :batch="keyframeBatch" title="批量首帧" @locate="locateBatchItem" />
-              <DramaBatchPanel :batch="videoBatch" title="批量生视频" @locate="locateBatchItem" />
+              <DramaBatchPanel :batch="videoBatch" :title="videoBatch?.serial ? '顺序生视频' : '批量生视频'" @locate="locateBatchItem" />
               <div v-if="!activeEpisode.shots.length" class="inner-empty">
                 <Video :size="28" />
                 <strong>还没有分镜</strong>
@@ -2047,8 +2028,8 @@ function sendExportToCanvas() {
                       <input v-model="s.title" class="sc-title-input" placeholder="镜头标题" />
                       <span class="pill">{{ s.shotSize }}</span>
                       <span class="pill">{{ s.cameraMove }}</span>
-                      <label class="dur-chip">时长 <input v-model.number="s.duration" type="number" min="3" max="30" /> s</label>
-                      <select v-model="s.driveMode" class="mode-sel" title="画面驱动方式">
+                      <label class="dur-chip">时长 <input v-model.number="s.duration" :disabled="batchVideoRunning || working(s)" type="number" min="3" max="30" /> s</label>
+                      <select v-model="s.driveMode" :disabled="batchVideoRunning || working(s)" class="mode-sel" title="画面驱动方式">
                         <option value="reference">资产多图参考</option>
                         <option value="keyframe">先出首帧图 → I2V</option>
                         <option value="prev_frame" :disabled="idx === 0">上一镜尾帧接戏</option>
@@ -2081,7 +2062,7 @@ function sendExportToCanvas() {
                     <small v-if="s.wardrobeVideoStale || s.wardrobeFrameStale" class="sc-err">造型已变更，旧首帧/视频需重新生成</small>
                     <small v-if="s.lastWorkflow">最近选择 · {{ s.lastWorkflow }}</small>
                   </div>
-                  <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" /> 视频只传首尾帧（FL2VA），资产图仅用于生成首帧</label>
+                  <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" :disabled="batchVideoRunning || working(s)" /> 视频只传首尾帧（FL2VA），资产图仅用于生成首帧</label>
                   <label class="sc-field">指定参考图（按顺序，逗号分隔）
                     <input class="input sm" :value="(s.referenceImages || []).join('，')" @change="s.referenceImages = $event.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)" />
                   </label>
@@ -2104,14 +2085,14 @@ function sendExportToCanvas() {
                         <div class="sc-field-head">
                           <span>目标尾帧（可选）</span>
                           <button class="tiny-btn" :disabled="working(s)" @click="prod.compileFrame(s, true)">Skill 编译尾帧</button>
-                          <button class="tiny-btn" :disabled="working(s) || !!s.pendingJob || shotInBatch(s.id)" @click="prod.extraImage(s, 'targetFrame')">生成尾帧</button>
+                          <button class="tiny-btn" :disabled="batchVideoRunning || working(s) || !!s.pendingJob || shotInBatch(s.id)" @click="prod.extraImage(s, 'targetFrame')">生成尾帧</button>
                         </div>
                         <textarea class="sc-textarea" v-model="s.endPrompt" rows="2" placeholder="描述动作结束时的静态画面"></textarea>
                         <div class="prod-row">
-                          <button v-if="activeEpisode.shots[idx+1]?.keyframeAssetId || activeEpisode.shots[idx+1]?.keyframeSrc" class="tiny-btn" @click="useNextFrame(s, idx)">用下一镜首帧</button>
+                          <button v-if="activeEpisode.shots[idx+1]?.keyframeAssetId || activeEpisode.shots[idx+1]?.keyframeSrc" class="tiny-btn" :disabled="batchVideoRunning || working(s)" @click="useNextFrame(s, idx)">用下一镜首帧</button>
                           <template v-if="s.targetFrame">
                             <img class="prod-thumb" :src="srcOf(s.targetFrame)" alt="目标尾帧" @click="openLightbox({kind:'image',src:srcOf(s.targetFrame)})" />
-                            <button class="tiny-btn" @click="s.targetFrame = null">移除目标尾帧</button>
+                            <button class="tiny-btn" :disabled="batchVideoRunning || working(s)" @click="s.targetFrame = null">移除目标尾帧</button>
                           </template>
                         </div>
                       </div>
@@ -2182,7 +2163,7 @@ function sendExportToCanvas() {
                             type="button"
                             class="sc-frame-re"
                             title="重新抽取尾帧"
-                            :disabled="shotBusyMap[`ext_${s.id}`]"
+                            :disabled="batchVideoRunning || working(s)"
                             @click.stop="manualExtractLastFrame(s, idx)"
                           >
                             <Loader2 v-if="shotBusyMap[`ext_${s.id}`]" :size="10" class="spin" />
@@ -2199,7 +2180,7 @@ function sendExportToCanvas() {
                         </template>
                       </div>
                       <div class="sc-vid-actions">
-                        <button class="btn btn-dark btn-xs full" :disabled="shotBusyMap[`vid_${s.id}`] || shotInBatch(s.id) || !!s.pendingJob" @click="generateShotVideo(s, idx)">
+                        <button class="btn btn-dark btn-xs full" :disabled="batchVideoRunning || sequentialVideoBusy || shotBusyMap[`vid_${s.id}`] || shotInBatch(s.id) || !!s.pendingJob" @click="generateShotVideo(s, idx)">
                           <Loader2 v-if="shotBusyMap[`vid_${s.id}`]" :size="12" class="spin" />
                           <Play v-else :size="12" />
                           {{ s.videoUrl ? '重新生成视频' : '生成本镜视频' }}
@@ -2208,7 +2189,7 @@ function sendExportToCanvas() {
                           v-if="s.videoUrl && !s.lastFrameUrl"
                           type="button"
                           class="btn btn-xs"
-                          :disabled="shotBusyMap[`ext_${s.id}`]"
+                          :disabled="batchVideoRunning || working(s)"
                           title="使用 FFmpeg 抽取本镜最后一帧"
                           @click="manualExtractLastFrame(s, idx)"
                         >

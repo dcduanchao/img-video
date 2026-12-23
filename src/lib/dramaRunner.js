@@ -531,7 +531,7 @@ export function checkShotReferences(payload, shot) {
 }
 
 export function requireDriveFrame(shot, prev) {
-  if (shot.driveMode === 'prev_frame' && !prev?.lastFrameUrl) {
+  if (shot.driveMode === 'prev_frame' && (!prev?.videoUrl || !prev?.lastFrameUrl || prev.wardrobeVideoStale)) {
     throw new Error('无法接戏，请先生成上一镜视频并提取尾帧')
   }
   if (shot.driveMode === 'keyframe' && !shot.keyframeAssetId && !shot.keyframeSrc) {
