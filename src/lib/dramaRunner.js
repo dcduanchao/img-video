@@ -1,3 +1,4 @@
+import { resolveShotLook, variantImage, hasImage, wardrobePromptLocks } from './wardrobe.js'
 /** 短剧流水线执行引擎：由本地 SKILL.md 驱动改写、提取、拆镜与提示词编译。 */
 import { chatCompletion } from './api.js'
 
@@ -167,6 +168,7 @@ export function normalizeAssets(parsed, existingAssets = []) {
         aliases: Array.isArray(x.aliases) ? x.aliases.map(String) : [],
         outfit: String(x.outfit || '').trim(),
         voice: String(x.voice || '').trim(),
+        variants:Array.isArray(x.variants)?x.variants:[],
       } : {}),
       ...(type === 'prop' ? { owner: String(x.owner || '').trim() } : {}),
       summary: String(x.summary || '').trim(),
@@ -366,6 +368,7 @@ export function normalizeStoryboard(parsed, maxShotSeconds = 10) {
     title: String(s.title || `镜头 ${idx + 1}`).trim(),
     sceneName: String(s.sceneName || s.scene || '').trim(),
     characters: Array.isArray(s.characters) ? s.characters.map(String).filter(Boolean) : [],
+    characterLooks: s.characterLooks && typeof s.characterLooks==='object'&&!Array.isArray(s.characterLooks)?s.characterLooks:{},
     props: Array.isArray(s.props) ? s.props.map(String).filter(Boolean) : [],
     duration: Math.max(3, Math.min(Number(s.duration) || 5, maxShotSeconds)),
     shotSize: String(s.shotSize || '中景').trim(),
@@ -417,33 +420,36 @@ export async function runDramaOptimizeVideoPrompt({ channel, model, shot, assets
 /** 提交视频前：收集关联资产参考图，并按目标视频模型转换 @名字 标签。 */
 export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', videoModel = '', maxChars = 3600, forVideo = false }) {
   const frameOnly = forVideo && shot.frameOnly && shot.driveMode !== 'reference'
+  const outfitLocks=wardrobePromptLocks(assets,shot)
   if (frameOnly) assets = []
-  const linkedAssets = []
+  const linkedAssets = [], missing = []
   const seen = new Set()
-  const requestedCodes = [shot.locationVariantId,...(shot.characterVariantIds||[]),...(shot.propIds||[])].filter(Boolean)
+  const requestedCodes = [shot.locationVariantId,...(shot.characterVariantIds||[]),...(shot.propIds||[])].filter(Boolean).map(String)
   const codeMatch = a=>a.storyCode&&requestedCodes.some(code=>code===a.storyCode||code.startsWith(a.storyCode+'_V'))
-  const addAsset = (a) => {
-    if (!a || seen.has(a.id) || (!a.assetId && !a.src)) return
+  const addAsset = (a,required=false) => {
+    if (!a || seen.has(a.id)) return
+    const resolved=resolveShotLook(a,shot), image=variantImage(resolved.look)
+    if (!hasImage(image)) {
+      // Assigned wardrobe must not fall back to base identity or an unrelated look.
+      if(required||resolved.look!==a)missing.push(a.name+(resolved.look!==a?' / '+resolved.label:''))
+      return
+    }
     seen.add(a.id)
-    const code=requestedCodes.find(x=>a.storyCode&&x.startsWith(a.storyCode+'_V'))
-    const look = a.looks?.find(x => x.name === shot.looks?.[a.id]) || a.looks?.find(x=>code&&x.storyVariantCode===code)
-    const selected = look ? { ...a, ...look, name: a.name } : a
-    const image = selected.useSheet && selected.sheet ? selected.sheet : selected
-    linkedAssets.push({ ...selected, assetId: image.assetId, src: image.src })
+    const selected={...a,...resolved.look,id:a.id,name:a.name,type:a.type,storyCode:a.storyCode}
+    linkedAssets.push({...selected,assetId:image.assetId,src:image.src})
   }
-  const missing = []
   for (const label of frameOnly ? [] : shot.referenceImages || []) {
     const name = label.trim().replace(/^@/, '')
-    const asset = assets.find(a => a.name === name)
+    const asset = assets.find(a => a.name === name || a.aliases?.includes(name))
       || assets.find(a => a.name === name.replace(/(?:设定表|空镜图|定妆图|参考图)$/, ''))
-    if (!asset?.assetId && !asset?.src) missing.push(name)
-    addAsset(asset)
+    if (!asset) missing.push(name)
+    else addAsset(asset,true)
   }
   // 显式指定时不追加同场景其他资产，未指定时沿用自动匹配。
   for (const a of shot.referenceImages?.length ? [] : assets) {
     if (
       shot.sceneName === a.name
-      || (shot.characters || []).includes(a.name)
+      || (shot.characters || []).some(n=>n===a.name||a.aliases?.includes(n)||n===a.storyCode)
       || (shot.props || []).includes(a.name)
       || (shot.videoPrompt || '').includes(`@${a.name}`)
       || codeMatch(a)
@@ -453,6 +459,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   }
 
   let prompt = String(shot.videoPrompt || shot.description || '').trim()
+  if(outfitLocks)prompt='【本镜角色服装必须遵守；冲突时以对应参考图及此处服装为准】\n'+outfitLocks+'\n'+prompt
   const modelLower = String(videoModel || '').toLowerCase()
   const isGrok = /grok/.test(modelLower)
   const isMinimax = /minimax|hailuo|h3|tela|ref2va|fl2va/.test(modelLower)

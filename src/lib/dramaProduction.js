@@ -82,6 +82,13 @@ export function combineShots(shots, id) {
       i < shots.length - 1 && s.targetFrame || /<Picture\s+\d+>/i.test(s.videoPrompt))) {
     throw new Error('请在生成中间帧和编译 Picture 编号之前合并，以免丢失约束')
   }
+  if(shots.some(s=>s.unresolvedLooks?.length))throw Error('先确认未建档的服装版本再合并镜头')
+  const automaticLooks=new Map()
+  for(const shot of shots)for(const code of shot.characterVariantIds||[]){
+    const key=String(code).replace(/_V\d+$/,'')
+    if(automaticLooks.has(key)&&automaticLooks.get(key)!==code)throw new Error('片段内自动服装版本不同，请在换装处保持独立镜头')
+    automaticLooks.set(key,code)
+  }
   const looks = {}
   for (const key of new Set(shots.flatMap(s => Object.keys(s.looks || {})))) {
     const versions = new Set(shots.map(s => s.looks?.[key] || ''))
@@ -106,7 +113,7 @@ export function combineShots(shots, id) {
   const prompt = lines.join('\n')
   if (prompt.length > 3500) throw new Error('合并提示词过长，请精简')
   return { ...shots[0], id, looks, parts: shots, duration, clipDuration: duration, title: `Clip ${shots[0].clipId} · ${shots.length} 镜`,
-    videoPrompt: prompt, description: prompt, characters: unique('characters'), props: unique('props'),
+    videoPrompt: prompt, description: prompt, characters: unique('characters'), characterVariantIds:[...automaticLooks.values()], characterLooks:Object.assign({},...shots.map(s=>s.characterLooks||{})), props: unique('props'),
     dialogue: shots.map(s => s.dialogue).filter(Boolean).join('\n'), referenceImages: refs,
     targetFrame: shots.at(-1).targetFrame, endPrompt: shots.at(-1).endPrompt,
     pictureIds: null, status: 'idle', error: '' }
@@ -115,8 +122,8 @@ export function combineShots(shots, id) {
 export function snapshotLook(asset, name) {
   if (!name.trim() || (!asset.assetId && !asset.src)) throw new Error('需要版本名称和已确认的角色图')
   if (asset.looks?.some(x => x.name === name.trim())) throw new Error('版本名已存在，请换一个名称')
-  const { assetId, src, outfit, imagePrompt, sheet, useSheet } = asset
-  return { name: name.trim(), assetId, src, outfit, imagePrompt, sheet: sheet || null, useSheet: !!useSheet }
+  const { assetId, src, outfit, imagePrompt, sheet, useSheet, outfitRef } = asset
+  return { name: name.trim(), assetId, src, outfit, imagePrompt, sheet: sheet || null, useSheet: !!useSheet, outfitRef:outfitRef||null }
 }
 
 export function parseReview(raw, clipId) {

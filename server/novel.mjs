@@ -617,6 +617,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
         skillBody || '从剧本中提取角色、场景和道具，严格输出 JSON：{ "characters": [], "scenes": [], "props": [] }。',
         stylePrompt ? `\n# 全局画风（请融入每条 imagePrompt）\n${stylePrompt}` : '',
         existingSummary,
+        '【角色服装变化】同一角色全剧身份不变。剧本明确换衣时在 characters 对应角色的 variants 数组添加 {label:可复用的服装名称,promptDelta:完整服装款式颜色材质鞋饰}；不要新建重复角色。未换衣不要添加版本。',
       ].filter(Boolean).join('\n')
 
       const raw = await serverChatCompletion(channel, model, [

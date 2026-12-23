@@ -17,7 +17,7 @@ export function beginBatch(projectId, episodeId, kind, items) {
   const key=batchScope(projectId,episodeId,kind)
   if (batches.get(key)?.running) return null
   const records=Object.fromEntries(items.map(item=>[item.id,{
-    id:item.id,label:item.label||item.id,model:item.model||'',host:'',phase:'queued',
+    id:item.id,ownerId:item.ownerId||item.id,label:item.label||item.id,model:item.model||'',host:'',phase:'queued',
     message:'等待分配执行槽位',startedAt:0,finishedAt:0,
   }]))
   batches.set(key,{key,kind,running:true,startedAt:Date.now(),finishedAt:0,order:Object.keys(records),records})

@@ -129,7 +129,7 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
       let seq = Math.max(0, ...stored.map(v => Number(v.code.match(/_V(\d+)$/)?.[1]) || 0))
       for (const v of item.variants) {
         const label = String(typeof v === 'string' ? v : (v?.label || v?.name || '')).trim()
-        if (!label) continue
+        if (!label || label==='基础造型' || label==='__base__') continue
         const delta = String(typeof v === 'string' ? v : (v?.promptDelta || v?.prompt || label)).trim()
         const old = stored.find(x => x.label.trim().toLowerCase() === label.toLowerCase())
         if (old) continue // 已建档版本及其定妆参考图不可由提取任务覆盖
@@ -225,7 +225,7 @@ export function selectRelevantAssets(allAssets = [], chunkText = '') {
  * 将镜头中的场景名、角色名、道具名精确映射为规范化资产/变体 ID（如 L001_V2 / C001_V1 / P001）。
  * 若镜头描述/提示词命中某个变体标签（如“红衣”“夜晚”），优先绑定该变体 ID，否则绑定默认变体或主资产 code。
  */
-export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
+export function resolveEntityIdsForShot(storyAssets = [], shot = {}, previousLooks = new Map()) {
   const assets = Array.isArray(storyAssets) ? storyAssets : []
   const contextText = `${shot.sceneName || ''} ${shot.description || ''} ${shot.videoPrompt || ''}`
 
@@ -264,10 +264,28 @@ export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
   const locHit = matchAsset('location', shot.sceneName)
   const locationVariantId = pickVariantCode(locHit) || String(shot.locationVariantId || '')
 
-  const charSet = new Set()
-  for (const cName of Array.isArray(shot.characters) ? shot.characters : []) {
-    const code = pickVariantCode(matchAsset('character', cName))
-    if (code) charSet.add(code)
+  const charSet = new Set(), unresolvedLooks = []
+  const hints=shot.characterLooks&&typeof shot.characterLooks==='object'&&!Array.isArray(shot.characterLooks)?shot.characterLooks:{}
+  const names=[...new Set([...(Array.isArray(shot.characters)?shot.characters:[]),...Object.keys(hints)])]
+  for(const cName of names){
+    const hit=matchAsset('character',cName)
+    if(!hit)continue
+    const a=hit.asset, variants=a.variants||[]
+    const hint=hints[cName]??hints[a.name]??hints[a.code]??a.aliases?.map(x=>hints[x]).find(Boolean)
+    let code
+    if(hint==='基础造型'||hint==='__base__')code=a.code
+    else if(hint){
+      code=variants.find(v=>v.label===hint||v.code===hint)?.code
+      if(!code){const unresolved={name:a.name,label:String(hint)};unresolvedLooks.push(unresolved);previousLooks.set(a.code,unresolved);continue}
+    }else if(hit.forcedVariant)code=hit.forcedVariant.code
+    // 仅单人镜头可借助描述中的服装标签判定，避免多人镜头把一件红衣套给所有角色。
+    else if(names.length===1)code=variants.find(v=>v.label&&contextText.includes(v.label))?.code
+    const prior=previousLooks.get(a.code)
+    if(!code&&prior&&typeof prior==='object'){unresolvedLooks.push(prior);continue}
+    code ||= prior||a.code
+    if(code!==a.code&&!variants.some(v=>v.code===code))code=a.code
+    charSet.add(code)
+    previousLooks.set(a.code,code)
   }
 
   const propSet = new Set()
@@ -279,6 +297,7 @@ export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
   return {
     locationVariantId,
     characterVariantIds: [...charSet],
+    unresolvedLooks,
     propIds: [...propSet],
   }
 }
@@ -297,7 +316,7 @@ export function syncDramaAssetReferences(dbStore,drama) {
     const hit=find(a);if(!hit)continue
     a.storyCode=hit.code
     // An actual reference from the workbench is authoritative for this asset.
-    if(a.assetId||a.src) dbStore.db.prepare('UPDATE story_assets SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
+    if((a.assetId||a.src)&&(a.assetId!==hit.refAssetId||a.src!==hit.refUrl)) dbStore.db.prepare('UPDATE story_assets SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
       .run(a.assetId||'',a.src||'',nowIso(),hit.id)
     for(const look of a.looks||[]){
       if(!look.name)continue
@@ -309,8 +328,17 @@ export function syncDramaAssetReferences(dbStore,drama) {
       }
       if(!variant)continue
       look.storyVariantCode=variant.code
-      if(look.assetId||look.src) dbStore.db.prepare('UPDATE story_asset_variants SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
+      look.id ||= 'look_'+variant.id
+      if((look.assetId||look.src)&&(look.assetId!==variant.refAssetId||look.src!==variant.refUrl)) dbStore.db.prepare('UPDATE story_asset_variants SET ref_asset_id=?,ref_url=?,updated_at=? WHERE id=?')
         .run(look.assetId||'',look.src||'',nowIso(),variant.id)
+    }
+    if(a.type==='character'){
+      const variants=find(a)?.variants||[]
+      a.looks ||= []
+      for(const v of variants){
+        if(a.looks.some(l=>l.storyVariantCode===v.code||l.name===v.label))continue
+        a.looks.push({id:'look_'+v.id,name:v.label,storyVariantCode:v.code,outfit:v.promptDelta||v.label,imagePrompt:'',assetId:v.refAssetId||'',src:v.refUrl||'',sheet:null,useSheet:false})
+      }
     }
   }
 }

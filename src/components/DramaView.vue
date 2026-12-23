@@ -9,6 +9,7 @@ import { isComfyChannelId, runBounded } from '../lib/concurrency.js'
 import { useDramaProduction } from '../lib/useDramaProduction.js'
 import DramaControls from './DramaControls.vue'
 import DramaBatchPanel from './DramaBatchPanel.vue'
+import { activeLook, currentLook, makeLook, BASE_LOOK, hasImage, buildRedrawSpec, resolveShotLook, applyLookRange, wardrobePromptLocks } from '../lib/wardrobe.js'
 import { getBatch, beginBatch, batchRecord, taskActive, updateBatchTask, endBatch, phaseLabels } from '../lib/dramaBatch.js'
 import ModelPicker from './ModelPicker.vue'
 import {
@@ -311,6 +312,46 @@ const assetBatch = computed(()=>getBatch(activeDrama.value?.id,'','asset'))
 const keyframeBatch = computed(()=>getBatch(activeDrama.value?.id,activeEpisode.value?.id,'keyframe'))
 const videoBatch = computed(()=>getBatch(activeDrama.value?.id,activeEpisode.value?.id,'video'))
 const assetRecord = id=>batchRecord(assetBatch.value,id)
+function ensureLookId(look){if(look&&!look.id)look.id=uid('look');return look}
+const targetFor=a=>ensureLookId(currentLook(a))
+const cardAssetRecord=a=>assetRecord(targetFor(a).id)
+const assetGroupBusy=a=>assetInBatch(a.id)||a.looks?.some(l=>assetInBatch(l.id)||working(l))||working(a)
+function addWardrobe(a){
+  const name=prompt('新服装造型名称，例如「红色礼服」')
+  if(!name)return
+  const outfit=prompt('服装款式、颜色及配饰（也可之后上传服装参考图）','')
+  if(outfit==null)return
+  try{const v=makeLook(a,name,uid('look'),outfit);a.looks||=[];a.looks.push(v);a.activeLookName=v.name;persistDramas(true)}
+  catch(err){toast(err.message,'error')}
+}
+function setShotWardrobe(shot,asset,value,idx){
+  const ep=activeEpisode.value
+  if(!ep||working(shot)||shotInBatch(shot.id)||shot.pendingJob)return
+  if(value){applyLookRange(ep,asset,value,idx+1,idx+1,x=>working(x)||shotInBatch(x.id))}
+  else {
+    const before=resolveShotLook(asset,shot).look
+    shot.looks={...shot.looks};delete shot.looks[asset.id]
+    if(before!==resolveShotLook(asset,shot).look){
+      shot.wardrobeFrameStale=!!(shot.keyframeAssetId||shot.keyframeSrc)
+      shot.wardrobeVideoStale=!!shot.videoUrl
+      if(shot.driveMode==='prev_frame')shot.driveMode='reference'
+    }
+  }
+  persistDramas(true)
+}
+function applyCurrentWardrobe(a){
+  const ep=activeEpisode.value
+  if(!ep?.shots?.length)return toast('请先拆解本集镜头','info')
+  const range=prompt(`将「${activeLook(a)?.name||'基础造型'}」应用到本集哪些镜头？输入起止镜号（例：12-28）`,`1-${ep.shots.length}`)
+  if(!range)return
+  const m=range.match(/^\s*(\d+)\s*(?:[-–~至]\s*(\d+)\s*)?$/)
+  if(!m)return toast('请输入有效镜号范围','error')
+  const start=Number(m[1]),end=Number(m[2]||m[1])
+  if(start<1||end<start||end>ep.shots.length)return toast('镜号范围无效','error')
+  const result=applyLookRange(ep,a,activeLook(a)?.name||BASE_LOOK,start,end,x=>working(x)||shotInBatch(x.id))
+  persistDramas(true)
+  toast(`已绑定 ${result.changed} 镜，跳过 ${result.skipped} 镜${result.existingMedia?'，'+result.existingMedia+' 镜已有素材需重新生成':''}`,'success',3500)
+}
 const keyframeRecord = id=>batchRecord(keyframeBatch.value,id)
 const videoRecord = id=>batchRecord(videoBatch.value,id)
 const assetInBatch = id=>taskActive(assetRecord(id))
@@ -545,6 +586,15 @@ async function doExtractAssets() {
     }
     let added = 0
     for (const item of extracted) {
+      if(item.type==='character'){
+        const target=drama.assets.find(a=>a.type==='character'&&a.name===item.name)||item
+        target.looks ||= []
+        for(const v of item.variants||[]){
+          const label=String(v?.label||v?.name||v||'').trim()
+          if(label&&label!=='基础造型'&&!target.looks.some(l=>l.name===label))target.looks.push(makeLook(target,label,uid('look'),v?.promptDelta||v?.outfit||label))
+        }
+      }
+
       const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
       if (exists) {
         for (const key of ['appearance', 'imagePrompt', 'summary', 'subjectNo', 'aliases', 'voice', 'outfit', 'owner']) {
@@ -599,108 +649,89 @@ function canEditTimeline(ep) {
 function removeDramaAsset(id) {
   if (!activeDrama.value) return
   const asset = activeDrama.value.assets.find(a => a.id === id)
-  if (asset && (asset.pendingJob || working(asset) || assetInBatch(asset.id))) return toast('请先完成任务或解除旧任务关联','info')
+  if (asset && (assetGroupBusy(asset)||asset.pendingJob||asset.looks?.some(l=>l.pendingJob))) return toast('请先完成任务或解除旧任务关联','info')
   activeDrama.value.assets = activeDrama.value.assets.filter((a) => a.id !== id)
   persistDramas()
 }
 
-async function generateAssetImage(asset, batch=null) {
-  const drama = activeDrama.value
-  if (!drama || !asset) return false
-  if (working(asset) || asset.pendingJob || (!batch&&assetInBatch(asset.id))) {
-    updateBatchTask(batch,asset.id,'skipped','已有执行中或旧任务关联');toast('该资产已有任务，旧任务可在卡片解除关联','info');return false
+async function generateAssetImage(asset,batch=null,selectedTarget=undefined) {
+  const drama=activeDrama.value
+  if(!drama||!asset)return false
+  const target=ensureLookId(selectedTarget===undefined?currentLook(asset):selectedTarget||asset)
+  const id=target.id
+  if(working(target)||target.pendingJob||(!batch&&assetGroupBusy(asset))){
+    updateBatchTask(batch,id,'skipped','已有执行中或旧任务关联');toast('该造型已有任务，旧任务可在卡片解除关联','info');return false
   }
-  updateBatchTask(batch,asset.id,'preparing','准备生成参数…')
-
-  assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
-  try {
-    const choice = prod.route(asset, resolveAssetImageChoice(asset), { count: 0 })
-    if (!choice?.model) throw new Error('请先选择图片模型')
-    reportBatch(batch,asset.id,'准备生成参数…',{phase:'preparing',model:choice.model})
-    const ratio = asset.type === 'scene' ? '16:9' : asset.type === 'prop' ? '1:1' : '3:4'
-    const base = (asset.imagePrompt || asset.appearance || asset.name).trim()
-    const basePrompt = asset.type === 'character' && asset.outfit && !base.includes(asset.outfit)
-      ? `${base}，服装：${asset.outfit}` : base
-    const fullPrompt = drama.stylePrompt && !basePrompt.includes(drama.stylePrompt.slice(0, 8))
-      ? `${basePrompt}，${drama.stylePrompt}`
-      : basePrompt
-    const items = await runImageGeneration({
-      onSubmitted: prod.checkpoint(asset, 'asset', choice),
-      prompt: fullPrompt,
-      ratio,
-      count: 1,
-      channelId: choice.channelId,
-      comfyHostUrls:choice.comfyHostUrls,
-      model: choice.model,
-      source: 'drama',
-      label: `短剧资产 · ${asset.name}`,
-      onProgress: (msg,meta)=>reportBatch(batch,asset.id,msg,meta),
+  updateBatchTask(batch,id,'preparing','准备身份与服装参考…')
+  assetBusyMap.value={...assetBusyMap.value,[id]:true}
+  try{
+    const spec=buildRedrawSpec(asset,target,drama.stylePrompt)
+    const choice=prod.route(asset,resolveAssetImageChoice(asset),{count:spec.refs.length})
+    if(!choice?.model)throw Error('请先选择图片模型')
+    reportBatch(batch,id,'准备生成参数…',{phase:'preparing',model:choice.model})
+    const ratio=asset.type==='scene'?'16:9':asset.type==='prop'?'1:1':'3:4'
+    const items=await runImageGeneration({
+      onSubmitted:prod.checkpoint(target,'asset',choice),prompt:spec.prompt,ratio,count:1,
+      channelId:choice.channelId,comfyHostUrls:choice.comfyHostUrls,model:choice.model,
+      refs:spec.refs,mode:spec.mode,source:'drama',label:`短剧资产 · ${asset.name}${target===asset?'':' · '+target.name}`,
+      onProgress:(msg,meta)=>reportBatch(batch,id,msg,meta)
     })
-    if (items[0]) {
-      prod.applyOutput(asset, 'asset', items[0])
-      persistDramas()
-      updateBatchTask(batch,asset.id,'done','参考图已保存',{host:items[0].channelName,model:items[0].model})
-      toast(`已生成「${asset.name}」参考图`, 'success', 1600)
-      return true
-    }
-    throw new Error('模型未返回图片')
-  } catch (err) {
-    updateBatchTask(batch,asset.id,'failed',err.message||String(err))
-    toast(`「${asset.name}」生图失败：${err.message || err}`, 'error', 4200)
-    return false
-  } finally {
-    const next = { ...assetBusyMap.value }
-    delete next[asset.id]
-    assetBusyMap.value = next
-  }
+    if(!items[0])throw Error('模型未返回图片')
+    prod.applyOutput(target,'asset',items[0])
+    persistDramas()
+    updateBatchTask(batch,id,'done','参考图已保存',{host:items[0].channelName,model:items[0].model})
+    toast(`已生成「${asset.name}${target===asset?'':' · '+target.name}」参考图`,'success',1600)
+    return true
+  }catch(err){updateBatchTask(batch,id,'failed',err.message||String(err));toast(`「${asset.name}」生图失败：${err.message||err}`,'error',4200);return false}
+  finally{const next={...assetBusyMap.value};delete next[id];assetBusyMap.value=next}
 }
+function resolveShotImageChoice(){return resolvedImage.value}
+function resolveShotVideoChoice(){return resolvedVideo.value}
+function resolveAssetImageChoice(){return resolvedImage.value}
 
-// 每集只在顶栏选择模型，忽略历史保存的卡片级覆盖项。
-function resolveShotImageChoice() { return resolvedImage.value }
-function resolveShotVideoChoice() { return resolvedVideo.value }
-function resolveAssetImageChoice() { return resolvedImage.value }
-
-async function batchGenerateAssets() {
+async function batchGenerateAssets(){
   const drama=activeDrama.value
   if(!drama||batchAssetRunning.value)return
-  const targets=drama.assets.filter(a=>!a.assetId&&!a.src&&!working(a))
-  if(!targets.length){toast('没有待生成的资产','info');return}
-  const batch=beginBatch(drama.id,'','asset',targets.map(a=>({id:a.id,label:a.name,model:resolvedImage.value?.model})))
+  const groups=drama.assets.map(a=>({asset:a,targets:[a,...(a.type==='character'?(a.looks||[]).map(ensureLookId):[])].filter(t=>!hasImage(t)&&!working(t))})).filter(g=>g.targets.length)
+  const jobs=groups.flatMap(g=>g.targets.map(t=>({id:t.id,ownerId:g.asset.id,label:g.asset.name+(t===g.asset?' · 基础造型':' · '+t.name),model:resolvedImage.value?.model})))
+  if(!jobs.length){toast('没有待生成的资产或服装造型','info');return}
+  const batch=beginBatch(drama.id,'','asset',jobs)
   if(!batch)return
   let ok=0,failure
   try{
-    const ready=targets.filter(a=>!a.pendingJob)
-    for(const a of targets.filter(a=>a.pendingJob)) updateBatchTask(batch,a.id,'skipped','旧任务未确认，请在卡片解除关联后重试')
-    if(ready.length) await runBounded(ready,await generationConcurrency(resolvedImage.value,drama.imageHosts),async a=>{
-      if(activeDrama.value!==drama){updateBatchTask(batch,a.id,'skipped','已切换项目');return}
-      if(await generateAssetImage(a,batch))ok++
+    await runBounded(groups,await generationConcurrency(resolvedImage.value,drama.imageHosts),async ({asset,targets})=>{
+      for(const target of targets){
+        if(activeDrama.value!==drama){updateBatchTask(batch,target.id,'skipped','已切换项目');continue}
+        if(target.pendingJob){updateBatchTask(batch,target.id,'skipped','旧任务未确认，请在造型卡解除关联');continue}
+        if(target!==asset&&!hasImage(asset)&&!hasImage(asset.faceRef)){updateBatchTask(batch,target.id,'skipped','先生成基础定妆或上传人脸');continue}
+        if(await generateAssetImage(asset,batch,target))ok++
+      }
     })
-    toast(`批量生成完成：成功 ${ok}/${targets.length}`,'success')
+    toast(`批量生成完成：成功 ${ok}/${jobs.length}`,'success')
   }catch(err){failure=err.message||'批量生成失败';toast(failure,'error')}
   finally{endBatch(batch,failure?{phase:'failed',message:failure}:undefined)}
 }
 
-function triggerAssetUpload(asset) {
-  assetUploadTarget.value = asset
+function triggerAssetUpload(asset,kind='anchor'){
+  assetUploadTarget.value={asset,target:targetFor(asset),kind}
   assetFileInput.value?.click()
 }
-async function onAssetFileSelected(e) {
-  const file = e.target.files?.[0]; e.target.value = ''
-  const target = assetUploadTarget.value
-  assetUploadTarget.value = null
-  if (!file || !target) return
-  try {
-    const assetId = await registerAsset(file, { name: file.name, mime: file.type })
-    target.sheet = null
-    target.useSheet = false
-    target.assetId = assetId
-    target.src = ''
-    persistDramas()
-    toast(`已为「${target.name}」绑定本地参考图`, 'success', 1500)
-  } catch (err) {
-    toast('上传参考图失败：' + (err.message || err), 'error')
-  }
+async function onAssetFileSelected(e){
+  const file=e.target.files?.[0];e.target.value=''
+  const selection=assetUploadTarget.value;assetUploadTarget.value=null
+  if(!file||!selection)return
+  const {asset,target,kind}=selection
+  try{
+    const assetId=await registerAsset(file,{name:file.name,mime:file.type})
+    const ref={assetId,src:'',name:file.name}
+    if(kind==='face')asset.faceRef=ref
+    else if(kind==='outfit')target.outfitRef=ref
+    else Object.assign(target,{assetId,src:'',sheet:null,useSheet:false})
+    persistDramas(true)
+    toast(kind==='face'?'已上传人脸身份参考':kind==='outfit'?'已上传服装参考，点击重绘即可换装':'已绑定整张造型图','success',1500)
+  }catch(err){toast('上传参考图失败：'+(err.message||err),'error')}
 }
+
 function pickGalleryImage(item) {
   if (!galleryPickerFor.value) return
   galleryPickerFor.value.sheet = null
@@ -712,20 +743,16 @@ function pickGalleryImage(item) {
   toast('已从素材库选定参考图', 'success', 1400)
 }
 function pickOutfitForAsset(asset) {
+  const target=targetFor(asset)
   openOutfitPicker({
-    max: 1,
-    initialTab: asset?.type === 'character' ? 'portrait' : 'costume',
-    title: `为「${asset?.name || '资产'}」选择参考图`,
-    onSelect: (picked) => {
-      const r = picked?.[0]
-      if (!r || !asset) return
-      asset.sheet = null
-      asset.useSheet = false
-      asset.assetId = ''
-      asset.src = r.imageSrc || r.src
-      persistDramas()
-      toast(`已为「${asset.name}」选定穿戴服饰参考图`, 'success', 1400)
-    },
+    max:1,initialTab:'costume',title:`为「${asset.name}」选服装参考`,
+    onSelect:picked=>{
+      const r=picked?.[0];if(!r)return
+      const ref={assetId:'',src:r.imageSrc||r.src,name:r.name||'服装参考'}
+      if(asset.type==='character')target.outfitRef=ref
+      else Object.assign(target,{assetId:'',src:ref.src,sheet:null,useSheet:false})
+      persistDramas(true);toast('已设置参考图；可使用当前模型重绘','success',1400)
+    }
   })
 }
 
@@ -746,6 +773,7 @@ function normalizeNewShot(raw, idx) {
     title: raw.title || `镜头 ${idx + 1}`,
     sceneName: raw.sceneName || '',
     characters: Array.isArray(raw.characters) ? raw.characters : [],
+    characterLooks:raw.characterLooks||{},characterVariantIds:raw.characterVariantIds||[],
     props: Array.isArray(raw.props) ? raw.props : [],
     duration: Number(raw.duration) || 5,
     shotSize: raw.shotSize || '中景',
@@ -1059,7 +1087,9 @@ async function generateShotKeyframe(shot, idx, batch=null, parentProgress=null) 
     if (payload.missing.length) throw new Error(`缺少指定参考图：${payload.missing.join('、')}`)
     const choice = prod.route(shot, resolveShotImageChoice(shot), { count: references.length })
     const base = (shot.keyframePrompt || shot.description || shot.videoPrompt).trim()
-    const prompt = drama.stylePrompt && !base.includes(drama.stylePrompt.slice(0, 8)) ? `${base}，${drama.stylePrompt}` : base
+    const lock=wardrobePromptLocks(drama.assets,shot)
+    const style=drama.stylePrompt&&!base.includes(drama.stylePrompt.slice(0,8))?'，'+drama.stylePrompt:''
+    const prompt=(lock?'【本镜服装锁定，以参考图与以下服装为准】\n'+lock+'\n':'')+base+style
     const items = await runImageGeneration({
       onSubmitted: prod.checkpoint(shot, 'keyframe', choice),
       prompt,
@@ -1109,6 +1139,8 @@ async function generateShotVideo(shot, idx, batch=null) {
 
   try {
     const prevShot = idx > 0 ? ep.shots[idx - 1] : null
+    if(shot.driveMode==='keyframe'&&shot.wardrobeFrameStale)throw Error('该镜头服装已修改，请重新生成首帧')
+    if(shot.driveMode==='prev_frame'&&prevShot?.wardrobeVideoStale)throw Error('上一镜服装已修改，请先重新生成上一镜视频或改为参考图模式')
     const degraded = shot.driveMode === 'prev_frame' && prevShot?.chainDepth >= MAX_ENDFRAME_CHAIN_DEPTH
     const count = prepareShotVideoPayload({ shot, assets: drama.assets, forVideo: true }).references.length
     if (shot.targetFrame && (shot.driveMode === 'reference' || degraded)) throw new Error('目标尾帧需要有效的首帧模式')
@@ -1888,14 +1920,14 @@ function sendExportToCanvas() {
               </div>
               <div v-else class="asset-grid">
                 <article v-for="a in filteredAssets" :key="a.id" :data-batch-owner="a.id" class="asset-card">
-                  <div class="ac-thumb" @click="srcOf(a) && openLightbox({ kind: 'image', src: srcOf(a), prompt: a.imagePrompt })">
-                    <img v-if="srcOf(a)" :src="srcOf(a)" :alt="a.name" />
+                  <div class="ac-thumb" @click="srcOf(currentLook(a)) && openLightbox({ kind: 'image', src: srcOf(currentLook(a)), prompt: currentLook(a).imagePrompt })">
+                    <img v-if="srcOf(currentLook(a))" :src="srcOf(currentLook(a))" :alt="a.name" />
                     <div v-else class="ac-placeholder">
                       <ImageIcon :size="24" />
                       <span>待生成定妆图</span>
                     </div>
                     <span class="ac-type" :class="a.type">{{ assetTypeLabel(a.type) }}</span>
-                    <span v-if="assetRecord(a.id)" class="asset-task-badge" :class="assetRecord(a.id).phase">{{ phaseLabels[assetRecord(a.id).phase] }}</span>
+                    <span v-if="cardAssetRecord(a)" class="asset-task-badge" :class="cardAssetRecord(a).phase">{{ phaseLabels[cardAssetRecord(a).phase] }}</span>
                   </div>
                   <div class="ac-body">
                     <div class="ac-title-row">
@@ -1909,39 +1941,61 @@ function sendExportToCanvas() {
                     </div>
                     <template v-if="a.type === 'character'">
                       <small v-if="a.subjectNo">角色 #{{ a.subjectNo }}</small>
-                      <input v-model="a.outfit" class="input sm" placeholder="服装与配饰" />
+                      <input v-model="currentLook(a).outfit" class="input sm" placeholder="服装与配饰" />
                       <input v-model="a.voice" class="input sm" placeholder="音色与语速" />
+                      <div class="wardrobe-panel">
+                        <strong>造型版本 · {{ a.activeLookName || '基础造型' }}</strong>
+                        <div class="prod-row">
+                          <select v-if="a.looks?.length" class="input sm" :value="a.activeLookName||''" @change="prod.selectLook(a,$event.target.value)">
+                            <option value="">基础造型</option><option v-for="v in a.looks" :key="v.name" :value="v.name">{{ v.name }}{{ hasImage(v)?'':' · 待生成' }}</option>
+                          </select>
+                          <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="addWardrobe(a)">新增服装造型</button>
+                          <button class="btn btn-xs" :disabled="!activeEpisode.shots.length || assetGroupBusy(a)" @click="applyCurrentWardrobe(a)">应用到镜头范围</button>
+                        </div>
+                        <div class="wardrobe-refs">
+                          <div class="wardrobe-ref">
+                            <img v-if="hasImage(a.faceRef)" :src="srcOf(a.faceRef)" @click="openLightbox({kind:'image',src:srcOf(a.faceRef)})" />
+                            <span v-else>未上传人脸</span>
+                            <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="triggerAssetUpload(a,'face')">上传人脸</button>
+                            <button v-if="hasImage(a.faceRef)" class="tiny-btn" :disabled="assetGroupBusy(a)" @click="a.faceRef=null;persistDramas()">移除</button>
+                          </div>
+                          <div class="wardrobe-ref">
+                            <img v-if="hasImage(currentLook(a).outfitRef)" :src="srcOf(currentLook(a).outfitRef)" @click="openLightbox({kind:'image',src:srcOf(currentLook(a).outfitRef)})" />
+                            <span v-else>未上传服装</span>
+                            <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="triggerAssetUpload(a,'outfit')">上传服装</button>
+                            <button v-if="hasImage(currentLook(a).outfitRef)" class="tiny-btn" :disabled="assetGroupBusy(a)" @click="currentLook(a).outfitRef=null;persistDramas()">移除</button>
+                          </div>
+                        </div>
+                        <small>人脸全角色共享，服装参考只属于当前造型。</small>
+                      </div>
                     </template>
                     <div class="prod-row">
-                      <button class="btn btn-xs" :disabled="working(a)" @click="prod.compileAsset(a)">Skill 编译{{ assetTypeLabel(a.type) }}提示词</button>
-                      <template v-if="a.type === 'character' && srcOf(a)">
-                        <button class="btn btn-xs" :disabled="working(a) || !!a.pendingJob || assetInBatch(a.id)" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
-                        <button class="btn btn-xs" :disabled="working(a)" @click="prod.saveLook(a)">保存服装版本</button>
-                        <select v-if="a.looks?.length" class="input sm" @change="prod.selectLook(a, $event.target.value); $event.target.value = ''">
-                          <option value="">切换当前服装</option>
-                          <option v-for="v in a.looks" :key="v.name">{{ v.name }}</option>
-                        </select>
-                        <label v-if="a.sheet"><input type="checkbox" v-model="a.useSheet" /> 分镜使用设定图</label>
-                        <img v-if="a.sheet" class="prod-thumb" :src="srcOf(a.sheet)" alt="多角度设定图" @click="openLightbox({ kind:'image', src:srcOf(a.sheet) })" />
+                      <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="prod.compileAsset(a)">Skill 编译{{ assetTypeLabel(a.type) }}提示词</button>
+                      <template v-if="a.type === 'character' && srcOf(currentLook(a))">
+                        <button class="btn btn-xs" :disabled="working(targetFor(a)) || !!targetFor(a).pendingJob || assetGroupBusy(a)" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
+                        <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="prod.saveLook(a)">保存服装版本</button>
+
+                        <label v-if="currentLook(a).sheet"><input type="checkbox" v-model="currentLook(a).useSheet" /> 分镜使用设定图</label>
+                        <img v-if="currentLook(a).sheet" class="prod-thumb" :src="srcOf(currentLook(a).sheet)" alt="多角度设定图" @click="openLightbox({ kind:'image', src:srcOf(currentLook(a).sheet) })" />
                       </template>
                     </div>
-                    <div v-if="assetRecord(a.id)" class="batch-card-status">
-                      <small :class="assetRecord(a.id).phase">{{ phaseLabels[assetRecord(a.id).phase] }} · {{ assetRecord(a.id).host || assetRecord(a.id).model || '等待分配' }}</small>
-                      <small :title="assetRecord(a.id).message">{{ assetRecord(a.id).message }}</small>
+                    <div v-if="cardAssetRecord(a)" class="batch-card-status">
+                      <small :class="cardAssetRecord(a).phase">{{ phaseLabels[cardAssetRecord(a).phase] }} · {{ cardAssetRecord(a).host || cardAssetRecord(a).model || '等待分配' }}</small>
+                      <small :title="cardAssetRecord(a).message">{{ cardAssetRecord(a).message }}</small>
                     </div>
-                    <div v-if="a.pendingJob && !working(a) && !assetInBatch(a.id)" class="old-task-note">
-                      <span>旧任务仍有关联</span><button class="btn btn-xs" @click="prod.forget(a)">解除后可重试</button>
+                    <div v-if="targetFor(a).pendingJob && !working(targetFor(a)) && !assetInBatch(targetFor(a).id)" class="old-task-note">
+                      <span>旧任务仍有关联</span><button class="btn btn-xs" @click="prod.forget(targetFor(a))">解除后可重试</button>
                     </div>
-                    <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
+                    <textarea v-model="currentLook(a).imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
                     <div class="ac-actions">
-                      <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id] || assetInBatch(a.id) || !!a.pendingJob" @click="generateAssetImage(a)">
-                        <Loader2 v-if="assetBusyMap[a.id]" :size="12" class="spin" />
+                      <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[targetFor(a).id] || assetGroupBusy(a) || !!targetFor(a).pendingJob" @click="generateAssetImage(a)">
+                        <Loader2 v-if="assetBusyMap[targetFor(a).id]" :size="12" class="spin" />
                         <Sparkles v-else :size="12" />
-                        {{ srcOf(a) ? '重绘' : '生成定妆图' }}
+                        {{ srcOf(currentLook(a)) || hasImage(a.faceRef) || hasImage(currentLook(a).outfitRef) ? '参考图重绘' : '生成定妆图' }}
                       </button>
-                      <button class="btn btn-xs" @click="triggerAssetUpload(a)"><Upload :size="12" /> 上传</button>
-                      <button class="btn btn-xs" @click="galleryPickerFor = a"><FolderOpen :size="12" /> 素材库</button>
-                      <button class="btn btn-xs" @click="pickOutfitForAsset(a)"><Shirt :size="12" /> 穿戴服饰</button>
+                      <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="triggerAssetUpload(a,'anchor')"><Upload :size="12" /> 上传整图</button>
+                      <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="galleryPickerFor = targetFor(a)"><FolderOpen :size="12" /> 素材库</button>
+                      <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="pickOutfitForAsset(a)"><Shirt :size="12" /> 服装图库</button>
                     </div>
                   </div>
                 </article>
@@ -2038,11 +2092,12 @@ function sendExportToCanvas() {
                       {{ s.parts ? '拆回原镜头' : '合并后续同组镜头' }}
                     </button>
                     <label v-for="a in characters" :key="a.id">{{ a.name }}
-                      <select class="input sm" :value="s.looks?.[a.id] || ''" @change="s.looks = { ...s.looks, [a.id]: $event.target.value }">
-                        <option value="">当前服装</option>
+                      <select class="input sm" :value="s.looks?.[a.id] || ''" :disabled="working(s)||shotInBatch(s.id)||!!s.pendingJob" @change="setShotWardrobe(s,a,$event.target.value,idx)">
+                        <option value="">自动 · {{ resolveShotLook(a,s).label }}</option><option :value="BASE_LOOK">基础造型</option>
                         <option v-for="v in a.looks" :key="v.name">{{ v.name }}</option>
                       </select>
                     </label>
+                    <small v-if="s.wardrobeVideoStale || s.wardrobeFrameStale" class="sc-err">造型已变更，旧首帧/视频需重新生成</small>
                     <small v-if="s.lastWorkflow">最近选择 · {{ s.lastWorkflow }}</small>
                   </div>
                   <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" /> 视频只传首尾帧（FL2VA），资产图仅用于生成首帧</label>
@@ -2553,4 +2608,9 @@ function sendExportToCanvas() {
 .asset-task-badge.skipped,.shot-task-chip.skipped{background:#ddd;color:#555}
 .batch-card-status .running,.batch-card-status .saving{color:#2563eb}.batch-card-status .done{color:#15935d}.batch-card-status .failed{color:#dc2626}
 .old-task-note{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:11px}
+
+.wardrobe-panel{border:1px solid var(--line);padding:7px;border-radius:6px;display:flex;flex-direction:column;gap:6px}
+.wardrobe-panel strong{font-size:12px}.wardrobe-refs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.wardrobe-ref{border:1px dashed var(--line);border-radius:6px;padding:5px;display:flex;align-items:center;flex-direction:column;gap:3px;min-width:0}
+.wardrobe-ref img{width:100%;height:78px;object-fit:contain;cursor:pointer}.wardrobe-ref span{font-size:11px;color:var(--muted);height:30px}
 </style>

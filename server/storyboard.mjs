@@ -83,6 +83,7 @@ function normalizeShot(s, i, maxShotSeconds) {
     title: String(s?.title || `镜头 ${i + 1}`).trim(),
     sceneName: String(s?.sceneName || s?.scene || '').trim(),
     characters: Array.isArray(s?.characters) ? s.characters.map(String) : [],
+    characterLooks:s?.characterLooks&&typeof s.characterLooks==='object'&&!Array.isArray(s.characterLooks)?s.characterLooks:{},
     props: Array.isArray(s?.props) ? s.props.map(String) : [],
     duration,
     shotSize: String(s?.shotSize || '中景').trim(),
@@ -204,12 +205,13 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     function buildSystemForChunk(chunkText) {
       const relevant = selectRelevantAssets(allAssets, chunkText)
       const assetList = relevant.length
-        ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}：${assetDescription(a)}`).join('\n')
+        ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}：${assetDescription(a)}${a.type==='character'?'；可用造型：基础造型、'+[...(a.looks||[]).map(v=>v.name),...(a.variants||[]).map(v=>v.label||v.name||v)].filter(Boolean).join('、'):''}`).join('\n')
         : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
       return [
         skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
         `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长上限：${maxShotSeconds} 秒（超过必须拆成连续镜头）\n- 单次建议产出：${budget.shotsPerBatch} 镜以内（保证完整输出不截断）`,
         stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
+        '\n# 角色服装连续性\n每镜输出 characterLooks 对象，仅在剧本明确换装或指定服装时用角色标准名为键、已建档造型名称为值；明确换回基础服装时值为“基础造型”。未换装时省略键，由程序沿时间线继承。禁止将一人的服装套给其他角色。',
         `\n# 本块相关资产（共 ${relevant.length}/${allAssets.length} 项，请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
       ].filter(Boolean).join('\n')
     }
@@ -325,12 +327,36 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     const projectId = String(p.projectId || p.dramaId || '')
     const epNum = Number(p.episodeNum) || 1
     const storyAssets = projectId ? dbStore.listStoryAssets(projectId) : []
+    const previousLooks = new Map()
+    // 从更早剧集的实际分镜读取已确认状态，绝不读取未来集。
+    const drama = p.dramaId ? dbStore.getDramaItem(p.dramaId) : null
+    const priorEpisodes=(drama?.episodes||[]).filter(e=>Number(e.index)<epNum).sort((a,b)=>Number(a.index)-Number(b.index))
+    const remember=code=>{const a=storyAssets.find(a=>a.kind==='character'&&(a.code===code||a.variants?.some(v=>v.code===code)));if(a)previousLooks.set(a.code,code)}
+    for(const e of priorEpisodes)for(const shot of e.shots||[]){
+      for(const code of shot.characterVariantIds||[])remember(code)
+      for(const invalid of shot.unresolvedLooks||[]){const a=storyAssets.find(x=>x.kind==='character'&&x.name===invalid.name);if(a)previousLooks.set(a.code,invalid)}
+      for(const [assetId,name] of Object.entries(shot.looks||{})){
+        if(!name)continue
+        const asset=drama.assets?.find(a=>a.id===assetId)
+        if(!asset?.storyCode)continue
+        const code=name==='__base__'?asset.storyCode:asset.looks?.find(v=>v.name===name)?.storyVariantCode
+        if(code)remember(code)
+      }
+    }
+    let priorCodes=[]
     for (const s of merged) {
-      const ids = resolveEntityIdsForShot(storyAssets, s)
+      const ids = resolveEntityIdsForShot(storyAssets, s, previousLooks)
       s.locationVariantId = ids.locationVariantId
       s.characterVariantIds = ids.characterVariantIds
+      s.unresolvedLooks=ids.unresolvedLooks
       s.propIds = ids.propIds
+      // 同一演员明确换装时，不能再把上一镜旧衣服尾帧作为第一帧。
+      const baseOf=code=>String(code).replace(/_V\d+$/,'')
+      const changed=ids.characterVariantIds.some(code=>priorCodes.some(prev=>baseOf(prev)===baseOf(code)&&prev!==code))
+      if((changed||ids.unresolvedLooks.length)&&s.driveMode==='prev_frame'){s.driveMode='reference';s.transition='CUT'}
+      priorCodes=ids.characterVariantIds
     }
+
     if (projectId) {
       dbStore.withTx(() => {
         dbStore.db.prepare('DELETE FROM story_shots WHERE project_id = ? AND episode_num = ?').run(projectId, epNum)

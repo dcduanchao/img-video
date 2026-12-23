@@ -93,6 +93,18 @@ if (fs.existsSync(SKILLS_BUILTIN_DIR)) {
 }
 
 const dbStore = createDatabase(DB_PATH, STORAGE)
+// 旧版已经提取过但没有显示造型卡的项目，补齐版本元数据；不生成或替换任何图片。
+try {
+  for(const drama of dbStore.listCollection('dramas')){
+    if(!drama.assets?.some(a=>a.type==='character'))continue
+    const registry=dbStore.listStoryAssets(drama.novelProjectId||drama.id)
+    if(!registry.some(a=>a.kind==='character'&&a.variants?.length)&&!drama.assets.some(a=>a.looks?.length))continue
+    const before=JSON.stringify(drama.assets)
+    syncDramaAssetReferences(dbStore,drama)
+    if(JSON.stringify(drama.assets)!==before)dbStore.upsertCollectionItem('dramas',drama)
+  }
+} catch(err){console.warn('[wardrobe] 旧造型同步失败:',err.message)}
+
 const SESSION_SECRET = dbStore.getOrCreateSessionSecret()
 const taskRunner = createTaskRunner(dbStore, { concurrency: Number(process.env.TASK_CONCURRENCY || 2) })
 taskRunner.registerHandler('novel.analyze', createAnalyzeNovelHandler({ dbStore, skillsDir: SKILLS_DIR }))

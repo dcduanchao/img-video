@@ -40,7 +40,7 @@ const tabs=computed(()=>[
   <div class="batch-rows">
     <div v-for="row in rows" :key="row.id" class="batch-row">
       <span class="batch-chip" :class="row.phase">{{ phaseLabels[row.phase] }}</span>
-      <button class="batch-name" :title="row.label" @click="emit('locate',row.id)">{{ row.label }}</button>
+      <button class="batch-name" :title="row.label" @click="emit('locate',row.ownerId||row.id)">{{ row.label }}</button>
       <span class="batch-model" :title="[row.host,row.model].filter(Boolean).join(' · ')">{{ [row.host,row.model].filter(Boolean).join(' · ') || '等待分配' }}</span>
       <span class="batch-message" :title="row.message">{{ row.message }}</span>
     </div>

@@ -2,6 +2,7 @@ import { computed, reactive } from 'vue'
 import { state, findChannel, persistDramas, recoverDramaJob, srcOf, toast, uid, runImageGeneration } from '../store.js'
 import { parseComfyEndpoints } from './concurrency.js'
 import { combineShots, reviewVideo, resolveDramaRoute, skillText, snapshotLook } from './dramaProduction.js'
+import { currentLook } from './wardrobe.js'
 import { prepareShotVideoPayload } from './dramaRunner.js'
 
 const busy = reactive(new Set())
@@ -29,11 +30,12 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
   function route(owner, fallback, inputs) {
     return resolveDramaRoute(state.settings.comfyui, project.value, fallback, inputs)
   }
+  function ownerProject(owner) { return state.dramas.find(d=>d.assets?.some(a=>a===owner||a.looks?.includes(owner))||d.episodes?.some(e=>e.shots?.includes(owner)))||project.value }
   function checkpoint(owner, field, choice, depth = 0) {
     if (owner.pendingJob) throw new Error('已有未完成任务，请恢复或解除关联')
     return job => {
       owner.pendingJob = { ...job, field, model: choice.model, depth }
-      persistDramas(true)
+      persistDramas(true,ownerProject(owner))
     }
   }
   function applyOutput(owner, field, result, depth = 0) {
@@ -42,15 +44,16 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     else if (field === 'keyframe') {
       owner.keyframeAssetId = image.assetId
       owner.keyframeSrc = image.src
+      owner.wardrobeFrameStale=false
       if (owner.driveMode === 'reference') owner.driveMode = 'keyframe'
     } else if (field === 'video') {
-      Object.assign(owner, { videoUrl: result.src, chainDepth: depth, lastFrameUrl: '', status: 'done', error: '', progressText: '', review: null })
+      Object.assign(owner, { videoUrl: result.src, chainDepth: depth, lastFrameUrl: '', status: 'done', error: '', progressText: '', review: null, wardrobeVideoStale:false })
     } else if (['sheet', 'targetFrame'].includes(field)) {
       owner[field] = image
       if (field === 'targetFrame' && owner.driveMode === 'reference') owner.driveMode = 'keyframe'
     } else throw new Error('未知任务类型')
     owner.pendingJob = null
-    persistDramas(true)
+    persistDramas(true,ownerProject(owner))
   }
   function resume(owner) {
     return action(owner, async () => {
@@ -76,16 +79,16 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
   function saveLook(a) {
     const name = prompt('输入服装版本名称，例如「咖啡厅白衬衫」')
     if (name) return action(a, () => {
-      const look = snapshotLook(a, name)
+      if(a.looks?.some(v=>v.name===name.trim()))throw Error('版本名已存在')
+      const look = snapshotLook({...currentLook(a),looks:a.looks},name)
       a.looks ||= []
-      a.looks.push(look)
+      a.looks.push({...look,id:uid('look')})
+      a.activeLookName=look.name
     })
   }
   function selectLook(a, name) {
-    const look = a.looks?.find(x => x.name === name)
-    if (!look) return
-    const { name: version, ...fields } = look
-    Object.assign(a, fields)
+    a.activeLookName = a.looks?.some(x=>x.name===name)?name:''
+    persistDramas()
   }
   function group(s, i) {
     return action(s, () => {
@@ -110,7 +113,8 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     })
   }
   function compileAsset(a) {
-    return action(a, async () => { a.imagePrompt = await assetPrompt(a) })
+    const target=currentLook(a)
+    return action(target, async () => { target.imagePrompt = await assetPrompt({...a,...target,name:a.name}) })
   }
   function compileFrame(s, end = false) {
     return action(s, async () => {
@@ -124,21 +128,22 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     })
   }
   function extraImage(owner, field) {
-    return action(owner, async () => {
-      const sheet = field === 'sheet'
+    const sheet = field === 'sheet'
+    const target=sheet?currentLook(owner):owner
+    return action(target, async () => {
       const drama = project.value
-      const payload = sheet ? { references: [{ name: owner.name, assetId: owner.assetId, src: owner.src }], missing: [] }
+      const payload = sheet ? { references: [{ name: owner.name, assetId: target.assetId, src: target.src }], missing: [] }
         : prepareShotVideoPayload({ shot: owner, assets: drama.assets })
       if (payload.missing.length) throw new Error('缺少参考图 ' + payload.missing.join('、'))
       const refs = payload.references
       const choice = route(owner, defaultImage.value, { count: refs.length })
-      const onSubmitted = checkpoint(owner, field, choice)
-      const prompt = sheet ? await assetPrompt(owner, true) : owner.endPrompt?.trim()
+      const onSubmitted = checkpoint(target, field, choice)
+      const prompt = sheet ? await assetPrompt({...owner,...target,name:owner.name}, true) : owner.endPrompt?.trim()
       if (!prompt) throw new Error('请先填写或编译目标尾帧提示词')
       const [item] = await runImageGeneration({ ...choice, onSubmitted, prompt, refs, count: 1,
         ratio: sheet ? '16:9' : drama.aspect, mode: refs.length ? 'edit' : 'text', source: 'drama',
         label: sheet ? '角色多角度设定表' : '分镜目标尾帧' })
-      applyOutput(owner, field, item)
+      applyOutput(target, field, item)
     })
   }
   function inspect(s, drama = project.value, ep = episode.value) {
