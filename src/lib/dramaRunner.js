@@ -223,8 +223,16 @@ export function splitStoryboardScript(scriptText, { maxChars = 2600, maxScenes =
   return chunks
 }
 
-/** 阶段 04：AI 拆解分镜（由 storyboard 阶段 SKILL.md 驱动） */
-export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16', onProgress = null }) {
+/** 阶段 04：AI 拆解分镜（由 storyboard 阶段 SKILL.md 驱动）
+ * 整剧拆镜 = 按场次分块 + 并发池 + 状态预计算 + 按序合并。
+ * - 分块：每块 2 场 / 约 2600 字，单块输出约 4000 tokens，远离输出上限。
+ * - 衔接状态不依赖上一块的拆镜结果，而是预计算上一块剧本结尾原文，
+ *   因此各块可并行；合并时按块序重排镜号与 clipId，顺序与串行版一致。
+ * - 单块失败只重试该块；输出截断/JSON 错误时自动切小一半再拆。
+ * - concurrency 默认 3、上限 4：再高容易撞文本模型速率限制，反而重试变多。
+ *   渠道限流严格时调用方可传 concurrency: 1 退回串行。
+ */
+export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16', onProgress = null, concurrency = 3 }) {
   if (!channel || !model) throw new Error('请先在顶栏选择文本模型')
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」')
@@ -240,16 +248,21 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
   ].filter(Boolean).join('\n')
 
   const chunks = splitStoryboardScript(clean)
-  const result = []
-  let nextClipId = 1
-  // 各块按顺序运行，保持资产编号与前一镜上下文；只重试失败的块。
-  async function processChunk(chunk, label, depth = 0) {
-    const previous = result.at(-1)
-    const previousContext = previous ? `\n上一块最后一镜（仅用于衔接，禁止重复生成）：${JSON.stringify({ sceneName: previous.sceneName, description: previous.description.slice(0, 300), characters: previous.characters, dialogue: previous.dialogue.slice(0, 160) })}` : ''
-    let shots
+  // 状态预计算：每块带上一块剧本结尾（人物位置/道具归属/剧情进度都在原文里），
+  // 不等上一块拆完，各块因此可并行；明确禁止把结尾原文重复拆成本块镜头。
+  const contexts = chunks.map((_, i) => i === 0 ? ''
+    : `\n上一块剧本结尾（仅用于衔接人物位置、道具状态与剧情进度，禁止重复生成其中内容）：\n${chunks[i - 1].slice(-600)}`)
+
+  let doneChunks = 0
+  let doneShots = 0
+  const report = (label, extra = '') =>
+    onProgress?.(`拆镜 ${doneChunks}/${chunks.length} 块 · 已得 ${doneShots} 镜${label ? ` · 正在拆第 ${label} 块` : ''}${extra}`)
+
+  // 纯函数：只返回本块 shots，不写共享状态，并发下不会串镜号。
+  async function processChunk(chunk, label, previousContext, depth = 0) {
     let error
     for (let attempt = 1; attempt <= 3; attempt++) {
-      onProgress?.(`拆镜 ${label}/${chunks.length} · ${result.length} 镜${attempt > 1 ? ' · 重试 ' + (attempt - 1) : ''}`)
+      if (attempt > 1) report(label, ` · 重试 ${attempt - 1}`)
       try {
         const raw = await chatCompletion(channel, model, [
           { role: 'system', content: system },
@@ -261,23 +274,60 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
         try { parsed = JSON.parse(json) } catch { throw new Error('当前块返回的 JSON 不完整或格式错误') }
         const normalized = normalizeStoryboard(parsed, maxShotSeconds)
         if (!normalized.length || normalized.some(s => !s.videoPrompt && !s.description)) throw new Error('当前块未返回有效分镜')
-        shots = normalized
-        break
+        return normalized
       } catch (err) {
         error = err
         if (err.code === 'OUTPUT_LIMIT' || /截断|JSON|输出额度|context.*length|token.*limit/i.test(err.message || '')) {
           if (depth < 4 && chunk.length >= 320) {
             const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
             if (smaller.length > 1) {
-              for (let i = 0; i < smaller.length; i++) await processChunk(smaller[i], `${label}.${i + 1}`, depth + 1)
-              return
+              const shots = []
+              for (let i = 0; i < smaller.length; i++) {
+                const ctx = i === 0 ? previousContext
+                  : `\n上一小块剧本结尾（仅用于衔接，禁止重复生成其中内容）：\n${smaller[i - 1].slice(-600)}`
+                shots.push(...await processChunk(smaller[i], `${label}.${i + 1}`, ctx, depth + 1))
+              }
+              return shots
             }
           }
         }
-        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250 * attempt))
+        if (attempt < 3) {
+          // 并发下撞限流时退避更久，避免三路一起重试把限流打满。
+          const rateLimited = err.status === 429 || /429|rate.?limit|too many/i.test(err.message || '')
+          await new Promise(resolve => setTimeout(resolve, (rateLimited ? 2000 : 250) * attempt))
+        }
       }
     }
-    if (!shots?.length) throw new Error(`第 ${label} 块拆镜失败（前面已完成 ${result.length} 镜）：${error?.message || error}`)
+    throw new Error(`第 ${label} 块拆镜失败：${error?.message || error}`)
+  }
+
+  // 并发池：最多 pool 路同时拆；任一块最终失败则停止派发新块，
+  // 等在跑的块收尾后抛错（与串行版一样整次失败，不产出半成品）。
+  const pool = Math.max(1, Math.min(Number(concurrency) || 1, 4, chunks.length || 1))
+  const byChunk = new Array(chunks.length)
+  let cursor = 0
+  let failure = null
+  async function worker() {
+    while (!failure && cursor < chunks.length) {
+      const i = cursor++
+      report(String(i + 1))
+      try {
+        byChunk[i] = await processChunk(chunks[i], String(i + 1), contexts[i])
+        doneChunks++
+        doneShots += byChunk[i].length
+        report('')
+      } catch (err) {
+        failure = failure || err
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: pool }, worker))
+  if (failure) throw failure
+
+  // 按块序合并：镜号与 clipId 在这里统一重排，与串行版结果一致。
+  const result = []
+  let nextClipId = 1
+  for (const shots of byChunk) {
     let previousLocal = null
     let globalClipId = null
     for (const shot of shots) {
@@ -288,7 +338,6 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
       result.push({ ...shot, clipId: globalClipId, title: /^镜头\s*\d+$/.test(shot.title) ? `镜头 ${result.length + 1}` : shot.title })
     }
   }
-  for (let i = 0; i < chunks.length; i++) await processChunk(chunks[i], String(i + 1))
   onProgress?.(`已完成 ${chunks.length} 块 · ${result.length} 镜`)
   return result
 }
