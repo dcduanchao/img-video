@@ -2,6 +2,7 @@ import { validateAssetExtraction } from '../../server/assetExtraction.mjs'
 import { resolveShotLook, variantImage, hasImage, wardrobePromptLocks } from './wardrobe.js'
 /** 短剧流水线执行引擎：由本地 SKILL.md 驱动改写、提取、拆镜与提示词编译。 */
 import { chatCompletion } from './api.js'
+import { modelConcurrencyLimit } from './modelConcurrency.js'
 
 export const DRAMA_STYLE_PRESETS = [
   { id: 'cinematic', name: '实拍电影感', prompt: '实拍电影感，35mm 胶片质感，自然电影布光，浅景深，真实皮肤与布料纹理，克制高级色调，高细节，高清晰度' },
@@ -232,10 +233,9 @@ export function splitStoryboardScript(scriptText, { maxChars = 2600, maxScenes =
  * - 衔接状态不依赖上一块的拆镜结果，而是预计算上一块剧本结尾原文，
  *   因此各块可并行；合并时按块序重排镜号与 clipId，顺序与串行版一致。
  * - 单块失败只重试该块；输出截断/JSON 错误时自动切小一半再拆。
- * - concurrency 默认 3、上限 4：再高容易撞文本模型速率限制，反而重试变多。
- *   渠道限流严格时调用方可传 concurrency: 1 退回串行。
+ * - 并发按当前渠道/模型设置，显式 concurrency 只能进一步降低上限。
  */
-export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16', onProgress = null, concurrency = 3 }) {
+export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16', onProgress = null, concurrency }) {
   if (!channel || !model) throw new Error('请先在顶栏选择文本模型')
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」')
@@ -306,7 +306,8 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
 
   // 并发池：最多 pool 路同时拆；任一块最终失败则停止派发新块，
   // 等在跑的块收尾后抛错（与串行版一样整次失败，不产出半成品）。
-  const pool = Math.max(1, Math.min(Number(concurrency) || 1, 4, chunks.length || 1))
+  const limit=modelConcurrencyLimit(channel,model)
+  const pool=Math.max(1,Math.min(limit,Number(concurrency)>0?Math.floor(Number(concurrency)):limit,chunks.length||1))
   const byChunk = new Array(chunks.length)
   let cursor = 0
   let failure = null

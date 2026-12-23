@@ -10,7 +10,7 @@ import { allocateEpisodeSources, createAnalyzeNovelHandler, createExpandSceneHan
 import { syncAssetsToStoryTables, recordSceneMemory } from '../server/storyMemory.mjs'
 import { computeTokenBudget, estimateTokens, trimToTokenBudget, assembleSceneContext } from '../server/context.mjs'
 import { diffDrama, applyDramaPatch } from '../server/dramaPatch.mjs'
-import { serverChatCompletion } from '../server/llm.mjs'
+import { serverChatCompletion, getTextConcurrencyLimit } from '../server/llm.mjs'
 
 function setup(t) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pipeline-test-')),filename=path.join(dir,'test.db')
@@ -150,4 +150,38 @@ test('文本并发全局/渠道限制与无界输出回退禁止',async t=>{
   })
   await Promise.all(Array.from({length:6},()=>serverChatCompletion({id:'same',apiUrl:'http://mock',maxConcurrent:2},'mock',[{role:'user',content:'test'}],{maxTokens:1024})))
   assert.equal(peak,2)
+})
+
+
+test('24 块拆镜真正按模型并发 8 路执行，乱序完成仍按剧本顺序合并',async t=>{
+  const {db}=setup(t)
+  const script=Array.from({length:24},(_,i)=>'第'+(i+1)+'场：场景'+(i+1)+'\n动作。').join('\n')
+  let active=0,peak=0,calls=0
+  t.mock.method(globalThis,'fetch',async(_,opts)=>{
+    const chunk=JSON.parse(opts.body).messages[1].content.split('\n\n').at(-1)
+    const id=Number(chunk.match(/第(\d+)场/)[1])
+    active++;peak=Math.max(peak,active);calls++
+    await new Promise(r=>setTimeout(r,60+(id%3)*4))
+    active--
+    return reply({shots:[{title:'场'+id,description:'动作',duration:5}]})
+  })
+  const channel={id:'mock',apiUrl:'http://mock/v1',maxConcurrent:10,modelLimits:{mock:{maxConcurrent:8}}}
+  db.setKv('settings',{channels:[channel]})
+  assert.equal(getTextConcurrencyLimit(channel,'mock'),8)
+  const handler=createSplitStoryboardHandler({dbStore:db,skillsDir:path.resolve('skills')})
+  const run=async limit=>{
+    active=0;peak=0;calls=0
+    const progress=[]
+    const start=performance.now()
+    const result=await handler({payload:{channelId:'mock',model:'mock',scriptText:script,concurrency:limit}},{...ctx,updateProgress:p=>progress.push(p.msg)})
+    assert.deepEqual(result.shots.map(s=>s.title),Array.from({length:24},(_,i)=>'场'+(i+1)))
+    assert.equal(calls,24)
+    return {elapsed:Math.round(performance.now()-start),peak,progress}
+  }
+  const three=await run(3),eight=await run(undefined)
+  assert.equal(three.peak,3);assert.equal(eight.peak,8)
+  assert.ok(eight.progress.some(msg=>msg.includes('执行 8/8')))
+  t.diagnostic('模拟接口 24 块：3 路 '+three.elapsed+'ms，8 路 '+eight.elapsed+'ms（不代表真实模型）')
+  const clamped=await run(30)
+  assert.equal(clamped.peak,8)
 })

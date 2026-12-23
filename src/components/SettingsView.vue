@@ -1430,11 +1430,11 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div class="form-row text-model-row"><label><MessageSquareText :size="13" /> 文本 / 提示词增强模型 <span class="muted">· 每行一个；与图像、视频模型分开指定，供提示词增强选择</span></label><textarea v-model="channelModal.draft.textModelsText" class="textarea mono" rows="4" placeholder="gpt-4o-mini&#10;qwen-plus&#10;deepseek-chat"></textarea></div>
             <div class="form-grid two">
               <div class="form-row"><label>参考图上限 <span class="muted">· 0 表示使用全局默认</span></label><input v-model.number="channelModal.draft.refLimit" type="number" min="0" max="20" class="input" /></div>
-              <div class="form-row"><label>最大并发数 <span class="muted">· 同一渠道图片/视频共享总上限</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
+              <div class="form-row"><label>最大并发数 <span class="muted">· 同一渠道的并发上限（后台文本拆镜也遵守）</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
               <div class="form-row"><label>文本模型上下文上限（tokens）</label><input v-model.number="channelModal.draft.textContextWindow" type="number" min="2048" class="input" /></div>
               <div class="form-row"><label>文本模型单次输出上限（tokens）</label><input v-model.number="channelModal.draft.textMaxOutputTokens" type="number" min="512" class="input" /></div>
             </div>
-            <div class="form-row"><label>按模型单独限制并发 <span class="muted">· 可选，每行 模型名称 | 并发数；未填写则沿用渠道上限</span></label><textarea v-model="channelModal.draft.modelConcurrencyText" class="textarea mono" rows="3" placeholder="gpt-image-2.6-flare | 4&#10;seedance | 2"></textarea></div>
+            <div class="form-row"><label>按模型单独限制并发 <span class="muted">· 可选，每行 模型名称 | 并发数；未填写则沿用渠道上限</span></label><textarea v-model="channelModal.draft.modelConcurrencyText" class="textarea mono" rows="3" placeholder="gpt-image-2.6-flare | 4&#10;deepseek-v4-flash | 8"></textarea></div>
             <div class="form-grid two">
               <div class="form-row"><label>渠道状态</label><label class="toggle-row"><input v-model="channelModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>{{ channelModal.draft.enabled ? '启用，可在工作台选择' : '停用，隐藏在工作台之外' }}</span></label></div>
             </div>

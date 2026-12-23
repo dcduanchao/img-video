@@ -16,6 +16,7 @@ services:
       - SKILLS_DIR=/app/skills
       - DB_PATH=/app/storage/wanxiang.db
       - ACCESS_TOKEN=${ACCESS_TOKEN:-}
+      - TEXT_CONCURRENCY=${TEXT_CONCURRENCY:-32}
       - SESSION_TTL_DAYS=${SESSION_TTL_DAYS:-30}
       - COOKIE_SECURE=${COOKIE_SECURE:-auto}
       - COMFYUI_BASIC_AUTH=${COMFYUI_BASIC_AUTH:-false}

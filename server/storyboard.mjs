@@ -8,7 +8,7 @@
  */
 import crypto from 'node:crypto'
 import { computeTokenBudget, estimateTokens } from './context.mjs'
-import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget } from './llm.mjs'
+import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget, getTextConcurrencyLimit } from './llm.mjs'
 import { assetDescription, selectRelevantAssets, resolveEntityIdsForShot } from './storyMemory.mjs'
 
 const nowIso = () => new Date().toISOString()
@@ -184,6 +184,25 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     const completedChunks = { ...(prevCp.completedChunks || {}) }
     const countDone = () => Object.keys(completedChunks).length
     const countShots = () => Object.values(completedChunks).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0)
+    const modelLimit=getTextConcurrencyLimit(channel,model)
+    const requestedLimit=Number(p.concurrency)>0?Math.floor(Number(p.concurrency)):modelLimit
+    const pendingIndices=chunks.map((_,i)=>i).filter(i=>!Array.isArray(completedChunks[String(i)]))
+    const pool=Math.max(1,Math.min(modelLimit,requestedLimit,pendingIndices.length||1))
+    // Each entry is an independently scheduled block; phases describe actual
+    // model-slot acquisition, not merely the number of workers waiting on it.
+    const live=new Map()
+    let cursor=0
+    const progressText=()=>{
+      const running=[...live.values()].filter(x=>x==='running').length
+      const queued=[...live.values()].filter(x=>x==='queued').length+Math.max(0,pendingIndices.length-cursor)
+      const retry=[...live.values()].filter(x=>x==='retry').length
+      return `拆镜 ${countDone()}/${chunks.length} 块 · ${countShots()} 镜 · 执行 ${running}/${pool} · 待 ${queued}${retry?' · 重试 '+retry:''}`
+    }
+    const reportPhase=(idx,phase)=>{
+      if(live.get(idx)===phase)return
+      live.set(idx,phase)
+      ctx.updateProgress({current:countDone(),total:chunks.length,msg:progressText()})
+    }
 
     const contexts = chunks.map((_, i) => (i === 0
       ? ''
@@ -211,12 +230,13 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
         `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长上限：${maxShotSeconds} 秒（超过必须拆成连续镜头）\n- 单次建议产出：${budget.shotsPerBatch} 镜以内（保证完整输出不截断）`,
         stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
+        '输出精简合法 JSON（不缩进、不重复模板化画质词）；description 写本镜叙事动作，keyframePrompt 写开场静态构图，videoPrompt 保留可直接拍摄的动态动作、运镜、对白与参考名。不要在各字段机械复述同一段内容，不删减剧情、对白或镜头。',
         '\n# 角色服装连续性\n每镜输出 characterLooks 对象，仅在剧本明确换装或指定服装时用角色标准名为键、已建档造型名称为值；明确换回基础服装时值为“基础造型”。未换装时省略键，由程序沿时间线继承。禁止将一人的服装套给其他角色。',
         `\n# 本块相关资产（共 ${relevant.length}/${allAssets.length} 项，请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
       ].filter(Boolean).join('\n')
     }
 
-    async function processChunk(chunk, label, previousContext, depth = 0) {
+    async function processChunk(chunk, label, previousContext, idx, depth = 0) {
       let lastErr
       for (let attempt = 1; attempt <= 3; attempt++) {
         if (ctx.isCancelled()) return []
@@ -229,7 +249,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
             const sub = []
             for (let j = 0; j < smaller.length; j++) {
               const subCtx = j === 0 ? previousContext : `\n上一小块结尾（仅衔接）：\n${smaller[j - 1].slice(-500)}`
-              sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, depth + 1))
+              sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, idx, depth + 1))
             }
             return sub
           }
@@ -243,6 +263,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
             temperature: 0.4,
             maxTokens: budget.maxOutputTokens,
             requireComplete: true,
+            onPhase:phase=>reportPhase(idx,phase),
           })
           const parsed = parseLlmJson(raw, { strict: true })
           const normalized = normalizeStoryboardPayload(parsed, maxShotSeconds)
@@ -252,6 +273,9 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
           return normalized
         } catch (err) {
           lastErr = err
+          if(ctx.isCancelled())return []
+          if([401,403,404].includes(err.status))throw err
+          reportPhase(idx,'retry')
           if (err.code === 'OUTPUT_LIMIT' || /截断|JSON|输出|context.*length|token.*limit/i.test(err.message || '')) {
             if (depth < 4 && chunk.length >= 320) {
               const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
@@ -259,7 +283,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
                 const sub = []
                 for (let j = 0; j < smaller.length; j++) {
                   const subCtx = j === 0 ? previousContext : `\n上一小块结尾（仅衔接）：\n${smaller[j - 1].slice(-500)}`
-                  sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, depth + 1))
+                  sub.push(...await processChunk(smaller[j], `${label}.${j + 1}`, subCtx, idx, depth + 1))
                 }
                 return sub
               }
@@ -274,26 +298,21 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       throw new Error(`第 ${label} 块拆镜失败：${lastErr?.message || lastErr}`)
     }
 
-    // 并发池执行未完成块（默认 3 路，已完成块直接跳过）
-    const pendingIndices = []
-    for (let i = 0; i < chunks.length; i++) {
-      if (!Array.isArray(completedChunks[String(i)])) pendingIndices.push(i)
-    }
-
-    const pool = Math.max(1, Math.min(Number(p.concurrency) || 3, 4, pendingIndices.length || 1))
-    let cursor = 0
+    // 并发上限来自文本渠道/模型配置及可选全局进程上限，显式请求只允许进一步收紧。
     let failure = null
 
     async function worker() {
       while (!failure && !ctx.isCancelled() && cursor < pendingIndices.length) {
         const idx = pendingIndices[cursor++]
-        saveCheckpoint(`拆镜 ${countDone()}/${chunks.length} 块 · 已得 ${countShots()} 镜 · 正在拆第 ${idx + 1} 块`)
+        reportPhase(idx,'queued')
         try {
-          const shots = await processChunk(chunks[idx], String(idx + 1), contexts[idx])
+          const shots = await processChunk(chunks[idx], String(idx + 1), contexts[idx], idx)
           if (ctx.isCancelled()) return
           completedChunks[String(idx)] = shots
-          saveCheckpoint(`拆镜 ${countDone()}/${chunks.length} 块 · 已得 ${countShots()} 镜（第 ${idx + 1} 块已落库）`)
+          live.delete(idx)
+          saveCheckpoint(progressText())
         } catch (err) {
+          live.delete(idx)
           failure = failure || err
         }
       }

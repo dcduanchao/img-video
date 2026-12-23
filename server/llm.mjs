@@ -80,7 +80,14 @@ export function parseLlmJson(raw, { strict = false } = {}) {
 // 同时限制整个进程及每个渠道的文本请求，避免两级并发相乘。
 const waiting = [], activeByChannel = new Map(), activeByModel=new Map()
 let activeText = 0
-const globalTextLimit = Math.max(1,Math.min(16,Number(process.env.TEXT_CONCURRENCY)||3))
+const clampConcurrency = (value, fallback) => Math.max(1,Math.min(32,Math.floor(Number(value)||fallback)))
+// Default channel concurrency is still 3. The process cap is a guardrail, not a
+// hidden 3-request throttle on an explicitly configured 8/16-request model.
+const globalTextLimit = clampConcurrency(process.env.TEXT_CONCURRENCY,32)
+export function getTextConcurrencyLimit(channel,model){
+  const channelLimit=Math.min(globalTextLimit,clampConcurrency(channel?.maxConcurrent,3))
+  return Math.min(channelLimit,clampConcurrency(channel?.modelLimits?.[model]?.maxConcurrent,channelLimit))
+}
 function drainTextQueue() {
   for(let i=0;i<waiting.length && activeText<globalTextLimit;) {
     const w=waiting[i]
@@ -96,8 +103,8 @@ function acquireTextSlot(channel, model, signal) {
   return new Promise((resolve,reject)=>{
     if(signal?.aborted){reject(new Error('任务已取消'));return}
     const key=String(channel.id||channel.apiUrl)
-    const limit=Math.max(1,Math.min(globalTextLimit,Number(channel.maxConcurrent)||2))
-    const w={key,limit,modelKey:key+'\n'+model,modelLimit:Math.max(1,Math.min(limit,Number(channel.modelLimits?.[model]?.maxConcurrent)||limit)),signal,resolve,reject}
+    const limit=Math.min(globalTextLimit,clampConcurrency(channel.maxConcurrent,3))
+    const w={key,limit,modelKey:key+'\n'+model,modelLimit:getTextConcurrencyLimit(channel,model),signal,resolve,reject}
     w.abort=()=>{const i=waiting.indexOf(w);if(i>=0)waiting.splice(i,1);reject(new Error('任务已取消'));drainTextQueue()}
     signal?.addEventListener('abort',w.abort,{once:true})
     waiting.push(w);drainTextQueue()
@@ -123,12 +130,16 @@ export async function serverChatCompletion(channel, model, messages, {
   stateless = true,
   timeoutMs = 240000,
   signal = channel.signal,
+  onPhase = null,
 } = {}) {
   const budget=getModelBudget(channel,model,{maxOutputTokens:maxTokens})
   if(estimateMessagesTokens(messages)>budget.availableInput) throw new Error('模型输入预算不足，请缩小当前分块或调整渠道参数')
   maxTokens=budget.maxOutputTokens
+  const notifyPhase=phase=>{try{onPhase?.(phase)}catch{}}
+  notifyPhase('queued')
   const release=await acquireTextSlot(channel,model,signal)
   try {
+  notifyPhase('running')
   const baseUrl = String(channel.apiUrl || '').replace(/\/+$/, '')
   const url = `${baseUrl}/chat/completions`
   const headers = { 'Content-Type': 'application/json' }
