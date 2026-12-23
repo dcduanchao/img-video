@@ -13,7 +13,7 @@ import {
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
-  persistDramas, openSkillInWorkshop,
+  persistDramas, openSkillInWorkshop, formatElapsed,
 } from '../store.js'
 import { findSkill } from '../lib/dramaSkills.js'
 import {
@@ -28,6 +28,157 @@ import {
 const showNewProject = ref(false)
 const newForm = ref({ title: '', styleId: 'cinematic', aspect: '9:16', maxShotSeconds: 10 })
 
+function episodeOrderNum(ep, fallbackIdx = 0) {
+  const t = String(ep?.title || '')
+  const m = t.match(/第\s*(\d+)\s*集/) || t.match(/(?:ep|e)\s*0*(\d+)/i) || t.match(/(\d+)/)
+  return m ? Number(m[1]) : 100000 + fallbackIdx
+}
+
+function sortedEpisodes(drama) {
+  const list = Array.isArray(drama?.episodes) ? drama.episodes : []
+  return list
+    .map((ep, idx) => ({ ep, idx, num: episodeOrderNum(ep, idx) }))
+    .sort((a, b) => (a.num !== b.num ? a.num - b.num : a.idx - b.idx))
+    .map((x) => x.ep)
+}
+
+function exportedCountOf(drama) {
+  return (drama?.episodes || []).filter((e) => Boolean(e?.exportedUrl)).length
+}
+
+// 项目全集中心 & FFmpeg 选集合并
+const projectHubDramaId = ref('')
+const projectHubDrama = computed(() => state.dramas.find((d) => d.id === projectHubDramaId.value) || null)
+const hubSelectedIds = ref([])
+const mergingEpisodes = ref(false)
+
+const hubSortedEpisodes = computed(() => sortedEpisodes(projectHubDrama.value))
+const hubExportedEpisodes = computed(() => hubSortedEpisodes.value.filter((e) => Boolean(e.exportedUrl)))
+const hubSelectedEpisodes = computed(() => {
+  const set = new Set(hubSelectedIds.value)
+  return hubExportedEpisodes.value.filter((e) => set.has(e.id))
+})
+
+function openProjectHub(drama) {
+  if (!drama) return
+  state.activeDramaId = drama.id
+  state.activeEpisodeId = ''
+  projectHubDramaId.value = drama.id
+  hubSelectedIds.value = sortedEpisodes(drama).filter((e) => Boolean(e.exportedUrl)).map((e) => e.id)
+}
+
+function closeProjectHub() {
+  projectHubDramaId.value = ''
+  hubSelectedIds.value = []
+}
+
+function toggleHubEpisode(ep) {
+  if (!ep?.exportedUrl) return
+  const idx = hubSelectedIds.value.indexOf(ep.id)
+  if (idx >= 0) hubSelectedIds.value.splice(idx, 1)
+  else hubSelectedIds.value.push(ep.id)
+}
+
+function selectAllHubExported() {
+  hubSelectedIds.value = hubExportedEpisodes.value.map((e) => e.id)
+}
+
+function clearHubSelection() {
+  hubSelectedIds.value = []
+}
+
+function previewEpisodeVideo(drama, ep) {
+  if (!ep?.exportedUrl) return
+  const list = sortedEpisodes(drama)
+    .filter((e) => Boolean(e.exportedUrl))
+    .map((e) => ({
+      id: `ep_${e.id}`,
+      kind: 'video',
+      src: e.exportedUrl,
+      prompt: `${drama.title} · ${e.title}`,
+      model: 'ffmpeg-compose',
+      channelName: drama.title,
+      ratio: drama.aspect || '9:16',
+      duration: Math.round(e.exportedDuration || 0),
+    }))
+  const cur = list.find((x) => x.id === `ep_${ep.id}`) || list[0]
+  if (cur) openLightbox(cur, list)
+}
+
+function previewMergedVideo(drama, mv) {
+  if (!mv?.url) return
+  openLightbox({
+    id: mv.id,
+    kind: 'video',
+    src: mv.url,
+    prompt: `${drama.title} · ${mv.title}`,
+    model: 'ffmpeg-merge',
+    channelName: drama.title,
+    ratio: drama.aspect || '9:16',
+    duration: Math.round(mv.duration || 0),
+    elapsedMs: mv.elapsedMs || 0,
+    createdAt: mv.createdAt,
+  })
+}
+
+async function doMergeSelectedEpisodes() {
+  const drama = projectHubDrama.value
+  if (!drama || mergingEpisodes.value) return
+  const picked = hubSelectedEpisodes.value
+  if (picked.length < 2) {
+    toast('请至少勾选 2 集已导出的剧集进行合并', 'info')
+    return
+  }
+  const clips = picked.map((e) => e.exportedUrl).filter(Boolean)
+  mergingEpisodes.value = true
+  const t0 = Date.now()
+  try {
+    const res = await composeEpisodeVideos(clips, drama.aspect || '9:16')
+    const elapsedMs = Math.max(1, Date.now() - t0)
+    if (!Array.isArray(drama.mergedVideos)) drama.mergedVideos = []
+    const firstTitle = picked[0].title
+    const lastTitle = picked[picked.length - 1].title
+    const title = picked.length === 2 ? `${firstTitle} + ${lastTitle}` : `${firstTitle} ～ ${lastTitle}（共 ${picked.length} 集）`
+    drama.mergedVideos.unshift({
+      id: uid('merge'),
+      title,
+      episodeTitles: picked.map((e) => e.title),
+      url: res.url,
+      duration: res.duration || 0,
+      elapsedMs,
+      createdAt: nowIso(),
+    })
+    persistDramas()
+    toast(`FFmpeg 选集合并完成（${picked.length} 集 · 耗时 ${formatElapsed(elapsedMs)}）`, 'success', 3200)
+  } catch (err) {
+    toast('FFmpeg 合并失败：' + (err.message || err), 'error', 4800)
+  } finally {
+    mergingEpisodes.value = false
+  }
+}
+
+function deleteMergedVideo(drama, mv) {
+  if (!drama?.mergedVideos) return
+  drama.mergedVideos = drama.mergedVideos.filter((x) => x.id !== mv.id)
+  persistDramas()
+  toast('已移除合并记录', 'info', 1400)
+}
+
+function sendMergedToGallery(drama, mv) {
+  if (!mv?.url) return
+  pushGalleryItem({
+    kind: 'video',
+    src: mv.url,
+    prompt: `${drama?.title || '短剧'} · ${mv.title}`,
+    ratio: drama?.aspect || '9:16',
+    duration: mv.duration || 0,
+    elapsedMs: mv.elapsedMs || 0,
+    channelName: '短剧多集合并',
+    model: 'ffmpeg-merge',
+  })
+  toast('已加入素材库', 'success')
+}
+
 const activeDrama = computed(() => state.dramas.find((d) => d.id === state.activeDramaId) || null)
 const activeEpisode = computed(() => {
   if (!activeDrama.value || !state.activeEpisodeId) return null
@@ -40,6 +191,7 @@ watch(activeEpisode, ep => {
 }, { immediate: true })
 
 function openEpisode(drama, ep) {
+  projectHubDramaId.value = ''
   state.activeDramaId = drama.id
   state.activeEpisodeId = ep.id
   if (!ep.step) ep.step = 'source'
@@ -957,8 +1109,129 @@ function sendExportToCanvas() {
 
 <template>
   <div class="drama-root">
+    <!-- ==================== 视图 C：项目全集成片 & FFmpeg 选集合并 ==================== -->
+    <div v-if="!activeEpisode && projectHubDrama" class="drama-projects hub-view">
+      <div class="dp-head">
+        <div>
+          <button class="ep-back" style="margin-bottom: 10px" @click="closeProjectHub"><ArrowLeft :size="14" /> 返回项目列表</button>
+          <h1 class="dp-title">{{ projectHubDrama.title }} · 全集视频与合并</h1>
+          <p class="dp-sub">
+            共 {{ hubSortedEpisodes.length }} 集 · 已导出 {{ hubExportedEpisodes.length }} 集 · 按集数升序排列 · 画幅 {{ projectHubDrama.aspect || '9:16' }}
+          </p>
+        </div>
+        <div class="dp-head-actions">
+          <button class="btn btn-sm" @click="addEpisode(projectHubDrama)"><Plus :size="14" /> 新增分集</button>
+        </div>
+      </div>
+
+      <!-- FFmpeg 选集合并操作条 -->
+      <div class="hub-merge-bar">
+        <div class="hub-merge-left">
+          <div class="hub-merge-title">
+            <Scissors :size="15" />
+            <strong>FFmpeg 选集合并</strong>
+            <span class="pill">已选 {{ hubSelectedEpisodes.length }} / {{ hubExportedEpisodes.length }} 集</span>
+          </div>
+          <div v-if="hubSelectedEpisodes.length" class="hub-order-chips">
+            <span v-for="(ep, idx) in hubSelectedEpisodes" :key="ep.id" class="hub-order-chip">
+              <em>{{ idx + 1 }}</em>
+              {{ ep.title }}
+              <button type="button" title="取消选择" @click="toggleHubEpisode(ep)">×</button>
+            </span>
+          </div>
+          <p v-else class="hub-merge-hint">在下方勾选 2 集及以上「已导出」剧集，将严格按集数顺序由本机 FFmpeg 拼接为一部完整成片。</p>
+        </div>
+        <div class="hub-merge-actions">
+          <button class="btn btn-sm" :disabled="!hubExportedEpisodes.length" @click="selectAllHubExported">全选已导出</button>
+          <button class="btn btn-sm" :disabled="!hubSelectedEpisodes.length" @click="clearHubSelection">清空选择</button>
+          <button
+            class="btn btn-dark btn-sm"
+            :disabled="mergingEpisodes || hubSelectedEpisodes.length < 2"
+            @click="doMergeSelectedEpisodes"
+          >
+            <Loader2 v-if="mergingEpisodes" :size="14" class="spin" />
+            <Film v-else :size="14" />
+            {{ mergingEpisodes ? 'FFmpeg 合并中…' : `FFmpeg 合并所选 (${hubSelectedEpisodes.length} 集)` }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 本项目已合并的多集成片 -->
+      <section v-if="projectHubDrama.mergedVideos?.length" class="hub-section">
+        <div class="hub-sec-head">
+          <h2>已合并成片 <span class="pill">{{ projectHubDrama.mergedVideos.length }}</span></h2>
+        </div>
+        <div class="hub-merged-grid">
+          <article v-for="mv in projectHubDrama.mergedVideos" :key="mv.id" class="hub-merged-card">
+            <video :src="mv.url" controls playsinline preload="metadata" class="hub-merged-video"></video>
+            <div class="hub-merged-body">
+              <div class="hub-merged-title">
+                <strong>{{ mv.title }}</strong>
+                <span class="pill">{{ Math.round(mv.duration || 0) }}s</span>
+                <span v-if="mv.elapsedMs" class="pill pill-green">耗时 {{ formatElapsed(mv.elapsedMs) }}</span>
+              </div>
+              <div class="hub-merged-eps">{{ (mv.episodeTitles || []).join(' → ') }}</div>
+              <div class="hub-merged-actions">
+                <button class="btn btn-sm" @click="previewMergedVideo(projectHubDrama, mv)"><Play :size="12" /> 全屏</button>
+                <button class="btn btn-dark btn-sm" @click="downloadCurrent(mv.url, `${projectHubDrama.title}-${mv.title}`)">
+                  <Download :size="12" /> 下载
+                </button>
+                <button class="btn btn-sm" @click="sendMergedToGallery(projectHubDrama, mv)"><Layers :size="12" /> 存素材库</button>
+                <button class="icon-btn" title="删除记录" @click="deleteMergedVideo(projectHubDrama, mv)"><Trash2 :size="13" /></button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 全部剧集（按集数升序） -->
+      <section class="hub-section">
+        <div class="hub-sec-head">
+          <h2>全部剧集（按集排序） <span class="pill">{{ hubSortedEpisodes.length }}</span></h2>
+        </div>
+        <div class="hub-ep-grid">
+          <article
+            v-for="ep in hubSortedEpisodes"
+            :key="ep.id"
+            class="hub-ep-card"
+            :class="{ selected: hubSelectedIds.includes(ep.id), unexported: !ep.exportedUrl }"
+          >
+            <div class="hub-ep-media" @click="ep.exportedUrl ? previewEpisodeVideo(projectHubDrama, ep) : openEpisode(projectHubDrama, ep)">
+              <video v-if="ep.exportedUrl" :src="ep.exportedUrl" muted playsinline preload="metadata"></video>
+              <div v-else class="hub-ep-empty">
+                <Film :size="24" />
+                <span>尚未导出成片</span>
+              </div>
+              <label v-if="ep.exportedUrl" class="hub-ep-check" @click.stop>
+                <input
+                  type="checkbox"
+                  :checked="hubSelectedIds.includes(ep.id)"
+                  @change="toggleHubEpisode(ep)"
+                />
+                <span>参与合并</span>
+              </label>
+              <span v-if="ep.exportedUrl" class="hub-ep-play"><Play :size="18" fill="currentColor" /></span>
+              <span v-if="ep.exportedUrl && ep.exportedDuration" class="hub-ep-dur">{{ Math.round(ep.exportedDuration) }}s</span>
+            </div>
+            <div class="hub-ep-body">
+              <div class="hub-ep-top">
+                <strong>{{ ep.title }}</strong>
+                <span class="pill" :class="ep.exportedUrl ? 'pill-green' : ''">{{ ep.exportedUrl ? '已导出' : '未导出' }}</span>
+              </div>
+              <div class="hub-ep-sub">{{ ep.shots?.length || 0 }} 分镜 · {{ ep.rewrittenScript ? '已改写' : '草稿' }}</div>
+              <div class="hub-ep-actions">
+                <button v-if="ep.exportedUrl" class="btn btn-sm" @click="previewEpisodeVideo(projectHubDrama, ep)"><Play :size="12" /> 播放</button>
+                <button v-if="ep.exportedUrl" class="btn btn-sm" @click="downloadCurrent(ep.exportedUrl, `${projectHubDrama.title}-${ep.title}`)"><Download :size="12" /> 下载</button>
+                <button class="btn btn-sm" style="margin-left: auto" @click="openEpisode(projectHubDrama, ep)"><Edit3 :size="12" /> 编辑</button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+
     <!-- ==================== 视图 A：短剧项目列表 ==================== -->
-    <div v-if="!activeEpisode" class="drama-projects">
+    <div v-else-if="!activeEpisode" class="drama-projects">
       <div class="dp-head">
         <div>
           <h1 class="dp-title">短剧工坊</h1>
@@ -1022,13 +1295,26 @@ function sendExportToCanvas() {
                 <span class="pill">单镜 ≤{{ d.maxShotSeconds || 10 }}s</span>
               </div>
             </div>
-            <button class="icon-btn" title="删除项目" @click="removeDrama(d)"><Trash2 :size="14" /></button>
+            <div class="dp-card-actions">
+              <button class="btn btn-sm" title="按集查看本项目全部视频并用 FFmpeg 选集合并" @click="openProjectHub(d)">
+                <Film :size="13" /> 全集/合并 ({{ exportedCountOf(d) }}/{{ d.episodes?.length || 0 }})
+              </button>
+              <button class="icon-btn" title="删除项目" @click="removeDrama(d)"><Trash2 :size="14" /></button>
+            </div>
           </div>
           <div class="dp-ep-list">
-            <button v-for="ep in d.episodes" :key="ep.id" class="dp-ep-btn" @click="openEpisode(d, ep)">
-              <span class="ep-tag">{{ ep.title }}</span>
-              <span class="ep-info">{{ ep.shots?.length || 0 }} 分镜 · {{ ep.exportedUrl ? '已导出' : ep.rewrittenScript ? '已改写' : '草稿' }}</span>
-            </button>
+            <div v-for="ep in sortedEpisodes(d)" :key="ep.id" class="dp-ep-row">
+              <button class="dp-ep-btn" @click="openEpisode(d, ep)">
+                <span class="ep-tag">{{ ep.title }}</span>
+                <span class="ep-info">
+                  {{ ep.shots?.length || 0 }} 分镜 ·
+                  <em :class="{ exported: !!ep.exportedUrl }">{{ ep.exportedUrl ? '已导出' : ep.rewrittenScript ? '已改写' : '草稿' }}</em>
+                </span>
+              </button>
+              <button v-if="ep.exportedUrl" class="dp-ep-play" title="全屏播放本集成片" @click.stop="previewEpisodeVideo(d, ep)">
+                <Play :size="12" fill="currentColor" />
+              </button>
+            </div>
             <button class="dp-ep-add" @click="addEpisode(d)"><Plus :size="13" /> 新增分集</button>
           </div>
         </article>
@@ -1041,6 +1327,7 @@ function sendExportToCanvas() {
       <header class="ep-topbar">
         <div class="ep-top-left">
           <button class="ep-back" @click="backToProjects"><ArrowLeft :size="14" /> 返回项目</button>
+          <button class="ep-back" @click="openProjectHub(activeDrama)"><Film :size="14" /> 全集/合并</button>
           <div class="ep-title-block">
             <div class="ep-title-row">
               <strong>{{ activeDrama.title }}</strong>
@@ -1647,16 +1934,85 @@ function sendExportToCanvas() {
 .dp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
 .dp-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
 .dp-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.dp-card-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .dp-card-top h3 { margin: 0 0 6px; font-size: 15px; }
 .dp-meta { display: flex; flex-wrap: wrap; gap: 6px; }
 .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel-soft); color: var(--ink-2); }
+.pill-green { background: rgba(24, 160, 88, .12); color: #19824a; font-weight: 600; }
 .dp-ep-list { display: flex; flex-direction: column; gap: 6px; }
-.dp-ep-btn { display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; text-align: left; transition: .15s; }
+.dp-ep-row { display: flex; align-items: center; gap: 6px; }
+.dp-ep-btn { flex: 1; min-width: 0; display: flex; justify-content: space-between; align-items: center; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); cursor: pointer; text-align: left; transition: .15s; }
 .dp-ep-btn:hover { border-color: var(--accent-border); background: var(--panel-soft); }
+.dp-ep-play { width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--line); background: var(--bg); color: #19824a; display: grid; place-items: center; cursor: pointer; flex-shrink: 0; transition: .15s; }
+.dp-ep-play:hover { background: rgba(24, 160, 88, .12); border-color: rgba(24, 160, 88, .4); }
 .ep-tag { font-size: 13px; font-weight: 600; color: var(--ink); }
 .ep-info { font-size: 11.5px; color: var(--muted); }
+.ep-info em { font-style: normal; }
+.ep-info em.exported { color: #19824a; font-weight: 600; }
 .dp-ep-add { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); background: transparent; border: none; cursor: pointer; padding: 4px 6px; }
 .dp-ep-add:hover { color: var(--ink); }
+
+/* 项目全集中心 & FFmpeg 选集合并 */
+.hub-view { max-width: 1280px; }
+.hub-merge-bar {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin-bottom: 20px;
+}
+.hub-merge-left { flex: 1; min-width: 240px; }
+.hub-merge-title { display: flex; align-items: center; gap: 7px; font-size: 14px; margin-bottom: 8px; }
+.hub-merge-hint { margin: 0; font-size: 12px; color: var(--muted); }
+.hub-order-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.hub-order-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
+  padding: 3px 8px 3px 5px; border-radius: 999px;
+  background: rgba(24, 160, 88, .1); border: 1px solid rgba(24, 160, 88, .3); color: #146c3d;
+}
+.hub-order-chip em {
+  font-style: normal; width: 17px; height: 17px; border-radius: 50%;
+  background: #18a058; color: #fff; font-size: 10px; display: grid; place-items: center;
+}
+.hub-order-chip button { border: 0; background: transparent; color: inherit; cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px; opacity: .7; }
+.hub-order-chip button:hover { opacity: 1; }
+.hub-merge-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+.hub-section { margin-bottom: 24px; }
+.hub-sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.hub-sec-head h2 { margin: 0; font-size: 15.5px; font-weight: 800; display: flex; align-items: center; gap: 8px; }
+
+.hub-merged-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.hub-merged-card { background: var(--panel); border: 1px solid rgba(24, 160, 88, .32); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+.hub-merged-video { width: 100%; max-height: 260px; background: #111; object-fit: contain; }
+.hub-merged-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 7px; }
+.hub-merged-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; }
+.hub-merged-eps { font-size: 11.5px; color: var(--muted); line-height: 1.5; }
+.hub-merged-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+
+.hub-ep-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 13px; }
+.hub-ep-card { background: var(--panel); border: 1px solid var(--line); border-radius: 13px; overflow: hidden; display: flex; flex-direction: column; transition: .15s; }
+.hub-ep-card.selected { border-color: #18a058; box-shadow: 0 0 0 2px rgba(24, 160, 88, .15); }
+.hub-ep-card.unexported { opacity: .78; }
+.hub-ep-media { position: relative; aspect-ratio: 16 / 10; background: #161513; overflow: hidden; cursor: pointer; display: grid; place-items: center; }
+.hub-ep-media video { width: 100%; height: 100%; object-fit: cover; }
+.hub-ep-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; color: rgba(255,255,255,.5); font-size: 12px; }
+.hub-ep-check {
+  position: absolute; left: 8px; top: 8px; z-index: 2;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(15, 14, 12, .72); color: #fff; font-size: 11px; backdrop-filter: blur(6px); cursor: pointer;
+}
+.hub-ep-check input { accent-color: #18a058; margin: 0; }
+.hub-ep-play {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 40px; height: 40px; border-radius: 50%;
+  background: rgba(255,255,255,.88); color: #161513; display: grid; place-items: center; padding-left: 2px;
+  opacity: .85; transition: .15s;
+}
+.hub-ep-media:hover .hub-ep-play { opacity: 1; transform: translate(-50%, -50%) scale(1.06); }
+.hub-ep-dur { position: absolute; right: 8px; bottom: 8px; padding: 2px 7px; border-radius: 6px; background: rgba(0,0,0,.68); color: #fff; font-size: 11px; font-variant-numeric: tabular-nums; }
+.hub-ep-body { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+.hub-ep-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 13.5px; }
+.hub-ep-sub { font-size: 11.5px; color: var(--muted); }
+.hub-ep-actions { display: flex; align-items: center; gap: 5px; margin-top: auto; padding-top: 4px; }
 
 /* 单集 5 步工作台 */
 .ep-shell { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
