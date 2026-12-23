@@ -5,6 +5,7 @@
  * - 按场次剧本内容按需筛选相关资产，大幅降低拆镜/扩写输入 Token
  */
 import crypto from 'node:crypto'
+import { resolveReferenceAsset, sceneStem } from './referenceBindings.mjs'
 
 const nowIso = () => new Date().toISOString()
 const makeId = (prefix) => `${prefix}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
@@ -253,7 +254,7 @@ export function selectRelevantAssets(allAssets = [], chunkText = '') {
   if (allAssets.length <= 12 || !chunkText) return allAssets
   const text = String(chunkText)
   const matched = allAssets.filter((a) => {
-    if (a.name && text.includes(a.name)) return true
+    if (a.name && (text.includes(a.name)||((a.type==='scene'||a.kind==='location')&&sceneStem(a.name)!==a.name&&text.includes(sceneStem(a.name))))) return true
     if (Array.isArray(a.aliases) && a.aliases.some((al) => al && text.includes(al))) return true
     return false
   })
@@ -280,12 +281,9 @@ export function resolveEntityIdsForShot(storyAssets = [], shot = {}, previousLoo
       if (vHit) return { asset: a, forcedVariant: vHit }
       if ((a.aliases || []).some((al) => String(al).toLowerCase() === lower)) return { asset: a, forcedVariant: null }
     }
-    // 2. 包含匹配（如 "夜晚客栈大厅" 命中 "客栈大厅"）
-    for (const a of pool) {
-      if (a.name && (q.includes(a.name) || a.name.includes(q))) return { asset: a, forcedVariant: null }
-      if ((a.aliases || []).some((al) => al && q.includes(al))) return { asset: a, forcedVariant: null }
-    }
-    return null
+    // Only unique, qualified name matching; do not pick the first location variant.
+    const resolved=resolveReferenceAsset(q,pool,shot)
+    return resolved?{asset:resolved,forcedVariant:null}:null
   }
 
   function pickVariantCode(hit) {

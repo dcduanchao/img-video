@@ -1,3 +1,4 @@
+import { resolveReferenceSlots, resolveReferenceAsset, bindShotReferences } from '../../server/referenceBindings.mjs'
 import { validateAssetExtraction } from '../../server/assetExtraction.mjs'
 import { resolveShotLook, variantImage, hasImage, wardrobePromptLocks } from './wardrobe.js'
 /** 短剧流水线执行引擎：由本地 SKILL.md 驱动改写、提取、拆镜与提示词编译。 */
@@ -240,14 +241,14 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」')
   const assetList = assets.length
-    ? assets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')
+    ? assets.map((a) => `- [${a.type}] ${a.name}（资产ID:${a.id||a.storyCode||a.name}）：${assetDescription(a)}`).join('\n')
     : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
 
   const system = [
     skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
     `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长上限：${maxShotSeconds} 秒（超过必须拆成连续镜头）`,
     stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
-    `\n# 已建档资产（请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
+    `\n# 已建档资产（referenceImages 按 Picture 顺序填写真实资产ID，禁止自造名称；videoPrompt 使用 @标准名）\n${assetList}`,
   ].filter(Boolean).join('\n')
 
   const chunks = splitStoryboardScript(clean)
@@ -277,6 +278,7 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
         try { parsed = JSON.parse(json) } catch { throw new Error('当前块返回的 JSON 不完整或格式错误') }
         const normalized = normalizeStoryboard(parsed, maxShotSeconds)
         if (!normalized.length || normalized.some(s => !s.videoPrompt && !s.description)) throw new Error('当前块未返回有效分镜')
+        for(const s of normalized)bindShotReferences(s,assets)
         return normalized
       } catch (err) {
         error = err
@@ -428,8 +430,8 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
   const seen = new Set()
   const requestedCodes = [shot.locationVariantId,...(shot.characterVariantIds||[]),...(shot.propIds||[])].filter(Boolean).map(String)
   const codeMatch = a=>a.storyCode&&requestedCodes.some(code=>code===a.storyCode||code.startsWith(a.storyCode+'_V'))
-  const addAsset = (a,required=false) => {
-    if (!a || seen.has(a.id)) return
+  const addAsset = (a,required=false,slot=0,label='') => {
+    if (!a || (!slot&&seen.has(a.id))) return
     const resolved=resolveShotLook(a,shot), image=variantImage(resolved.look)
     if (!hasImage(image)) {
       // Assigned wardrobe must not fall back to base identity or an unrelated look.
@@ -438,25 +440,23 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
     }
     seen.add(a.id)
     const selected={...a,...resolved.look,id:a.id,name:a.name,type:a.type,storyCode:a.storyCode}
-    linkedAssets.push({...selected,assetId:image.assetId,src:image.src})
+    linkedAssets.push({...selected,assetId:image.assetId,src:image.src,referenceSlot:slot||linkedAssets.length+1,referenceLabel:label})
   }
-  for (const label of frameOnly ? [] : shot.referenceImages || []) {
-    const name = label.trim().replace(/^@/, '')
-    const asset = assets.find(a => a.name === name || a.aliases?.includes(name))
-      || assets.find(a => a.name === name.replace(/(?:设定表|空镜图|定妆图|参考图)$/, ''))
-    if (!asset) missing.push(name)
-    else addAsset(asset,true)
+  const slots=frameOnly?[]:resolveReferenceSlots(shot,assets)
+  for(const [i,slot] of slots.entries()){
+    if(!slot.asset)missing.push(slot.label)
+    else addAsset(slot.asset,true,i+1,slot.label)
   }
-  // 显式指定时不追加同场景其他资产，未指定时沿用自动匹配。
-  for (const a of shot.referenceImages?.length ? [] : assets) {
-    if (
-      shot.sceneName === a.name
-      || (shot.characters || []).some(n=>n===a.name||a.aliases?.includes(n)||n===a.storyCode)
-      || (shot.props || []).includes(a.name)
-      || (shot.videoPrompt || '').includes(`@${a.name}`)
-      || codeMatch(a)
-    ) {
-      addAsset(a)
+  // Automatic fallback is only used in the absence of explicit slots.
+  if(!slots.length&&!frameOnly){
+    const scene=resolveReferenceAsset(shot.sceneName,assets.filter(a=>a.type==='scene'),shot)
+    for(const a of assets){
+      if((a.type==='scene'?scene===a||(!shot.sceneName&&codeMatch(a)):codeMatch(a))
+        ||(shot.characters||[]).some(n=>n===a.name||a.aliases?.includes(n)||n===a.storyCode)
+        ||(shot.props||[]).includes(a.name)
+        ||(shot.videoPrompt||'').includes('@'+a.name)){
+        addAsset(a)
+      }
     }
   }
 
@@ -470,7 +470,7 @@ export function prepareShotVideoPayload({ shot, assets = [], stylePrompt = '', v
     // 同名开头的角色优先替换较长的名称，编号仍沿用原顺序。
     const ordered = linkedAssets.map((a, i) => ({ a, i })).sort((x, y) => y.a.name.length - x.a.name.length)
     ordered.forEach(({ a, i }) => {
-      const tag = isGrok ? `<IMAGE_${i + 1}>` : `<Picture ${i + 1}>`
+      const tag = isGrok ? `<IMAGE_${a.referenceSlot}>` : `<Picture ${a.referenceSlot}>`
       const re = new RegExp(`@${a.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'g')
       if (re.test(prompt)) prompt = prompt.replace(re, `${a.name}(${tag})`)
     })

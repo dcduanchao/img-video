@@ -105,6 +105,10 @@ export function combineShots(shots, id) {
   })
   if (duration > 15) throw new Error('合并总时长不可超过 15 秒，请先调整单镜时长')
   const unique = key => [...new Set(shots.flatMap(s => s[key] || []))]
+  const referenceOrder=s=>s.referenceBindings?.length?s.referenceBindings.map(v=>v.dramaAssetId||v.label):(s.referenceImages||[])
+  if(shots.some(s=>/<Picture\s+\d+>|<IMAGE_\d+>/i.test(s.videoPrompt||''))&&shots.some(s=>JSON.stringify(referenceOrder(s))!==JSON.stringify(referenceOrder(shots[0])))){
+    throw Error('镜头参考图编号顺序不同，请先统一参考图再合并')
+  }
   const refs = unique('referenceImages')
   if (refs.length && shots.some(s => !s.referenceImages?.length)) {
     throw new Error('请统一使用自动绑定或显式参考图，再合并镜头')
@@ -115,6 +119,7 @@ export function combineShots(shots, id) {
   return { ...shots[0], id, looks, parts: shots, duration, clipDuration: duration, title: `Clip ${shots[0].clipId} · ${shots.length} 镜`,
     videoPrompt: prompt, description: prompt, characters: unique('characters'), characterVariantIds:[...automaticLooks.values()], characterLooks:Object.assign({},...shots.map(s=>s.characterLooks||{})), props: unique('props'),
     dialogue: shots.map(s => s.dialogue).filter(Boolean).join('\n'), referenceImages: refs,
+    referenceBindings:refs.map(label=>shots.flatMap(s=>s.referenceBindings||[]).find(v=>v.label===label)||{label,dramaAssetId:''}),
     targetFrame: shots.at(-1).targetFrame, endPrompt: shots.at(-1).endPrompt,
     pictureIds: null, status: 'idle', error: '' }
 }

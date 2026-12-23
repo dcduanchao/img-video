@@ -1,5 +1,6 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
+import { resolveReferenceSlots, bindShotReferences, setReferenceSlot } from '../../server/referenceBindings.mjs'
 import { needsSequentialVideo, executeVideoQueue } from '../lib/dramaVideoQueue.js'
 import { textTaskState, finishTextTask } from '../lib/dramaTextTasks.js'
 import { projectAssetScripts, mergeExtractedAssets, replaceExtractedAssets } from '../../server/assetExtraction.mjs'
@@ -760,7 +761,7 @@ function normalizeNewShot(raw, idx) {
   return {
     id: uid('shot'),
     clipId: raw.clipId, clipDuration: raw.clipDuration, startAt: raw.startAt,
-    referenceImages: raw.referenceImages || [], transition: raw.transition || '',
+    referenceImages: raw.referenceImages || [], referenceBindings: raw.referenceBindings || [], transition: raw.transition || '',
     title: raw.title || `镜头 ${idx + 1}`,
     sceneName: raw.sceneName || '',
     characters: Array.isArray(raw.characters) ? raw.characters : [],
@@ -1025,6 +1026,7 @@ async function optimizeShotPrompt(shot, idx) {
   shotBusyMap.value = { ...shotBusyMap.value, [`opt_${shot.id}`]: true }
   try {
     const prev = idx > 0 ? ep.shots[idx - 1] : null
+    bindShotReferences(shot,drama.assets||[])
     const pictures = prepareShotVideoPayload({ shot, assets: drama.assets, forVideo: true }).linkedAssets
     const prompt = await runDramaOptimizeVideoPrompt({
       channel,
@@ -1038,6 +1040,7 @@ async function optimizeShotPrompt(shot, idx) {
     shot.pictureIds = pictures.map(a => a.id)
     if (!shot.referenceImages?.length && pictures.length && /<Picture\s+\d+>/i.test(prompt)) {
       shot.referenceImages = pictures.map(a => a.name)
+      shot.referenceBindings=pictures.map(a=>({label:a.name,dramaAssetId:String(a.id)}))
     }
     shot.videoPrompt = prompt
     persistDramas()
@@ -1060,6 +1063,7 @@ async function generateShotKeyframe(shot, idx, batch=null, parentProgress=null) 
 
   shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
   try {
+    bindShotReferences(shot,drama.assets||[])
     const payload = prepareShotVideoPayload({ shot, assets: drama.assets || [] })
     const { references } = payload
     if (payload.missing.length) throw new Error(`缺少指定参考图：${payload.missing.join('、')}`)
@@ -1117,6 +1121,7 @@ async function generateShotVideo(shot, idx, batch=null) {
   shotBusyMap.value = { ...shotBusyMap.value, [`vid_${shot.id}`]: true }
 
   try {
+    bindShotReferences(shot,drama.assets||[])
     const prevShot = idx > 0 ? ep.shots[idx - 1] : null
     if(shot.driveMode==='prev_frame'&&(!prevShot?.videoUrl||working(prevShot)||prevShot.pendingJob))throw Error('请等待上一镜视频生成及尾帧准备完成')
     if(shot.driveMode==='keyframe'&&shot.wardrobeFrameStale)throw Error('该镜头服装已修改，请重新生成首帧')
@@ -1287,6 +1292,33 @@ function useNextFrame(s, i) {
 
 function stopBatchVideos() { if(videoBatch.value)videoBatch.value.stopRequested=true }
 
+const editingReference=ref(null)
+function referenceSlots(shot){return resolveReferenceSlots(shot,activeDrama.value?.assets||[])}
+function editReferenceLabels(shot,value){
+  if(batchVideoRunning.value||batchKeyframeRunning.value||working(shot)||shot.pendingJob)return
+  shot.referenceImages=value.split(/[,，]/).map(x=>x.trim()).filter(Boolean)
+  shot.referenceBindings=[]
+  bindShotReferences(shot,activeDrama.value?.assets||[])
+  persistDramas(true)
+}
+function chooseReferenceSlot(shot,index,id){
+  if(batchVideoRunning.value||batchKeyframeRunning.value||working(shot)||shot.pendingJob)return
+  if(setReferenceSlot(shot,activeDrama.value?.assets||[],index,id)){editingReference.value=null;persistDramas(true)}
+}
+async function repairEpisodeReferences(){
+  const ep=activeEpisode.value,drama=activeDrama.value
+  if(!ep||!drama||batchVideoRunning.value||batchKeyframeRunning.value)return
+  let changed=0,unresolved=0
+  for(const shot of ep.shots){
+    if(working(shot)||shot.pendingJob)continue
+    const before=JSON.stringify(shot.referenceBindings||[])
+    const slots=bindShotReferences(shot,drama.assets||[])
+    if(before!==JSON.stringify(shot.referenceBindings||[]))changed++
+    unresolved+=slots.filter(s=>!s.asset).length
+  }
+  if(!await persistDramas(true,drama))return
+  toast(`已绑定 ${changed} 镜；${unresolved?unresolved+' 个引用需手动选择':'名称匹配已完成'}`,'success',3500)
+}
 /** 计算某分镜提交生成时会实际带入的全部图片（用于卡片缩略图预览与点击放大） */
 function getShotInputPreviews(shot, idx) {
   const ep = activeEpisode.value
@@ -1319,10 +1351,10 @@ function getShotInputPreviews(shot, idx) {
     const url = srcOf(a)
     if (!url) return
     list.push({
-      key: `asset_${a.id}`,
+      key: `asset_${a.id}_${a.referenceSlot||i+1}`,
       src: url,
-      badge: `图${i + 1} ${a.name}`,
-      title: `${a.name}（<Picture ${i + 1}>）`,
+      badge: `图${a.referenceSlot||i+1} ${a.name}`,
+      title: `${a.name}（<Picture ${a.referenceSlot||i+1}>）`,
       tone: 'asset',
     })
   })
@@ -2006,6 +2038,7 @@ function sendExportToCanvas() {
                   <Play :size="13" /> {{ sequentialVideo ? '顺序生视频' : '批量并发生视频' }}
                 </button>
                 <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> {{ videoBatch?.serial ? '停止顺序生成' : '停止批量' }}</button>
+                <button class="btn btn-sm" :disabled="batchVideoRunning || batchKeyframeRunning || breaking || !activeEpisode.shots.length" @click="repairEpisodeReferences"><Link2 :size="13" /> 绑定本集参考图</button>
                 <button class="btn btn-sm" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
               </div>
             </div>
@@ -2063,9 +2096,18 @@ function sendExportToCanvas() {
                     <small v-if="s.lastWorkflow">最近选择 · {{ s.lastWorkflow }}</small>
                   </div>
                   <label v-if="s.driveMode !== 'reference'"><input type="checkbox" v-model="s.frameOnly" :disabled="batchVideoRunning || working(s)" /> 视频只传首尾帧（FL2VA），资产图仅用于生成首帧</label>
-                  <label class="sc-field">指定参考图（按顺序，逗号分隔）
-                    <input class="input sm" :value="(s.referenceImages || []).join('，')" @change="s.referenceImages = $event.target.value.split(/[,，]/).map(x => x.trim()).filter(Boolean)" />
-                  </label>
+                  <div class="sc-field">指定参考图（按 Picture 顺序，资产 ID 绑定）
+                    <input class="input sm" :disabled="batchVideoRunning || batchKeyframeRunning || working(s) || !!s.pendingJob" :value="(s.referenceImages || []).join('，')" @change="editReferenceLabels(s,$event.target.value)" />
+                    <div v-for="(slot,i) in referenceSlots(s)" :key="i" class="prod-row">
+                      <small>图{{ i+1 }}</small>
+                      <span v-if="slot.asset">{{ slot.asset.name }}</span><small v-else class="sc-err">未匹配：{{ slot.label }}</small>
+                      <select v-if="editingReference?.shotId===s.id && editingReference?.index===i" class="input sm" :value="slot.asset ? String(slot.asset.id) : ''" :disabled="batchVideoRunning || batchKeyframeRunning || working(s) || !!s.pendingJob" @change="chooseReferenceSlot(s,i,$event.target.value)">
+                        <option value="" disabled>请选择真实资产</option>
+                        <option v-for="a in activeDrama.assets" :key="a.id" :value="String(a.id)">{{ a.name }}{{ hasImage(a)?'':'（待生图）' }}</option>
+                      </select>
+                      <button class="btn btn-xs" :disabled="batchVideoRunning || batchKeyframeRunning || working(s) || !!s.pendingJob" @click="editingReference=editingReference?.shotId===s.id&&editingReference?.index===i?null:{shotId:s.id,index:i}">{{ slot.asset?'更换':'选择资产' }}</button>
+                    </div>
+                  </div>
                   <div class="sc-body">
                     <div class="sc-left">
                       <div class="sc-field">

@@ -7,7 +7,7 @@ import { createDatabase } from '../server/db.mjs'
 import { createTaskRunner } from '../server/taskRunner.mjs'
 import { createSplitStoryboardHandler, normalizeStoryboardPayload } from '../server/storyboard.mjs'
 import { allocateEpisodeSources, createAnalyzeNovelHandler, createExpandSceneHandler } from '../server/novel.mjs'
-import { syncAssetsToStoryTables, recordSceneMemory } from '../server/storyMemory.mjs'
+import { syncAssetsToStoryTables, recordSceneMemory, syncDramaAssetReferences } from '../server/storyMemory.mjs'
 import { computeTokenBudget, estimateTokens, trimToTokenBudget, assembleSceneContext } from '../server/context.mjs'
 import { diffDrama, applyDramaPatch } from '../server/dramaPatch.mjs'
 import { serverChatCompletion, getTextConcurrencyLimit } from '../server/llm.mjs'
@@ -184,4 +184,26 @@ test('24 块拆镜真正按模型并发 8 路执行，乱序完成仍按剧本�
   t.diagnostic('模拟接口 24 块：3 路 '+three.elapsed+'ms，8 路 '+eight.elapsed+'ms（不代表真实模型）')
   const clamped=await run(30)
   assert.equal(clamped.peak,8)
+})
+
+
+test('后台拆镜让模型引用真实资产 ID，规范化场景与有序引用一起落库',async t=>{
+  const {db}=setup(t)
+  const drama={id:'ref-project',assets:[
+    {id:'hero',type:'character',name:'沈昭宁',assetId:'hero-image'},
+    {id:'night',type:'scene',name:'王府庭院·雪夜',assetId:'night-image'},
+    {id:'day',type:'scene',name:'王府庭院·晴日老梅',assetId:'day-image'}],
+    episodes:[{id:'ep',shots:[]}]}
+  syncDramaAssetReferences(db,drama);db.upsertCollectionItem('dramas',drama)
+  t.mock.method(globalThis,'fetch',async(_,opts)=>{
+    const system=JSON.parse(opts.body).messages[0].content
+    assert.match(system,/资产ID:night/)
+    return reply({clips:[{clipId:1,referenceImages:['hero','night'],shots:[{sceneName:'王府庭院夜景图',characters:['沈昭宁'],duration:5,videoPrompt:'<Picture 1><Picture 2> 沈昭宁走入庭院'}]}]})
+  })
+  const result=await createSplitStoryboardHandler({dbStore:db,skillsDir:path.resolve('skills')})({payload:{channelId:'mock',model:'mock',dramaId:drama.id,episodeId:'ep',projectId:drama.id,assets:drama.assets,scriptText:'第一场：王府庭院夜景\n沈昭宁走入。'}},ctx)
+  const shot=result.shots[0]
+  assert.deepEqual(shot.referenceBindings.map(v=>v.dramaAssetId),['hero','night'])
+  assert.deepEqual(shot.referenceImages,['沈昭宁','王府庭院·雪夜'])
+  assert.equal(shot.locationVariantId,drama.assets[1].storyCode)
+  assert.deepEqual(db.getDramaItem(drama.id).episodes[0].shots[0].referenceBindings,shot.referenceBindings)
 })

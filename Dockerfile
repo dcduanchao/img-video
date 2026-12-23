@@ -10,6 +10,7 @@ COPY public ./public
 COPY src ./src
 COPY server/dramaPatch.mjs ./server/dramaPatch.mjs
 COPY server/assetExtraction.mjs ./server/assetExtraction.mjs
+COPY server/referenceBindings.mjs ./server/referenceBindings.mjs
 RUN npm run build
 
 # Stage 2: 轻量生产运行镜像（仅依赖 Node 24 内置模块与 ffmpeg）

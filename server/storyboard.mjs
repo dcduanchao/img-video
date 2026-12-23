@@ -7,6 +7,7 @@
  * - 完成后写入 story_shots 规范表，并同步回写对应 dramas 剧集
  */
 import crypto from 'node:crypto'
+import { bindShotReferences } from './referenceBindings.mjs'
 import { computeTokenBudget, estimateTokens } from './context.mjs'
 import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget, getTextConcurrencyLimit } from './llm.mjs'
 import { assetDescription, selectRelevantAssets, resolveEntityIdsForShot } from './storyMemory.mjs'
@@ -224,7 +225,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     function buildSystemForChunk(chunkText) {
       const relevant = selectRelevantAssets(allAssets, chunkText)
       const assetList = relevant.length
-        ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}：${assetDescription(a)}${a.type==='character'?'；可用造型：基础造型、'+[...(a.looks||[]).map(v=>v.name),...(a.variants||[]).map(v=>v.label||v.name||v)].filter(Boolean).join('、'):''}`).join('\n')
+        ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}（资产ID:${a.id||a.storyCode||a.name}）：${assetDescription(a)}${a.type==='character'?'；可用造型：基础造型、'+[...(a.looks||[]).map(v=>v.name),...(a.variants||[]).map(v=>v.label||v.name||v)].filter(Boolean).join('、'):''}`).join('\n')
         : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
       return [
         skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
@@ -232,7 +233,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
         '输出精简合法 JSON（不缩进、不重复模板化画质词）；description 写本镜叙事动作，keyframePrompt 写开场静态构图，videoPrompt 保留可直接拍摄的动态动作、运镜、对白与参考名。不要在各字段机械复述同一段内容，不删减剧情、对白或镜头。',
         '\n# 角色服装连续性\n每镜输出 characterLooks 对象，仅在剧本明确换装或指定服装时用角色标准名为键、已建档造型名称为值；明确换回基础服装时值为“基础造型”。未换装时省略键，由程序沿时间线继承。禁止将一人的服装套给其他角色。',
-        `\n# 本块相关资产（共 ${relevant.length}/${allAssets.length} 项，请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
+        `\n# 本块相关资产（共 ${relevant.length}/${allAssets.length} 项，referenceImages 必须按 Picture 顺序填写上述真实资产ID，禁止自造设定图/夜景图名称；videoPrompt 使用 @标准名 引用）\n${assetList}`,
       ].filter(Boolean).join('\n')
     }
 
@@ -364,6 +365,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     }
     let priorCodes=[]
     for (const s of merged) {
+      bindShotReferences(s,allAssets)
       const ids = resolveEntityIdsForShot(storyAssets, s, previousLooks)
       s.locationVariantId = ids.locationVariantId
       s.characterVariantIds = ids.characterVariantIds
