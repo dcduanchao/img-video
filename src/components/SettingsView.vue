@@ -110,7 +110,7 @@ function openAdd() {
   channelModal.draft = {
     id: uid('ch'), name: '自定义 OpenAI', apiUrl: p.apiUrl, apiKey: '',
     protocol: p.protocol || 'auto', modelsText: (p.models || []).join('\n'), videoModelsText: (p.videoModels || []).join('\n'),
-    textModelsText: (p.textModels || []).join('\n'), refLimit: 0, maxConcurrent: 3, textContextWindow:32768, textMaxOutputTokens:16384, enabled: true, apiFormat: 'auto',
+    textModelsText: (p.textModels || []).join('\n'), refLimit: 0, maxConcurrent: 3, textContextWindow:32768, textMaxOutputTokens:16384, modelConcurrencyText:'', enabled: true, apiFormat: 'auto',
     imageExtraParams: [],
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
@@ -119,7 +119,7 @@ function openEdit(c) {
   channelModal.mode = 'edit'; channelModal.draft = {
     id: c.id, name: c.name, apiUrl: c.apiUrl || '', apiKey: c.apiKey || '', protocol: c.protocol || 'auto',
     modelsText: (c.models || []).join('\n'), videoModelsText: (c.videoModels || []).join('\n'),
-    textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, maxConcurrent: Number(c.maxConcurrent) || 3, textContextWindow:c.textContextWindow||32768, textMaxOutputTokens:c.textMaxOutputTokens||16384, modelLimits:c.modelLimits, enabled: c.enabled !== false,
+    textModelsText: (c.textModels || []).join('\n'), refLimit: c.refLimit || 0, maxConcurrent: Number(c.maxConcurrent) || 3, textContextWindow:c.textContextWindow||32768, textMaxOutputTokens:c.textMaxOutputTokens||16384, modelLimits:c.modelLimits, modelConcurrencyText:Object.entries(c.modelLimits||{}).filter(([,v])=>Number(v?.maxConcurrent)>0).map(([m,v])=>m+' | '+v.maxConcurrent).join('\n'), enabled: c.enabled !== false,
     imageExtraParams: normalizeExtraParamRows(c.imageExtraParams),
   }
   channelModal.showKey = false; channelModal.testResult = ''; channelModal.pullSummary = null; channelModal.open = true
@@ -135,11 +135,21 @@ function saveChannel() {
   const imageExtraParams = (Array.isArray(d.imageExtraParams) ? d.imageExtraParams : [])
     .map((r) => ({ id: r.id || uid('ep'), key: String(r.key || '').trim(), value: String(r.value ?? ''), enabled: r.enabled !== false }))
     .filter((r) => r.key)
+  const modelLimits=Object.fromEntries(Object.entries(d.modelLimits||{}).map(([name,limits])=>{
+    const {maxConcurrent,...rest}=limits||{};return [name,rest]
+  }))
+  for(const line of String(d.modelConcurrencyText||'').split(/\r?\n/).map(x=>x.trim()).filter(Boolean)){
+    const [name,count,...rest]=line.split(/[|｜]/).map(x=>x.trim())
+    if(rest.length||![...models,...videoModels,...textModels].includes(name)||!Number.isInteger(Number(count))||Number(count)<1||Number(count)>32){
+      toast('模型并发格式错误：请填写已配置模型名称 | 1~32','error');return
+    }
+    modelLimits[name]={...(modelLimits[name]||{}),maxConcurrent:Number(count)}
+  }
   const payload = {
     id: d.id, name: d.name.trim(), apiUrl: d.apiUrl.trim().replace(/\/+$/, ''), apiKey: d.apiKey.trim(), protocol: d.protocol,
     models, videoModels, textModels, refLimit: Number(d.refLimit) || 8, maxConcurrent: Math.max(1, Math.min(32, Math.floor(Number(d.maxConcurrent) || 3))), enabled: d.enabled !== false,
     imageExtraParams,
-    textContextWindow:Math.max(2048,Number(d.textContextWindow)||32768), textMaxOutputTokens:Math.max(512,Number(d.textMaxOutputTokens)||16384), modelLimits:d.modelLimits,
+    textContextWindow:Math.max(2048,Number(d.textContextWindow)||32768), textMaxOutputTokens:Math.max(512,Number(d.textMaxOutputTokens)||16384), modelLimits,
   }
   const idx = state.settings.channels.findIndex((c) => c.id === d.id)
   if (idx >= 0) state.settings.channels[idx] = payload
@@ -1268,7 +1278,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
           <div class="comfy-server-card">
             <div class="comfy-server-top">
               <div class="form-row" style="flex: 1; margin: 0">
-                <label>ComfyUI 服务地址 <span class="muted">· 每行一个，支持「别名 | 地址」（当前 {{ comfyPoolCount }} 台 · 总并发 {{ comfyPoolCount * (Number(comfyConfig.perHostConcurrent) || 1) }}）</span></label>
+                <label>ComfyUI 服务地址 <span class="muted">· 每行一个，支持「别名 | 地址」（当前 {{ comfyPoolCount }} 台 · 全部在线时最多并发 {{ comfyPoolCount * (Number(comfyConfig.perHostConcurrent) || 1) }}）</span></label>
                 <textarea
                   v-model="comfyUrlsDraft"
                   class="textarea mono"
@@ -1420,10 +1430,11 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
             <div class="form-row text-model-row"><label><MessageSquareText :size="13" /> 文本 / 提示词增强模型 <span class="muted">· 每行一个；与图像、视频模型分开指定，供提示词增强选择</span></label><textarea v-model="channelModal.draft.textModelsText" class="textarea mono" rows="4" placeholder="gpt-4o-mini&#10;qwen-plus&#10;deepseek-chat"></textarea></div>
             <div class="form-grid two">
               <div class="form-row"><label>参考图上限 <span class="muted">· 0 表示使用全局默认</span></label><input v-model.number="channelModal.draft.refLimit" type="number" min="0" max="20" class="input" /></div>
-              <div class="form-row"><label>最大并发数 <span class="muted">· 单渠道请求并发上限</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
+              <div class="form-row"><label>最大并发数 <span class="muted">· 同一渠道图片/视频共享总上限</span></label><input v-model.number="channelModal.draft.maxConcurrent" type="number" min="1" max="32" class="input" /></div>
               <div class="form-row"><label>文本模型上下文上限（tokens）</label><input v-model.number="channelModal.draft.textContextWindow" type="number" min="2048" class="input" /></div>
               <div class="form-row"><label>文本模型单次输出上限（tokens）</label><input v-model.number="channelModal.draft.textMaxOutputTokens" type="number" min="512" class="input" /></div>
             </div>
+            <div class="form-row"><label>按模型单独限制并发 <span class="muted">· 可选，每行 模型名称 | 并发数；未填写则沿用渠道上限</span></label><textarea v-model="channelModal.draft.modelConcurrencyText" class="textarea mono" rows="3" placeholder="gpt-image-2.6-flare | 4&#10;seedance | 2"></textarea></div>
             <div class="form-grid two">
               <div class="form-row"><label>渠道状态</label><label class="toggle-row"><input v-model="channelModal.draft.enabled" type="checkbox" /><span class="toggle-ui"></span><span>{{ channelModal.draft.enabled ? '启用，可在工作台选择' : '停用，隐藏在工作台之外' }}</span></label></div>
             </div>

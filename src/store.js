@@ -10,12 +10,12 @@ import {
   ALL_ENHANCE_SYSTEM_PRESETS, ENHANCE_SYSTEM_PRESETS, DEFAULT_ENHANCE_SYSTEM_PROMPT, DEFAULT_ENHANCE_SYSTEM_PRESET_ID, MAX_SYSTEM_PROMPT_LENGTH,
 } from './lib/promptPresets.js'
 import {
-  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, detectWorkflowKind,
+  COMFY_CHANNEL_ID, SAMPLE_QWEN_WORKFLOW, autoDetectMapping, detectWorkflowKind, parseWorkflowJson,
   requestComfyImages, requestComfyVideo, waitForComfyImages, waitForComfyVideo,
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
-import { acquireLane, acquireLiveComfyHost, parseComfyEndpoints, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
+import { acquireModelLane, modelConcurrencyLimit, acquireLiveComfyHost, parseComfyEndpoints, selectComfyPoolConfig, isComfyHostAlive, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -132,6 +132,7 @@ function sanitizeSettings(raw) {
     apiUrl: rawComfyEps[0]?.url || 'http://127.0.0.1:8188',
     apiUrls: rawComfyEps.map((e) => e.raw),
     perHostConcurrent: Math.max(1, Math.min(8, Math.floor(Number(rawComfy.perHostConcurrent) || 1))),
+    maxOnlineHosts: Math.max(0, Math.floor(Number(rawComfy.maxOnlineHosts) || 0)),
     workflows: Array.isArray(rawComfy.workflows)
       ? rawComfy.workflows
         .filter((w) => w && typeof w === 'object' && typeof w.jsonText === 'string')
@@ -1161,9 +1162,21 @@ export function updateGalleryTags(item, tags) {
   syncCollectionItemToServer('gallery', item)
 }
 
+export async function generationConcurrency(choice, selectedHosts = []) {
+  const channel = findChannel(choice?.channelId)
+  if (!channel) return 1
+  if (!isComfyChannelId(choice.channelId)) return modelConcurrencyLimit(channel,choice.model)
+  const config = state.settings.comfyui
+  const endpoints = parseComfyEndpoints(selectComfyPoolConfig(config,selectedHosts,channel.pinnedComfyUrl))
+  const online=(await Promise.all(endpoints.map(async e=>await isComfyHostAlive(e.url)))).filter(Boolean).length
+  if(!online)throw new Error('所选 ComfyUI 实例均离线，请先启动或重新选择实例')
+  // 保留已选实例的排队容量；真正的在线槽位由 acquireLiveComfyHost 动态检查。
+  return Math.max(1,Math.min(endpoints.length,Number(config.maxOnlineHosts)||endpoints.length)*(Number(config.perHostConcurrent)||1))
+}
+
 /* ------------------------------ 图像生成 ------------------------------ */
 
-export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null, extraParams = null, onProgress = null }) {
+export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', quality = 'auto', count = 1, detail = 'auto', channelId, model, refs = [], mode = 'text', source = 'studio', gallery = false, label = '', comfyOverrides = null, comfyHostUrls = [], extraParams = null, onProgress = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入画面描述')
   if (clean.length > 4000) throw new Error('提示词超过 4000 字符，请精简描述')
@@ -1179,13 +1192,13 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
   try {
     const payloadRefs = await Promise.all(refs.map(refToPayload))
     let results = []
-    let usedChannelName = channel.name
-    let execStart = Date.now()
+    const batchStart = Date.now()
     if (isComfyChannelId(channelId)) {
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
       if (!wf) throw new Error(`未找到已启用的 ComfyUI 工作流「${model}」`)
-      const poolCfg = channel.pinnedComfyUrl ? { ...comfy, apiUrl: channel.pinnedComfyUrl, apiUrls: [channel.pinnedComfyUrl] } : comfy
+      const poolCfg = selectComfyPoolConfig(comfy, comfyHostUrls, channel.pinnedComfyUrl)
+      const requiredNodeTypes = Object.values(parseWorkflowJson(wf.jsonText)).map(n=>n.class_type).filter(Boolean)
       const eps = parseComfyEndpoints(comfy)
       const labelOf = (u) => {
         const hit = eps.find((e) => e.url === u)
@@ -1193,20 +1206,20 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       }
       const hasBatchMap = Boolean(wf.mapping?.batchSizePath || String(wf.jsonText || '').includes('{{batch_size}}'))
       const runOneComfy = async (n) => {
-        onProgress?.('正在检测在线 ComfyUI 实例…')
+        onProgress?.('正在检测在线 ComfyUI 实例及所需节点…')
         const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
           onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
-        }, model)
+        }, model, requiredNodeTypes)
         try {
-          execStart = Date.now()
-          usedChannelName = labelOf(slot.url)
-          onProgress?.(`已分配 ${usedChannelName}，正在生图…`)
-          return await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides, onSubmitted }, payloadRefs)
+          const startedAt = Date.now(), usedChannelName = labelOf(slot.url)
+          onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedChannelName}…`)
+          const images = await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides, onSubmitted }, payloadRefs)
+          return images.map(r=>({...r, usedChannelName, elapsedMs:Math.max(1,Date.now()-startedAt)}))
         } finally {
           slot.release()
         }
       }
-      if (hasBatchMap || count === 1) {
+      if ((hasBatchMap && (channel.pinnedComfyUrl || parseComfyEndpoints(poolCfg).length===1 || Number(comfy.maxOnlineHosts)===1)) || count === 1) {
         results = await runOneComfy(count)
       } else {
         const parts = await Promise.all(Array.from({ length: count }, () => runOneComfy(1)))
@@ -1214,23 +1227,23 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       }
     } else {
       if (!apiKey && !/127\.0\.0\.1|localhost/.test(channel.apiUrl)) throw new Error(`请先在设置中填写渠道「${channel.name}」的 API Key`)
-      const maxConc = Math.max(1, Number(channel.maxConcurrent) || 3)
+      const maxConc = modelConcurrencyLimit(channel, model)
       const runOneCloud = async () => {
-        const release = await acquireLane(`img:${channel.id}`, maxConc, (pos) => {
+        const release = await acquireModelLane(channel, model, (pos) => {
           onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
         })
         try {
-          execStart = Date.now()
+          const startedAt = Date.now()
           onProgress?.('正在生图…')
           const arr = await requestImages(channel, model, clean, { ratio, quality, count: 1, detail, extraParams }, payloadRefs)
-          return arr[0]
+          return {...arr[0], usedChannelName:channel.name, elapsedMs:Math.max(1,Date.now()-startedAt)}
         } finally {
           release()
         }
       }
       results = await Promise.all(Array.from({ length: count }, () => runOneCloud()))
     }
-    const elapsedMs = Math.max(1, Date.now() - execStart)
+    const elapsedMs = Math.max(1, Date.now() - batchStart)
     const items = []
     for (const res of results) {
       let assetId = '', src = '', width = 0, height = 0
@@ -1252,8 +1265,8 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       const finalRatio = ratio && ratio !== 'auto' ? ratio : inferRatioFromWH(width, height)
       const item = pushHistory({
         id: uid('h'), kind: 'image', assetId, src, prompt: clean, enhancedPrompt: label || undefined, model,
-        channelName: usedChannelName, ratio: finalRatio, width, height, createdAt: nowIso(), mode,
-        status: 'done', refsCount: refs.length, elapsedMs,
+        channelName: res.usedChannelName || channel.name, ratio: finalRatio, width, height, createdAt: nowIso(), mode,
+        status: 'done', refsCount: refs.length, elapsedMs:res.elapsedMs || elapsedMs,
       })
       if (gallery) addHistoryToGallery(item)
       items.push(item)
@@ -1356,7 +1369,7 @@ export async function enhancePromptText(prompt, override = null) {
 
 /* ------------------------------ 视频生成 ------------------------------ */
 
-export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', channelId, model, seconds = 5, resolution = '720p', aspect = '16:9', firstFrame = null, lastFrame = null, references = [], source = 'studio', gallery = false, onProgress = null }) {
+export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', channelId, model, seconds = 5, resolution = '720p', aspect = '16:9', firstFrame = null, lastFrame = null, references = [], source = 'studio', gallery = false, comfyHostUrls = [], onProgress = null }) {
   const clean = String(prompt || '').trim()
   if (!clean) throw new Error('请输入视频描述')
   if (clean.length > 4000) throw new Error('视频描述超过 4000 字符，请精简')
@@ -1379,24 +1392,25 @@ export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', c
       const comfy = state.settings.comfyui
       const wf = comfy?.workflows?.find((w) => w.enabled !== false && (w.name === model || w.id === model))
       if (!wf) throw new Error(`未找到已启用的 ComfyUI 视频工作流「${model}」`)
-      const poolCfg = channel.pinnedComfyUrl ? { ...comfy, apiUrl: channel.pinnedComfyUrl, apiUrls: [channel.pinnedComfyUrl] } : comfy
+      const poolCfg = selectComfyPoolConfig(comfy, comfyHostUrls, channel.pinnedComfyUrl)
+      const requiredNodeTypes = Object.values(parseWorkflowJson(wf.jsonText)).map(n=>n.class_type).filter(Boolean)
       const eps = parseComfyEndpoints(comfy)
-      onProgress?.('正在检测在线 ComfyUI 实例…')
+      onProgress?.('正在检测在线 ComfyUI 实例及所需节点…')
       const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
         onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
-      }, model)
+      }, model, requiredNodeTypes)
       try {
         execStart = Date.now()
         const hit = eps.find((e) => e.url === slot.url)
         usedVidChannelName = hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : slot.url
-        onProgress?.(`已分配 ${usedVidChannelName}，等待渲染（可能需要数分钟）…`)
+        onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedVidChannelName}，等待渲染…`)
         res = await requestComfyVideo({ ...comfy, apiUrl: slot.url }, wf, clean, { seconds, resolution, aspect, onSubmitted }, refs)
       } finally {
         slot.release()
       }
     } else {
-      const maxConc = Math.max(1, Number(channel.maxConcurrent) || 3)
-      const release = await acquireLane(`vid:${channel.id}`, maxConc, (pos) => {
+      const maxConc = modelConcurrencyLimit(channel, model)
+      const release = await acquireModelLane(channel, model, (pos) => {
         onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
       })
       try {

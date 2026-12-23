@@ -5,13 +5,14 @@ import {
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
   ChevronUp, ChevronDown, Scissors, FolderOpen, Layers, AlertCircle, Link2, Shirt,
 } from 'lucide-vue-next'
+import { isComfyChannelId, runBounded } from '../lib/concurrency.js'
 import { useDramaProduction } from '../lib/useDramaProduction.js'
 import DramaControls from './DramaControls.vue'
 import ModelPicker from './ModelPicker.vue'
 import {
   state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
-  runImageGeneration, runVideoGeneration, registerAsset, pushGalleryItem,
+  runImageGeneration, runVideoGeneration, generationConcurrency, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
   persistDramas, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
 } from '../store.js'
@@ -296,8 +297,11 @@ const storyboardSkills = computed(() => state.localSkills.filter((s) => s.stage 
 const videoPromptSkills = computed(() => state.localSkills.filter((s) => s.stage === 'video_prompt'))
 
 const resolvedText = computed(() => resolveChoice(textGroups.value, activeEpisode.value?.textModel, state.settings.promptEnhance))
-const resolvedImage = computed(() => resolveChoice(imageGroups.value, activeEpisode.value?.imageModel, state.settings.defaultImage))
-const resolvedVideo = computed(() => resolveChoice(videoGroups.value, activeEpisode.value?.videoModel, state.settings.defaultVideo))
+const poolChoice = c => isComfyChannelId(c?.channelId) ? {...c,channelId:'__comfyui__'} : c
+const dramaImageGroups = computed(()=>imageGroups.value.filter(g=>g.id==='__comfyui__'||!isComfyChannelId(g.id)))
+const dramaVideoGroups = computed(()=>videoGroups.value.filter(g=>g.id==='__comfyui__'||!isComfyChannelId(g.id)))
+const resolvedImage = computed(() => resolveChoice(dramaImageGroups.value, poolChoice(activeEpisode.value?.imageModel), poolChoice(state.settings.defaultImage)))
+const resolvedVideo = computed(() => resolveChoice(dramaVideoGroups.value, poolChoice(activeEpisode.value?.videoModel), poolChoice(state.settings.defaultVideo)))
 
 const prod = useDramaProduction(activeDrama, activeEpisode, resolvedText, resolvedImage)
 const { hosts, jobs } = prod
@@ -608,6 +612,7 @@ async function generateAssetImage(asset) {
       ratio,
       count: 1,
       channelId: choice.channelId,
+      comfyHostUrls:choice.comfyHostUrls,
       model: choice.model,
       source: 'drama',
       label: `短剧资产 · ${asset.name}`,
@@ -640,12 +645,13 @@ async function batchGenerateAssets() {
   let ok = 0
   try {
     // 并发派发：实际同时请求数由 store.js 按各渠道 maxConcurrent 与多 ComfyUI 地址池自动限流
-    await Promise.all(targets.map(async (a) => {
+    await runBounded(targets,await generationConcurrency(resolvedImage.value,drama.imageHosts),async a=>{
+      if(activeDrama.value!==drama)return
       await generateAssetImage(a)
       if (a.assetId || a.src) ok++
-    }))
+    })
     toast(`批量并发生成完成：成功 ${ok}/${targets.length}`, 'success')
-  } finally {
+  } catch(err){toast(err.message||'批量生成失败','error')} finally {
     batchAssetRunning.value = false
   }
 }
@@ -1034,6 +1040,7 @@ async function generateShotKeyframe(shot, idx) {
       ratio: drama.aspect || '9:16',
       count: 1,
       channelId: choice.channelId,
+      comfyHostUrls:choice.comfyHostUrls,
       model: choice.model,
       refs: references,
       mode: references.length ? 'edit' : 'text',
@@ -1129,6 +1136,7 @@ async function generateShotVideo(shot, idx) {
       prompt: payload.prompt,
       mode,
       channelId: choice.channelId,
+      comfyHostUrls:choice.comfyHostUrls,
       model: choice.model,
       seconds: shot.duration || 5,
       resolution: '720p',
@@ -1174,12 +1182,13 @@ async function batchGenerateKeyframes() {
   batchKeyframeRunning.value = true
   let ok = 0
   try {
-    await Promise.all(targets.map(async ({ s, i }) => {
-      await generateShotKeyframe(s, i)
-      if (s.keyframeAssetId || s.keyframeSrc) ok++
-    }))
+    await runBounded(targets,await generationConcurrency(resolvedImage.value,activeDrama.value?.imageHosts),async ({s,i})=>{
+      if(activeEpisode.value!==ep)return
+      await generateShotKeyframe(s,i)
+      if(s.keyframeAssetId||s.keyframeSrc)ok++
+    })
     toast(`批量首帧图完成：成功 ${ok}/${targets.length}`, 'success')
-  } finally {
+  } catch(err){toast(err.message||'批量首帧失败','error')} finally {
     batchKeyframeRunning.value = false
   }
 }
@@ -1230,10 +1239,10 @@ async function batchGenerateVideos() {
     // 同一工作流连续入队，接戏链内部仍按镜头顺序执行。
     const family = ([{ s }]) => (s.frameOnly ? 'FL2VA' : (resolvedVideo.value?.model || 'Ref2VA'))
     chains.sort((a, b) => family(a).localeCompare(family(b)))
-    await Promise.all(chains.map(runChain))
+    await runBounded(chains,await generationConcurrency(resolvedVideo.value,activeDrama.value?.videoHosts),runChain)
     if (stopBatchFlag.value) toast('已停止批量生成', 'info')
     else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
-  } finally {
+  } catch(err){toast(err.message||'批量生视频失败','error')} finally {
     batchVideoRunning.value = false
   }
 }
@@ -1651,11 +1660,11 @@ function sendExportToCanvas() {
           </div>
           <div class="ep-model-slot">
             <span class="ms-label">图片</span>
-            <ModelPicker :groups="imageGroups" :model-value="resolvedImage" placeholder="选择图片模型" compact align="right" @update:model-value="setEpImageModel" />
+            <ModelPicker :groups="dramaImageGroups" :model-value="resolvedImage" placeholder="选择图片模型" compact align="right" @update:model-value="setEpImageModel" />
           </div>
           <div class="ep-model-slot">
             <span class="ms-label">视频</span>
-            <ModelPicker :groups="videoGroups" :model-value="resolvedVideo" placeholder="选择视频模型" compact align="right" @update:model-value="setEpVideoModel" />
+            <ModelPicker :groups="dramaVideoGroups" :model-value="resolvedVideo" placeholder="选择视频模型" compact align="right" @update:model-value="setEpVideoModel" />
           </div>
         </div>
       </header>
@@ -1825,7 +1834,7 @@ function sendExportToCanvas() {
 
             <div class="stage-scroll">
               <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
-                :text="resolvedText" :working="working" @resume="prod.resume" @forget="prod.forget"
+                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" :working="working" @resume="prod.resume" @forget="prod.forget"
                 @resume-all="resumeAll" @inspect-all="inspectAll" />
 
               <div v-if="!filteredAssets.length" class="inner-empty">
@@ -1935,7 +1944,7 @@ function sendExportToCanvas() {
 
             <div class="stage-scroll">
               <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
-                :text="resolvedText" :working="working" @resume="prod.resume" @forget="prod.forget"
+                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" :working="working" @resume="prod.resume" @forget="prod.forget"
                 @resume-all="resumeAll" @inspect-all="inspectAll" />
               <div v-if="!activeEpisode.shots.length" class="inner-empty">
                 <Video :size="28" />

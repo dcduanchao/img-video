@@ -13,7 +13,7 @@ const config = { enabled: true, apiUrls: ['http://gpu0:8188','http://gpu1:8189']
     2: { class_type: 'MieTelaFL2VAReferences', inputs: { first_frame: ['1',0] } } }],
 ].map(([name,kind,graph]) => ({ name, kind, jsonText: JSON.stringify(graph) })) }
 const project = { autoRoute: true, imageHost: config.apiUrls[1], videoHost: config.apiUrls[0] }
-test('顶栏非 ComfyUI 模型绝不进入自动选流，显式 GPU 优先', () => {
+test('顶栏非 ComfyUI 模型绝不进入自动选流，ComfyUI 使用独立实例多选池', () => {
   const external = { channelId:'cloud-api', model:'gpt-image-2.6-flare' }
   const externalVideo = { channelId:'video-api', model:'seedance' }
   // 即使开启自动选流且本地 ComfyUI 关闭，也不应访问或校验 ComfyUI。
@@ -22,8 +22,8 @@ test('顶栏非 ComfyUI 模型绝不进入自动选流，显式 GPU 优先', () 
   assert.deepEqual(resolveDramaRoute({enabled:false}, {autoRoute:true}, externalVideo, {video:true,count:2}),externalVideo)
   assert.equal(resolveDramaRoute({enabled:false}, {autoRoute:true}, null, {}),null)
   const primary = {channelId:'__comfyui__::1',model:'Qwen'}
-  assert.deepEqual(resolveDramaRoute({enabled:false}, {autoRoute:false},primary,{}),primary)
-  assert.deepEqual(resolveDramaRoute(config, project, {channelId:'__comfyui__::0',model:'Qwen'},{}),{channelId:'__comfyui__::0',model:'Qwen'})
+  assert.deepEqual(resolveDramaRoute({enabled:false}, {autoRoute:false,imageHosts:[config.apiUrls[1]]},primary,{}),{channelId:'__comfyui__',model:'Qwen',comfyHostUrls:[config.apiUrls[1]]})
+  assert.deepEqual(resolveDramaRoute(config, {...project,imageHosts:config.apiUrls}, {channelId:'__comfyui__::0',model:'Qwen'},{}),{channelId:'__comfyui__',model:'Qwen',comfyHostUrls:config.apiUrls})
   assert.equal(resolveDramaRoute(config,project,{channelId:'__comfyui__',model:'Qwen'},{count:2}).model,'H3 Image')
 })
 

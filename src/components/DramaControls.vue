@@ -1,32 +1,64 @@
 <script setup>
-import { computed } from 'vue'
-import { isComfyChannelId } from '../lib/concurrency.js'
+import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { isComfyChannelId, isComfyHostAlive } from '../lib/concurrency.js'
 import ModelPicker from './ModelPicker.vue'
-import { state, resolveChoice, textGroups, imageGroups, videoGroups } from '../store.js'
-const props = defineProps({ project: Object, episode: Object, hosts: Array, jobs: Array, text: Object, working: Function })
-const imageChoice = computed(() => resolveChoice(imageGroups.value, props.episode?.imageModel, state.settings.defaultImage))
-const videoChoice = computed(() => resolveChoice(videoGroups.value, props.episode?.videoModel, state.settings.defaultVideo))
-const autoKinds = computed(() => [
-  ...(isComfyChannelId(imageChoice.value?.channelId) ? ['imageHost'] : []),
-  ...(isComfyChannelId(videoChoice.value?.channelId) ? ['videoHost'] : []),
+import { state, textGroups, persistDramas } from '../store.js'
+const props = defineProps({ project:Object, episode:Object, hosts:Array, jobs:Array, text:Object, image:Object, video:Object, working:Function })
+const autoKinds = computed(()=>[
+  ...(isComfyChannelId(props.image?.channelId)?['imageHosts']:[]),
+  ...(isComfyChannelId(props.video?.channelId)?['videoHosts']:[]),
 ])
-defineEmits(['resume', 'forget', 'resume-all', 'inspect-all'])
+const live=ref({}),checking=ref(false)
+let generation=0,timer
+async function refreshOnline(){
+  if(!autoKinds.value.length||checking.value)return
+  const current=++generation, hosts=[...(props.hosts||[])]
+  checking.value=true
+  try {
+    const results=await Promise.all(hosts.map(async h=>[h.url,await isComfyHostAlive(h.url)]))
+    if(current===generation)live.value=Object.fromEntries(results)
+  }finally{if(current===generation)checking.value=false}
+}
+watch(()=>[...autoKinds.value,...(props.hosts||[]).map(h=>h.url)].join('|'),()=>{
+  generation++;checking.value=false;live.value={};void refreshOnline()
+},{immediate:true})
+onMounted(()=>{timer=setInterval(refreshOnline,10000)})
+onBeforeUnmount(()=>{generation++;clearInterval(timer)})
+const selected=key=>Array.isArray(props.project?.[key])?props.project[key]:[]
+function selectAll(key){props.project[key]=[];persistDramas()}
+function toggleHost(key,url,checked){
+  const urls=new Set(selected(key))
+  if(checked)urls.add(url);else urls.delete(url)
+  props.project[key]=[...urls];persistDramas()
+}
+function liveSelected(key){
+  const urls=selected(key)
+  return (props.hosts||[]).filter(h=>live.value[h.url]&&(!urls.length||urls.includes(h.url))).length
+}
+defineEmits(['resume','forget','resume-all','inspect-all'])
 </script>
 <template>
 <details class="production" :open="!!jobs.length">
   <summary>本地制作设置 · {{ project.autoRoute && autoKinds.length ? 'ComfyUI 自动选流' : '跟随顶栏模型' }} · {{ jobs.length }} 个 ComfyUI 任务</summary>
   <div class="prod-row">
     <label><input type="checkbox" v-model="project.autoRoute" :disabled="!autoKinds.length" /> 仅 ComfyUI 渠道自动选择工作流</label>
-    <template v-if="project.autoRoute && autoKinds.length">
-      <label v-for="key in autoKinds" :key="key">{{ key === 'imageHost' ? '生图' : '视频' }}
-        <select v-model="project[key]" class="input sm">
-          <option value="">空闲实例</option>
-          <option v-for="h in hosts" :key="h.url" :value="h.url">{{ h.name }}</option>
-        </select>
-      </label>
-      <small>仅顶栏选 ComfyUI 时生效。GPT-Image 等其他渠道严格跟随顶栏，已提交任务仍在原实例运行。</small>
-    </template>
+    <small>仅 ComfyUI 渠道生效；其他渠道严格跟随顶栏。</small>
   </div>
+  <template v-if="autoKinds.length">
+    <div class="prod-row">
+      <button class="btn btn-xs" :disabled="checking" @click="refreshOnline">{{ checking ? '检测中…' : '检测实例状态' }}</button>
+      <small>配置 {{ hosts.length }} 台，当前在线 {{ hosts.filter(h=>live[h.url]).length }} 台；提交前还会验证工作流节点。已提交任务仍在原实例运行。</small>
+    </div>
+    <div v-for="key in autoKinds" :key="key" class="prod-row node-pool-row">
+      <strong>{{ key==='imageHosts'?'生图实例':'视频实例' }}</strong>
+      <button class="btn btn-xs" :class="{'btn-dark':!selected(key).length}" @click="selectAll(key)">全部在线</button>
+      <label v-for="h in hosts" :key="h.url" class="host-check">
+        <input type="checkbox" :checked="selected(key).includes(h.url)" :disabled="live[h.url]===false&&!selected(key).includes(h.url)" @change="toggleHost(key,h.url,$event.target.checked)" />
+        {{ h.name }} <span :class="live[h.url]?'host-up':'host-down'">{{ live[h.url]===undefined?'待检测':live[h.url]?'在线':'离线' }}</span>
+      </label>
+      <small>可用已选 {{ liveSelected(key) }} 台 / 并发最多 {{ liveSelected(key)*(Number(state.settings.comfyui?.perHostConcurrent)||1) }}。清空指定实例即恢复全部在线。</small>
+    </div>
+  </template>
   <div class="prod-row" v-if="episode.step === 'video'">
     <label><input type="checkbox" v-model="episode.autoReview" /> 出片后自动质检</label>
     <ModelPicker :groups="textGroups" :model-value="episode.reviewModel || text" compact placeholder="选择视觉模型" @update:model-value="episode.reviewModel = $event" />
@@ -46,4 +78,5 @@ defineEmits(['resume', 'forget', 'resume-all', 'inspect-all'])
 summary { cursor:pointer; font-weight:600; }
 .prod-row { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:10px 0; overflow-wrap:anywhere; }
 .prod-row select { width:auto; max-width:200px; }
+.host-up{color:#15935d}.host-down{color:var(--muted)}.host-check{display:flex;gap:5px;align-items:center;padding:4px 8px;border:1px solid var(--line);border-radius:6px}
 </style>

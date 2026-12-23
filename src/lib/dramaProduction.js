@@ -63,12 +63,15 @@ export function routeWorkflow(config, project, { video = false, count = 0, first
 /** 顶栏渠道是硬约束：云端/API 模型不能被自动选流切到 ComfyUI。 */
 export function resolveDramaRoute(config, project, primary, inputs = {}) {
   if (!primary?.channelId || !primary?.model || !isComfyChannelId(primary.channelId)) return primary
-  if (!project?.autoRoute) return primary
-  // 顶栏明确指定实例时，优先使用该实例；只有自动池才允许项目级实例选择。
-  const host = parseComfyEndpoints(config).find(e => e.id === primary.channelId)
-  if (primary.channelId !== '__comfyui__' && !host) throw new Error('顶栏选择的 ComfyUI 实例已移除，请重新选择')
-  const hostKey = inputs.video ? 'videoHost' : 'imageHost'
-  return routeWorkflow(config, host ? { ...project, [hostKey]: host.url } : project, inputs) || primary
+  const key = inputs.video ? 'videoHosts' : 'imageHosts'
+  const selected = Array.isArray(project?.[key]) ? [...project[key]] : []
+  // 短剧顶栏负责选模型，实例选择交给独立的在线多选池；兼容历史单卡配置，
+  // 但旧单选键不再暗中将新任务锁在 GPU0 上。
+  const choice = {...primary, channelId:'__comfyui__'}
+  const workflow = project?.autoRoute
+    ? routeWorkflow(config,{...project, imageHost:'',videoHost:''},inputs) || choice
+    : choice
+  return {...workflow,channelId:'__comfyui__',comfyHostUrls:selected}
 }
 
 export function combineShots(shots, id) {

@@ -55,6 +55,8 @@ export async function acquireLane(key, limit = 1, onWait = null) {
   }
 }
 
+export { acquireModelLane, modelConcurrencyLimit } from './modelConcurrency.js'
+
 export function isComfyChannelId(id) {
   return id === '__comfyui__' || String(id || '').startsWith('__comfyui__::')
 }
@@ -126,6 +128,23 @@ export function parseComfyEndpoints(comfyConfig) {
 /** 规范化多 ComfyUI 地址 URL 字符串列表（去重、去尾部斜杠） */
 export function normalizeComfyUrls(comfyConfig) {
   return parseComfyEndpoints(comfyConfig).map((e) => e.url)
+}
+
+/** Restrict the automatic pool to user-selected endpoint URLs. Empty means all configured. */
+export function selectComfyPoolConfig(config, selected = [], pinnedUrl = '') {
+  const endpoints = parseComfyEndpoints(config)
+  const requested = pinnedUrl ? [pinnedUrl] : Array.isArray(selected) ? selected : []
+  const chosen = requested.length ? endpoints.filter(e=>requested.includes(e.url)) : endpoints
+  if (!chosen.length) throw new Error('所选 ComfyUI 实例已移除，请重新选择')
+  return {...config,apiUrl:chosen[0].url,apiUrls:chosen.map(e=>e.raw)}
+}
+
+export async function runBounded(items, limit, fn) {
+  let index = 0
+  const workers = Math.min(items.length,Math.max(1,Math.floor(Number(limit)||1)))
+  await Promise.all(Array.from({length:workers},async()=>{
+    while(index < items.length){const i=index++; await fn(items[i],i)}
+  }))
 }
 
 const comfyWaiters = [] // Array<{ urls, max, resolve }>
@@ -204,6 +223,39 @@ const health = new Map()
 const HEALTHY_TTL = 5000
 const OFFLINE_TTL = 10000
 const HEALTH_CHECK_TIMEOUT = 4000
+const nodeHealth = new Map()
+const NODE_TTL = 60000
+const NODE_FAIL_TTL = 10000
+
+/** Check actual API-format workflow node classes, not merely HTTP liveness. */
+export async function isComfyNodeAvailable(url, type) {
+  const key = url + '\n' + type
+  const previous = nodeHealth.get(key)
+  if (previous?.pending) return previous.pending
+  if (previous && Date.now() < previous.expiresAt) return previous.available
+  const check = (async () => {
+    let timer, available = false
+    try {
+      const r = await Promise.race([
+        proxied(`${url}/object_info/${encodeURIComponent(type)}`, {method:'GET',timeoutMs:HEALTH_CHECK_TIMEOUT}),
+        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),HEALTH_CHECK_TIMEOUT+500)}),
+      ])
+      available = Boolean(r?.ok && r.json && Object.prototype.hasOwnProperty.call(r.json,type))
+    } catch {} finally { clearTimeout(timer) }
+    nodeHealth.set(key,{available,expiresAt:Date.now()+(available?NODE_TTL:NODE_FAIL_TTL)})
+    return available
+  })()
+  nodeHealth.set(key,{pending:check})
+  return check
+}
+async function checkHostNodeTypes(url, types) {
+  const result = new Set(), unique = [...new Set(types)]
+  let cursor = 0
+  await Promise.all(Array.from({length:Math.min(4,unique.length)},async()=>{
+    while(cursor<unique.length) { const type=unique[cursor++]; if(await isComfyNodeAvailable(url,type))result.add(type) }
+  }))
+  return result
+}
 
 export async function isComfyHostAlive(url) {
   const previous = health.get(url)
@@ -220,6 +272,7 @@ export async function isComfyHostAlive(url) {
       alive = Boolean(result?.ok && result.json?.system && typeof result.json.system === 'object' && Array.isArray(result.json.devices))
     } catch { /* 断线、认证错误、非 JSON 代理错误页均不是在线实例 */ }
     finally { clearTimeout(timer) }
+    if (!alive) for (const key of nodeHealth.keys()) if(key.startsWith(url+'\n'))nodeHealth.delete(key)
     health.set(url, { alive, expiresAt: Date.now() + (alive ? HEALTHY_TTL : OFFLINE_TTL) })
     return alive
   })()
@@ -242,24 +295,34 @@ async function pumpLiveComfyWaiters() {
     const urls = [...new Set(batch.flatMap(w => w.urls))]
     const online = new Set((await Promise.all(urls.map(async url => [url, await isComfyHostAlive(url)])))
       .filter(([, alive]) => alive).map(([url]) => url))
+    const knownNodes = new Map(await Promise.all([...online].map(async url=> {
+      const types=batch.filter(w=>w.urls.includes(url)).flatMap(w=>w.requiredNodeTypes)
+      return [url,await checkHostNodeTypes(url,types)]
+    })))
     for (const w of batch) {
-      const available = w.urls.filter(url => online.has(url))
+      const onlineUrls = w.urls.filter(url => online.has(url))
+      const available = onlineUrls.filter(url => w.requiredNodeTypes.every(t=>knownNodes.get(url)?.has(t)))
+      // 0 表示自动使用全部可用实例；非零限制本池同时工作的在线实例数。
+      const maxHosts = w.maxHosts || available.length
+      const activeHosts = onlineUrls.filter(url => (comfyActive.get(url)||0)>0)
+      const candidates = available.filter(url => (comfyActive.get(url)||0)>0 || activeHosts.length < maxHosts)
       const index = liveComfyWaiters.indexOf(w)
       if (index < 0) continue
       if (!available.length) {
         liveComfyWaiters.splice(index, 1)
-        w.reject(new Error(`没有在线的 ComfyUI 实例（${w.urls.map(shortHostLabel).join('、')}），请确认服务已启动或检查代理/鉴权`))
+        const detail=onlineUrls.map(url=>`${shortHostLabel(url)} 缺失或无法验证：${w.requiredNodeTypes.filter(t=>!knownNodes.get(url)?.has(t)).join('、')}`).join('；')
+        w.reject(new Error(onlineUrls.length ? '没有兼容的在线 ComfyUI 实例：'+detail : `没有在线的 ComfyUI 实例（${w.urls.map(shortHostLabel).join('、')}），请确认服务已启动或检查代理/鉴权`))
         continue
       }
-      const free = pickFreeComfy(available, w.max, w.workflow)
+      const free = pickFreeComfy(candidates, w.max, w.workflow)
       if (free) {
         liveComfyWaiters.splice(index, 1)
         comfyActive.set(free, (comfyActive.get(free) || 0) + 1)
-        w.resolve(comfyLease(free, w.workflow))
+        w.resolve({...comfyLease(free, w.workflow), onlineCount:onlineUrls.length, compatibleCount:available.length, selectedCount:Math.min(maxHosts,available.length)})
       } else if (!w.waiting) {
         w.waiting = true
         // 进度通知不能阻止调度队列继续运行。
-        try { w.onWait?.(index + 1, available.length) } catch {}
+        try { w.onWait?.(index + 1, Math.min(maxHosts,available.length)) } catch {}
       }
     }
   } finally {
@@ -273,11 +336,11 @@ async function pumpLiveComfyWaiters() {
 }
 
 /** 生图/视频正式入口：只对检测在线的实例申请槽位。 */
-export function acquireLiveComfyHost(comfyConfig, perHostLimit = 1, onWait = null, workflow = '') {
+export function acquireLiveComfyHost(comfyConfig, perHostLimit = 1, onWait = null, workflow = '', requiredNodeTypes = []) {
   const urls = normalizeComfyUrls(comfyConfig)
   const max = Math.max(1, Math.min(8, Math.floor(Number(perHostLimit ?? comfyConfig?.perHostConcurrent ?? 1) || 1)))
   return new Promise((resolve, reject) => {
-    liveComfyWaiters.push({ urls, max, resolve, reject, workflow, onWait, waiting: false })
+    liveComfyWaiters.push({ urls, max, maxHosts: Math.max(0, Math.floor(Number(comfyConfig?.maxOnlineHosts)||0)), requiredNodeTypes:[...new Set(requiredNodeTypes.filter(Boolean))], resolve, reject, workflow, onWait, waiting: false })
     void pumpLiveComfyWaiters()
   })
 }

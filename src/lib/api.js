@@ -1,3 +1,4 @@
+import { acquireModelLane } from './modelConcurrency.js'
 /** 上游协议适配：OpenAI Images / Agnes / Seedream / DashScope / Google / 通用视频 */
 
 export const RATIOS = [
@@ -394,6 +395,8 @@ export async function requestVideo(channel, model, prompt, opts = {}, refs = {})
 /* ------------------------------ 提示词增强 ------------------------------ */
 
 export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false, stateless = false, requireComplete = false } = {}) {
+  const release=await acquireModelLane(channel,model)
+  try {
   const api = base(channel)
   const headers = { ...authHeaders(channel), 'Content-Type': 'application/json' }
   const makeBody = (limit, withStoreFlag = stateless) => {
@@ -433,6 +436,7 @@ export async function chatCompletion(channel, model, messages, { temperature = 0
     throw error
   }
   return typeof text === 'string' ? text : JSON.stringify(text)
+  } finally { release() }
 }
 
 /** 本地导演规划：不消耗额度、离线可得。 */
