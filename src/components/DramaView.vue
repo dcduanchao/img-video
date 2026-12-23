@@ -436,6 +436,7 @@ function pickOutfitForAsset(asset) {
 /* ------------------------------ 04 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
 
 const breaking = ref(false)
+const breakingProgress = ref('')
 const batchVideoRunning = ref(false)
 const stopBatchFlag = ref(false)
 const shotBusyMap = ref({})
@@ -509,6 +510,7 @@ async function doBreakStoryboards() {
   if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
   const skill = findSkill(state.localSkills, ep.storyboardSkillId, 'storyboard')
   breaking.value = true
+  breakingProgress.value = '准备拆镜…'
   try {
     const list = await runDramaBreakStoryboards({
       channel,
@@ -519,6 +521,7 @@ async function doBreakStoryboards() {
       skillBody: skill?.body || '',
       stylePrompt: drama.stylePrompt,
       aspect: drama.aspect,
+      onProgress: text => { breakingProgress.value = text },
     })
     if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
     if (!canEditTimeline(ep)) return
@@ -531,6 +534,7 @@ async function doBreakStoryboards() {
     toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
   } finally {
     breaking.value = false
+    breakingProgress.value = ''
   }
 }
 
@@ -780,7 +784,6 @@ async function batchGenerateKeyframes() {
 async function batchGenerateVideos() {
   const ep = activeEpisode.value
   if (!ep || batchVideoRunning.value) return
-  if (ep.shots.some(s => s.pendingJob)) return toast('存在中断任务，请先恢复或解除关联', 'info')
   const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
   if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
   batchVideoRunning.value = true
@@ -804,6 +807,10 @@ async function batchGenerateVideos() {
   const runChain = async (chain) => {
     for (const { s, i } of chain) {
       if (stopBatchFlag.value || ep !== activeEpisode.value) break
+      if (s.pendingJob || working(s)) {
+        toast(`镜头 #${i + 1} 有待恢复或正在执行的任务，该接戏链暂停，其他链继续`, 'info')
+        break
+      }
       const success = await generateShotVideo(s, i)
       if (success) ok++
       else {
@@ -1312,7 +1319,7 @@ function sendExportToCanvas() {
                 <button class="btn btn-dark btn-sm" :disabled="breaking" @click="doBreakStoryboards">
                   <Loader2 v-if="breaking" :size="13" class="spin" />
                   <Scissors v-else :size="13" />
-                  {{ breaking ? '拆镜中…' : 'AI 拆解分镜' }}
+                  {{ breaking ? (breakingProgress || '拆镜中…') : 'AI 拆解分镜' }}
                 </button>
                 <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
                 <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">

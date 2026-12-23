@@ -3,6 +3,20 @@ import { parseComfyEndpoints } from './concurrency.js'
 import { chatCompletion } from './api.js'
 import { parseLlmJson } from './dramaRunner.js'
 
+// 新短剧默认优先支持多参考图的单镜 Ref2VA；忽略禁用或多段专用工作流。
+export function preferredDramaVideo(workflows = [], fallback = {}) {
+  const wf = workflows.find(w => {
+    if (w.enabled === false || !w.name) return false
+    try {
+      const graph = parseWorkflowJson(w.jsonText)
+      const nodes = Object.values(graph).map(n => n.class_type || '')
+      return nodes.filter(n => /Ref2VASampler|ReferenceToVideo/i.test(n)).length === 1 &&
+        !nodes.some(n => /SegmentSampler|TailPins|JoinH3Segments/i.test(n))
+    } catch { return false }
+  })
+  return wf ? { ...fallback, model: wf.name } : { ...fallback }
+}
+
 export function workflowProfile(wf) {
   const graph = parseWorkflowJson(wf.jsonText)
   const mapping = autoDetectMapping(graph)

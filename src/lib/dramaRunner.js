@@ -180,8 +180,51 @@ export function normalizeAssets(parsed, existingAssets = []) {
   ]
 }
 
+// 尽量按场次切分；无场次标记或单场过长时按段落/句子分块。
+export function splitStoryboardScript(scriptText, { maxChars = 2600, maxScenes = 2 } = {}) {
+  const text = String(scriptText || '').trim()
+  if (!text) return []
+  const scene = /^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场(?:\s|[:：、.．]|$)|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+(?:\s|[:：、.．]|$)|(?:Scene|SCENE)\s+\d+\b|\d+[-－]\d+\s|(?:INT|EXT)\.\s)/i
+  const scenes = []
+  let buffer = ''
+  let seenScene = false
+  for (const line of text.split('\n')) {
+    if (scene.test(line)) {
+      if (seenScene && buffer.trim()) { scenes.push(buffer); buffer = '' }
+      seenScene = true
+    }
+    buffer += (buffer ? '\n' : '') + line
+  }
+  if (buffer.trim()) scenes.push(buffer)
+  const units = []
+  for (const part of scenes) {
+    let remaining = part
+    while (remaining.length > maxChars) {
+      const candidate = remaining.slice(0, maxChars)
+      const cut = Math.max(candidate.lastIndexOf('\n'), candidate.lastIndexOf('。'), candidate.lastIndexOf('！'), candidate.lastIndexOf('？'), candidate.lastIndexOf('；'))
+      let end = cut >= maxChars / 3 ? cut + 1 : maxChars
+      if (/[\uD800-\uDBFF]/.test(remaining[end - 1])) end--
+      units.push({ text: remaining.slice(0, end), full: true })
+      remaining = remaining.slice(end)
+    }
+    if (remaining.trim()) units.push({ text: remaining, full: part.length > maxChars })
+  }
+  const chunks = []
+  let current = []
+  let length = 0
+  for (const unit of units) {
+    if (current.length && (unit.full || current.length >= maxScenes || length + unit.text.length + 1 > maxChars)) {
+      chunks.push(current.join('\n')); current = []; length = 0
+    }
+    current.push(unit.text); length += unit.text.length + 1
+    if (unit.full) { chunks.push(current.join('\n')); current = []; length = 0 }
+  }
+  if (current.length) chunks.push(current.join('\n'))
+  return chunks
+}
+
 /** 阶段 04：AI 拆解分镜（由 storyboard 阶段 SKILL.md 驱动） */
-export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16' }) {
+export async function runDramaBreakStoryboards({ channel, model, scriptText, assets = [], maxShotSeconds = 10, skillBody, stylePrompt = '', aspect = '9:16', onProgress = null }) {
   if (!channel || !model) throw new Error('请先在顶栏选择文本模型')
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」')
@@ -196,12 +239,58 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
     `\n# 已建档资产（请在 videoPrompt 中使用 @名字 引用）\n${assetList}`,
   ].filter(Boolean).join('\n')
 
-  const raw = await chatCompletion(channel, model, [
-    { role: 'system', content: system },
-    { role: 'user', content: `请将以下剧本拆解为连续可拍摄的分镜 JSON：\n\n${clean}` },
-  ], { temperature: 0.4, maxTokens: 16384 })
-
-  return normalizeStoryboard(parseLlmJson(raw), maxShotSeconds)
+  const chunks = splitStoryboardScript(clean)
+  const result = []
+  let nextClipId = 1
+  // 各块按顺序运行，保持资产编号与前一镜上下文；只重试失败的块。
+  async function processChunk(chunk, label, depth = 0) {
+    const previous = result.at(-1)
+    const previousContext = previous ? `\n上一块最后一镜（仅用于衔接，禁止重复生成）：${JSON.stringify({ sceneName: previous.sceneName, description: previous.description.slice(0, 300), characters: previous.characters, dialogue: previous.dialogue.slice(0, 160) })}` : ''
+    let shots
+    let error
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      onProgress?.(`拆镜 ${label}/${chunks.length} · ${result.length} 镜${attempt > 1 ? ' · 重试 ' + (attempt - 1) : ''}`)
+      try {
+        const raw = await chatCompletion(channel, model, [
+          { role: 'system', content: system },
+          { role: 'user', content: `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}` },
+        ], { temperature: 0.4, maxTokens: 16384, requireComplete: true })
+        // 拆镜不接受从残缺 JSON 内部截取出的局部对象。
+        const json = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+        let parsed
+        try { parsed = JSON.parse(json) } catch { throw new Error('当前块返回的 JSON 不完整或格式错误') }
+        const normalized = normalizeStoryboard(parsed, maxShotSeconds)
+        if (!normalized.length || normalized.some(s => !s.videoPrompt && !s.description)) throw new Error('当前块未返回有效分镜')
+        shots = normalized
+        break
+      } catch (err) {
+        error = err
+        if (err.code === 'OUTPUT_LIMIT' || /截断|JSON|输出额度|context.*length|token.*limit/i.test(err.message || '')) {
+          if (depth < 4 && chunk.length >= 320) {
+            const smaller = splitStoryboardScript(chunk, { maxChars: Math.ceil(chunk.length / 2), maxScenes: 1 })
+            if (smaller.length > 1) {
+              for (let i = 0; i < smaller.length; i++) await processChunk(smaller[i], `${label}.${i + 1}`, depth + 1)
+              return
+            }
+          }
+        }
+        if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250 * attempt))
+      }
+    }
+    if (!shots?.length) throw new Error(`第 ${label} 块拆镜失败（前面已完成 ${result.length} 镜）：${error?.message || error}`)
+    let previousLocal = null
+    let globalClipId = null
+    for (const shot of shots) {
+      const local = shot.clipId
+      if (local == null) globalClipId = nextClipId++
+      else if (globalClipId == null || local !== previousLocal) globalClipId = nextClipId++
+      previousLocal = local
+      result.push({ ...shot, clipId: globalClipId, title: /^镜头\s*\d+$/.test(shot.title) ? `镜头 ${result.length + 1}` : shot.title })
+    }
+  }
+  for (let i = 0; i < chunks.length; i++) await processChunk(chunks[i], String(i + 1))
+  onProgress?.(`已完成 ${chunks.length} 块 · ${result.length} 镜`)
+  return result
 }
 
 // 继续按单镜渲染，同时保留原始片段及其参考图顺序。

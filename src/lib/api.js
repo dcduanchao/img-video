@@ -52,7 +52,7 @@ export async function proxied(url, { method = 'GET', headers = {}, body = null, 
   } else if (binaryBody) payload.bodyBase64 = await blobToBase64(binaryBody)
   else if (body !== null && body !== undefined) payload.body = typeof body === 'string' ? body : JSON.stringify(body)
   const res = await fetch('/api/proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-  if (!res.ok) throw new Error(`本地代理异常 (${res.status})`)
+  if (!res.ok) throw Object.assign(new Error(`本地代理异常 (${res.status})`), { status: res.status })
   const env = await res.json()
   if (env.error) throw new Error(env.error)
   let bodyText = env.body || ''
@@ -393,7 +393,7 @@ export async function requestVideo(channel, model, prompt, opts = {}, refs = {})
 
 /* ------------------------------ 提示词增强 ------------------------------ */
 
-export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false, stateless = false } = {}) {
+export async function chatCompletion(channel, model, messages, { temperature = 0.8, maxTokens = 4096, omitMaxTokens = false, stateless = false, requireComplete = false } = {}) {
   const api = base(channel)
   const headers = { ...authHeaders(channel), 'Content-Type': 'application/json' }
   const makeBody = (limit, withStoreFlag = stateless) => {
@@ -426,6 +426,11 @@ export async function chatCompletion(channel, model, messages, { temperature = 0
       throw new Error(`模型思考过程已耗尽全部输出额度（reasoning_tokens=${reasoningTokens}），未输出正文。请换用非思考模型或缩短输入文本。`)
     }
     throw new Error('对话模型未返回内容')
+  }
+  if (requireComplete && finishReason === 'length') {
+    const error = new Error('模型输出达到 token 上限，当前分块需要缩小后重试')
+    error.code = 'OUTPUT_LIMIT'
+    throw error
   }
   return typeof text === 'string' ? text : JSON.stringify(text)
 }

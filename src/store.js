@@ -1,3 +1,4 @@
+import { preferredDramaVideo } from './lib/dramaProduction.js'
 import { reactive, computed, watch, nextTick } from 'vue'
 import { putAsset, loadAllAssets, clearAssets } from './lib/db.js'
 import {
@@ -164,7 +165,8 @@ function sanitizeSettings(raw) {
     s.defaultImage = imageChannels[0] ? { channelId: imageChannels[0].id, model: imageChannels[0].models[0] } : { channelId: '', model: '' }
   }
   if (!valid(s.defaultVideo, videoChannels, 'videoModels')) {
-    s.defaultVideo = videoChannels[0] ? { channelId: videoChannels[0].id, model: videoChannels[0].videoModels[0] } : { channelId: '', model: '' }
+    const fallback = videoChannels[0] ? { channelId: videoChannels[0].id, model: videoChannels[0].videoModels[0] } : { channelId: '', model: '' }
+    s.defaultVideo = isComfyChannelId(fallback.channelId) ? preferredDramaVideo(s.comfyui.workflows, fallback) : fallback
   }
   // 旧版本的提示词增强模型是自由文本：迁移到所属渠道的文本模型目录里。
   const pe = s.promptEnhance && typeof s.promptEnhance === 'object' ? s.promptEnhance : { channelId: '', model: '' }
@@ -799,7 +801,9 @@ export function createDramaEpisode(drama, title = '') {
     videoPromptSkillId: 'drama-video-prompt',
     textModel: { ...(state.settings.promptEnhance || { channelId: '', model: '' }) },
     imageModel: { ...(state.settings.defaultImage || { channelId: '', model: '' }) },
-    videoModel: { ...(state.settings.defaultVideo || { channelId: '', model: '' }) },
+    videoModel: isComfyChannelId(state.settings.defaultVideo?.channelId)
+      ? preferredDramaVideo(state.settings.comfyui?.workflows, state.settings.defaultVideo)
+      : { ...(state.settings.defaultVideo || { channelId: '', model: '' }) },
     autoChainSameScene: true,
     shots: [],
     exportedUrl: '',

@@ -979,16 +979,42 @@ function safeComfyFilename(ref) {
 }
 
 /** 上传参考图到 ComfyUI（POST /upload/image） */
-async function uploadComfyImage(base, ref) {
-  const fd = new FormData()
+export async function uploadComfyImage(base, ref) {
+  if (!ref?.blob?.size) throw new Error('参考图为空，请重新绑定有效图片')
+  // 同一张图的重试始终使用同一文件名，只重试上传，不重试 /prompt。
   const filename = safeComfyFilename(ref)
-  fd.append('image', ref.blob, filename)
-  fd.append('overwrite', 'true')
-  const r = await proxied(`${base}/upload/image`, { method: 'POST', binaryBody: fd, timeoutMs: 30000 })
-  if (!r.ok) throw new Error(`上传参考图到 ComfyUI 失败 (HTTP ${r.status})：${r.bodyText?.slice(0, 160)}`)
-  const name = r.json?.name
-  if (!name) throw new Error('ComfyUI /upload/image 未返回文件名')
-  return r.json?.subfolder ? `${r.json.subfolder}/${name}` : name
+  let lastError
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    const fd = new FormData()
+    fd.append('image', ref.blob, filename)
+    fd.append('overwrite', 'true')
+    try {
+      const r = await proxied(`${base}/upload/image`, { method: 'POST', binaryBody: fd, timeoutMs: 30000 })
+      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}：${r.bodyText?.slice(0, 160)}`), { status: r.status })
+      const name = r.json?.name
+      if (!name) throw new Error('ComfyUI /upload/image 未返回文件名')
+      return r.json?.subfolder ? `${r.json.subfolder}/${name}` : name
+    } catch (err) {
+      lastError = err
+      const transient = [408, 429, 500, 502, 503, 504].includes(Number(err.status)) ||
+        !err.status && (err instanceof TypeError || /timeout|timed out|超时|fetch failed|network|socket|ECONN|502|503|504/i.test(err.message || ''))
+      if (!transient || attempt === 3) break
+      await new Promise(resolve => setTimeout(resolve, 500 * 2 ** attempt))
+    }
+  }
+  let host = '当前实例'
+  try { host = new URL(base).host } catch {}
+  throw new Error(`参考图上传失败（ComfyUI ${host}）：${lastError?.message || lastError}；请检查该实例/反向代理后重试`)
+}
+
+export function validateLoadImages(graph) {
+  for (const [id, node] of Object.entries(graph || {})) {
+    if (!/^LoadImage$/i.test(node?.class_type || '')) continue
+    const image = node.inputs?.image
+    if (typeof image === 'string' && image.trim() && !/[/\\]$/.test(image.trim()) && !/^\.{1,2}$/.test(image.trim())) continue
+    if (Array.isArray(image)) continue
+    throw new Error(`工作流 LoadImage 节点 ${id} 未绑定有效图片，请补充对应参考图/首尾帧，或选用不需要图片的文生视频工作流`)
+  }
 }
 
 // 用唯一测试文件名预演实际映射，避免多图落到同一输入或被无声截断。
@@ -999,7 +1025,7 @@ export function validateImageBindings(graph, mapping = {}, refs = [], video = fa
   const lastFrameName = structured && refs.last ? '__last_frame__.png' : ''
   const refOnlyNames = pictures.map((_, i) => `__reference_${i}__.png`)
   const imageNames = [firstFrameName, ...refOnlyNames, lastFrameName].filter(Boolean)
-  if (!imageNames.length) return
+  if (!imageNames.length) validateLoadImages(graph)
   if (pictures.length > 9) throw new Error('工作流最多支持 9 张参考图')
   mapping = effectiveMapping(graph, mapping)
   const tela = Object.values(graph).some(n => /^MieTelaRef2VA(?:References|Sampler)/i.test(n.class_type))
@@ -1009,7 +1035,8 @@ export function validateImageBindings(graph, mapping = {}, refs = [], video = fa
     && !firstFrameName && pictures.length) {
     throw new Error('此工作流需要首帧，请使用首帧模式或切换至 Ref2VA')
   }
-  const built = buildComfyPrompt(graph, mapping, { imageNames, refOnlyNames, firstFrameName, lastFrameName })
+  const built = buildComfyPrompt(graph, mapping, { imageNames, refOnlyNames, firstFrameName, lastFrameName, stripUnusedFirstFrame: video && !firstFrameName && !imageNames.length })
+  validateLoadImages(built)
   const inputs = JSON.stringify(Object.values(built).map(n => n.inputs))
   if (imageNames.some(name => !inputs.includes(name))) {
     throw new Error('工作流未绑定全部图片，请检查参考图槽位、首尾帧映射，或选择支持多图的工作流')
@@ -1145,6 +1172,7 @@ export async function requestComfyVideo(comfyConfig, workflow, prompt, opts = {}
     comfyOverrides: opts.comfyOverrides || null,
   })
 
+  validateLoadImages(built)
   const clientId = `wanxiang_vid_${Date.now().toString(36)}`
   const submit = await proxied(`${base}/prompt`, {
     method: 'POST',
