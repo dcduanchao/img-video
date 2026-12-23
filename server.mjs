@@ -37,21 +37,52 @@ const SESSION_TTL_SEC = Math.max(3600, Number(process.env.SESSION_TTL_DAYS || 30
 for (const dir of ['uploads', 'videos', 'tmp', 'outfit']) fs.mkdirSync(path.join(STORAGE, dir), { recursive: true })
 fs.mkdirSync(SKILLS_DIR, { recursive: true })
 
-// Docker 挂载空 skills 卷时，从内置技能种子补齐默认 SKILL.md（不覆盖用户已有修改）
+// 内置技能同步：镜像内 skills-builtin 为种子，运行时读 SKILLS_DIR（Docker 卷持久化）。
+// 用 SKILLS_DIR/.builtin-manifest.json 记录上次同步的内置版本 hash，启动时：
+// - 运行时缺失 -> 补齐；与内置一致 -> 仅记账
+// - 用户未改过（运行时 hash == 上次内置 hash）且内置有更新 -> 自动覆盖更新
+// - 用户改过且内置有更新 -> 保留用户版本，日志提示（不覆盖）
+// - 无清单的旧部署（首次升级到本逻辑）-> 旧文件备份为 SKILL.md.bak-<时间戳> 后更新到内置版
 if (fs.existsSync(SKILLS_BUILTIN_DIR)) {
   try {
+    const manifestFile = path.join(SKILLS_DIR, '.builtin-manifest.json')
+    let manifest = {}
+    try { manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) || {} } catch { manifest = {} }
+    const fileHash = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+    let manifestDirty = false
     for (const ent of fs.readdirSync(SKILLS_BUILTIN_DIR, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue
       const srcFile = path.join(SKILLS_BUILTIN_DIR, ent.name, 'SKILL.md')
+      if (!fs.existsSync(srcFile)) continue
       const dstDir = path.join(SKILLS_DIR, ent.name)
       const dstFile = path.join(dstDir, 'SKILL.md')
-      if (fs.existsSync(srcFile) && !fs.existsSync(dstFile)) {
+      const builtinHash = fileHash(srcFile)
+      const lastSyncedHash = manifest[ent.name]
+      if (!fs.existsSync(dstFile)) {
         fs.mkdirSync(dstDir, { recursive: true })
         fs.copyFileSync(srcFile, dstFile)
+        console.log(`[skills] 补齐内置技能 ${ent.name}`)
+      } else {
+        const dstHash = fileHash(dstFile)
+        if (dstHash === builtinHash) {
+          // 已是最新内置版，仅记账
+        } else if (lastSyncedHash && dstHash === lastSyncedHash) {
+          fs.copyFileSync(srcFile, dstFile)
+          console.log(`[skills] 内置技能 ${ent.name} 已自动更新到新版`)
+        } else if (lastSyncedHash) {
+          console.warn(`[skills] 内置技能 ${ent.name} 有新版，但运行时文件已被修改，保留用户版本（删除该文件后重启可恢复内置版）`)
+        } else {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+          fs.copyFileSync(dstFile, `${dstFile}.bak-${stamp}`)
+          fs.copyFileSync(srcFile, dstFile)
+          console.log(`[skills] 内置技能 ${ent.name} 已更新到内置版，旧文件备份为 SKILL.md.bak-${stamp}`)
+        }
       }
+      if (manifest[ent.name] !== builtinHash) { manifest[ent.name] = builtinHash; manifestDirty = true }
     }
+    if (manifestDirty) fs.writeFileSync(manifestFile, JSON.stringify(manifest, null, 2))
   } catch (err) {
-    console.warn('[skills] 初始化内置技能失败:', err.message)
+    console.warn('[skills] 同步内置技能失败:', err.message)
   }
 }
 
