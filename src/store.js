@@ -432,10 +432,10 @@ function syncCollectionToServer(name, items, delay = 450) {
   else colTimers[name] = setTimeout(run, delay)
 }
 
-async function syncHistoryItemToServer(item) {
+async function syncCollectionItemToServer(name, item) {
   if (!canSyncServer() || !item?.id) return
   try {
-    const r = await fetch('/api/state/collection/history/item', {
+    const r = await fetch(`/api/state/collection/${encodeURIComponent(name)}/item`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ item }),
@@ -444,23 +444,39 @@ async function syncHistoryItemToServer(item) {
   } catch {}
 }
 
-async function deleteHistoryItemFromServer(id) {
+async function deleteCollectionItemFromServer(name, id) {
   if (!canSyncServer() || !id) return
   try {
-    const r = await fetch(`/api/state/collection/history/item/${encodeURIComponent(id)}`, {
+    const r = await fetch(`/api/state/collection/${encodeURIComponent(name)}/item/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     })
     handlePossible401(r)
   } catch {}
 }
 
-async function clearHistoryOnServer() {
+async function clearCollectionOnServer(name) {
   if (!canSyncServer()) return
   try {
-    const r = await fetch('/api/state/collection/history', { method: 'DELETE' })
+    const r = await fetch(`/api/state/collection/${encodeURIComponent(name)}`, { method: 'DELETE' })
     handlePossible401(r)
   } catch {}
 }
+
+const itemSyncTimers = {}
+function syncCollectionItemDebounced(name, getItem, delay = 450) {
+  if (!canSyncServer()) return
+  clearTimeout(itemSyncTimers[name])
+  const run = () => {
+    const item = typeof getItem === 'function' ? getItem() : getItem
+    if (item?.id) syncCollectionItemToServer(name, item)
+  }
+  if (delay <= 0) run()
+  else itemSyncTimers[name] = setTimeout(run, delay)
+}
+
+function syncHistoryItemToServer(item) { return syncCollectionItemToServer('history', item) }
+function deleteHistoryItemFromServer(id) { return deleteCollectionItemFromServer('history', id) }
+function clearHistoryOnServer() { return clearCollectionOnServer('history') }
 
 let lastHistoryPullAt = 0
 let historyPullInFlight = null
@@ -496,6 +512,57 @@ export async function syncHistoryFromServer(force = false) {
   return historyPullInFlight
 }
 
+let lastColPullAt = 0
+export async function syncCollectionsFromServer(force = false) {
+  if (!canSyncServer() || hydrating) return false
+  const now = Date.now()
+  if (!force && now - lastColPullAt < 2000) return false
+  lastColPullAt = now
+  try {
+    const [gr, dr] = await Promise.all([
+      fetch('/api/state/collection/gallery', { cache: 'no-store' }),
+      !state.activeEpisodeId ? fetch('/api/state/collection/dramas', { cache: 'no-store' }) : Promise.resolve(null),
+    ])
+    if (gr) {
+      handlePossible401(gr)
+      if (gr.ok) {
+        const gd = await gr.json()
+        if (Array.isArray(gd?.assets)) {
+          for (const a of gd.assets) {
+            const prev = state.assets[a.id]
+            state.assets[a.id] = { url: a.url, blob: prev?.blob || null, mime: a.mime || prev?.mime || '', name: a.name || prev?.name || '' }
+          }
+        }
+        if (Array.isArray(gd?.items)) {
+          hydrating = true
+          try {
+            state.gallery = gd.items
+            await nextTick()
+          } finally { hydrating = false }
+          save(LS.gallery, state.gallery)
+        }
+      }
+    }
+    if (dr && !state.activeEpisodeId) {
+      handlePossible401(dr)
+      if (dr.ok) {
+        const dd = await dr.json()
+        if (Array.isArray(dd?.items)) {
+          hydrating = true
+          try {
+            state.dramas = dd.items
+            await nextTick()
+          } finally { hydrating = false }
+          save(LS.dramas, state.dramas)
+        }
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 const timers = {}
 function persist(key, value, delay = 250) {
   if (hydrating) return
@@ -504,9 +571,7 @@ function persist(key, value, delay = 250) {
   timers[key] = setTimeout(() => {
     const val = typeof value === 'function' ? value() : value
     save(storageKey, val)
-    if (['history', 'gallery', 'canvases', 'dramas'].includes(key)) {
-      syncCollectionToServer(key, val, 0)
-    } else if (['settings', 'studio', 'usage', 'templatesRecent', 'skills', 'activeCanvas', 'activeDrama', 'activeEpisode'].includes(key)) {
+    if (['settings', 'studio', 'usage', 'templatesRecent', 'skills', 'activeCanvas', 'activeDrama', 'activeEpisode'].includes(key)) {
       syncKvToServer(key, val, 0)
     }
   }, delay)
@@ -535,23 +600,33 @@ export function persistAll(immediate = false) {
     syncKvToServer('activeCanvas', state.activeCanvasId, d)
     syncKvToServer('activeDrama', state.activeDramaId, d)
     syncKvToServer('activeEpisode', state.activeEpisodeId, d)
-    // history 改为按条原子增量同步，禁止整表覆盖以免旧标签页冲掉新记录
-    syncCollectionToServer('gallery', state.gallery, d)
-    syncCollectionToServer('canvases', state.canvases, d)
-    syncCollectionToServer('dramas', state.dramas, d)
+    // 所有集合（history / gallery / canvases / dramas）均按单条原子同步，禁止在 persistAll 中整表覆盖
   }
 }
-export function persistDramas(immediate = false) {
+export function persistDramas(immediate = false, targetDrama = null) {
   if (hydrating) return
   save(LS.dramas, state.dramas)
-  syncCollectionToServer('dramas', () => state.dramas, immediate === true ? 0 : 500)
+  const target = targetDrama || state.dramas.find((d) => d.id === state.activeDramaId) || null
+  if (target?.id) {
+    syncCollectionItemDebounced('dramas', () => target, immediate === true ? 0 : 450)
+  }
 }
-export function persistCanvases() { persist('canvases', () => state.canvases, 300) }
+export function persistCanvases(immediate = false, targetCanvas = null) {
+  if (hydrating) return
+  save(LS.canvases, state.canvases)
+  const target = targetCanvas || state.canvases.find((c) => c.id === state.activeCanvasId) || null
+  if (target?.id) {
+    syncCollectionItemDebounced('canvases', () => target, immediate === true ? 0 : 350)
+  }
+}
 export function persistHistory() {
   if (hydrating) return
   save(LS.history, state.history)
 }
-export function persistGallery() { persist('gallery', () => state.gallery, 250) }
+export function persistGallery() {
+  if (hydrating) return
+  save(LS.gallery, state.gallery)
+}
 export function persistStudio() { persist('studio', () => state.studio, 400) }
 export function persistUsage() {
   if (hydrating) return
@@ -564,7 +639,6 @@ watch(() => state.studioTab, (tab) => {
   if (state.studio.mode !== mode) state.studio.mode = mode
 })
 watch(() => state.settings, () => persist('settings', () => state.settings, 300), { deep: true })
-watch(() => state.gallery, () => persistGallery(), { deep: true })
 watch(() => state.canvases, () => persistCanvases(), { deep: true })
 watch(() => state.dramas, () => persistDramas(), { deep: true })
 watch(() => state.activeCanvasId, (v) => { if (!hydrating) { save(LS.activeCanvas, v); syncKvToServer('activeCanvas', v, 200) } })
@@ -718,17 +792,22 @@ let liveSyncBound = false
 function bindLiveSync() {
   if (typeof window === 'undefined' || liveSyncBound) return
   liveSyncBound = true
+  const pullAll = () => {
+    syncHistoryFromServer()
+    syncCollectionsFromServer()
+  }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') syncHistoryFromServer()
+    if (document.visibilityState === 'visible') pullAll()
   })
   window.addEventListener('focus', () => {
-    syncHistoryFromServer()
+    pullAll()
   })
   window.addEventListener('storage', (e) => {
     if (e.key === LS.history) syncHistoryFromServer(true)
+    if (e.key === LS.gallery || e.key === LS.dramas) syncCollectionsFromServer(true)
   })
   setInterval(() => {
-    if (document.visibilityState === 'visible') syncHistoryFromServer()
+    if (document.visibilityState === 'visible') pullAll()
   }, 15000)
 }
 
@@ -811,7 +890,7 @@ export function createDramaEpisode(drama, title = '') {
   if (!Array.isArray(drama.episodes)) drama.episodes = []
   drama.episodes.push(ep)
   drama.updatedAt = nowIso()
-  persistDramas()
+  persistDramas(false, drama)
   return ep
 }
 
@@ -832,7 +911,7 @@ export function createDramaProject({ title = '未命名短剧', styleId = 'cinem
   createDramaEpisode(drama, '第 1 集')
   state.dramas.unshift(drama)
   state.activeDramaId = drama.id
-  persistDramas()
+  persistDramas(true, drama)
   return drama
 }
 
@@ -843,7 +922,8 @@ export function deleteDramaProject(id) {
     state.activeDramaId = state.dramas[0]?.id || ''
     state.activeEpisodeId = ''
   }
-  persistDramas()
+  save(LS.dramas, state.dramas)
+  deleteCollectionItemFromServer('dramas', id)
 }
 
 export function openSkillInWorkshop(skillId) {
@@ -1011,6 +1091,7 @@ export function addHistoryToGallery(item) {
   }
   state.gallery.unshift(g)
   save(LS.gallery, state.gallery)
+  syncCollectionItemToServer('gallery', g)
   toast('已加入素材库')
   return g
 }
@@ -1019,6 +1100,7 @@ export function pushGalleryItem(item) {
   const g = { id: uid('g'), kind: item.kind || 'image', tags: [], favorite: false, createdAt: nowIso(), ...item }
   state.gallery.unshift(g)
   save(LS.gallery, state.gallery)
+  syncCollectionItemToServer('gallery', g)
   return g
 }
 
@@ -1026,6 +1108,7 @@ export function removeGalleryItem(item) {
   const i = state.gallery.findIndex((x) => x.id === item.id)
   if (i >= 0) state.gallery.splice(i, 1)
   save(LS.gallery, state.gallery)
+  if (item?.id) deleteCollectionItemFromServer('gallery', item.id)
 }
 
 export function toggleGalleryFavorite(item) {
@@ -1033,10 +1116,15 @@ export function toggleGalleryFavorite(item) {
   const h = state.history.find((x) => x.id === item.historyId)
   if (h) h.favorite = item.favorite
   save(LS.gallery, state.gallery)
+  syncCollectionItemToServer('gallery', item)
   toast(item.favorite ? '已收藏' : '已取消收藏', 'info', 1400)
 }
 
-export function updateGalleryTags(item, tags) { item.tags = tags; save(LS.gallery, state.gallery) }
+export function updateGalleryTags(item, tags) {
+  item.tags = tags
+  save(LS.gallery, state.gallery)
+  syncCollectionItemToServer('gallery', item)
+}
 
 /* ------------------------------ 图像生成 ------------------------------ */
 
@@ -1316,12 +1404,13 @@ export function createCanvas(title = '未命名画布', nodes = [], edges = []) 
   state.canvases.unshift(c)
   setActiveCanvas(c.id)
   save(LS.canvases, state.canvases)
+  syncCollectionItemToServer('canvases', c)
   return c
 }
 
 export function updateCanvasTitle(id, title) {
   const c = state.canvases.find((x) => x.id === id)
-  if (c) { c.title = title; c.updatedAt = nowIso(); save(LS.canvases, state.canvases) }
+  if (c) { c.title = title; c.updatedAt = nowIso(); save(LS.canvases, state.canvases); syncCollectionItemToServer('canvases', c) }
 }
 
 export function deleteCanvas(id) {
@@ -1329,6 +1418,7 @@ export function deleteCanvas(id) {
   if (i >= 0) state.canvases.splice(i, 1)
   if (state.activeCanvasId === id) setActiveCanvas(state.canvases[0]?.id || '')
   save(LS.canvases, state.canvases)
+  deleteCollectionItemFromServer('canvases', id)
 }
 
 export function openCanvas() { state.view = 'canvas'; state.mobileSidebar = false }
