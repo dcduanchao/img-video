@@ -95,6 +95,147 @@ export function createDatabase(dbPath, storageDir) {
       data       TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_dramas_updated ON dramas(updated_at DESC);
+
+    /* ---------- 长篇小说 / 服务端流水线规范化分表（Phase 1） ---------- */
+    CREATE TABLE IF NOT EXISTS novel_projects (
+      id               TEXT PRIMARY KEY,
+      title            TEXT NOT NULL DEFAULT '',
+      style_id         TEXT NOT NULL DEFAULT 'cinematic',
+      style_prompt     TEXT NOT NULL DEFAULT '',
+      aspect           TEXT NOT NULL DEFAULT '9:16',
+      max_shot_seconds INTEGER NOT NULL DEFAULT 10,
+      world_bible      TEXT NOT NULL DEFAULT '{}',
+      volume_outline   TEXT NOT NULL DEFAULT '[]',
+      episode_outline  TEXT NOT NULL DEFAULT '[]',
+      created_at       TEXT NOT NULL,
+      updated_at       TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_novel_projects_updated ON novel_projects(updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS novel_chapters (
+      id            TEXT PRIMARY KEY,
+      project_id    TEXT NOT NULL,
+      chapter_index INTEGER NOT NULL,
+      title         TEXT NOT NULL DEFAULT '',
+      raw_text      TEXT NOT NULL DEFAULT '',
+      char_count    INTEGER NOT NULL DEFAULT 0,
+      summary       TEXT NOT NULL DEFAULT '',
+      events_json   TEXT NOT NULL DEFAULT '[]',
+      entities_json TEXT NOT NULL DEFAULT '[]',
+      status        TEXT NOT NULL DEFAULT 'raw',
+      created_at    TEXT NOT NULL,
+      updated_at    TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_novel_chapters_proj_idx ON novel_chapters(project_id, chapter_index);
+
+    CREATE TABLE IF NOT EXISTS story_scenes (
+      id                    TEXT PRIMARY KEY,
+      project_id            TEXT NOT NULL,
+      episode_num           INTEGER NOT NULL,
+      scene_num             INTEGER NOT NULL,
+      scene_code            TEXT NOT NULL DEFAULT '',
+      title                 TEXT NOT NULL DEFAULT '',
+      outline               TEXT NOT NULL DEFAULT '',
+      script_text           TEXT NOT NULL DEFAULT '',
+      summary               TEXT NOT NULL DEFAULT '',
+      location_variant_id   TEXT NOT NULL DEFAULT '',
+      character_variant_ids TEXT NOT NULL DEFAULT '[]',
+      prop_ids              TEXT NOT NULL DEFAULT '[]',
+      status                TEXT NOT NULL DEFAULT 'draft',
+      updated_at            TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_story_scenes_proj_ep_sc ON story_scenes(project_id, episode_num, scene_num);
+
+    CREATE TABLE IF NOT EXISTS story_assets (
+      id           TEXT PRIMARY KEY,
+      project_id   TEXT NOT NULL,
+      code         TEXT NOT NULL,
+      kind         TEXT NOT NULL DEFAULT 'character',
+      name         TEXT NOT NULL DEFAULT '',
+      aliases_json TEXT NOT NULL DEFAULT '[]',
+      base_prompt  TEXT NOT NULL DEFAULT '',
+      ref_asset_id TEXT NOT NULL DEFAULT '',
+      ref_url      TEXT NOT NULL DEFAULT '',
+      voice_id     TEXT NOT NULL DEFAULT '',
+      meta_json    TEXT NOT NULL DEFAULT '{}',
+      updated_at   TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_story_assets_proj_code ON story_assets(project_id, code);
+
+    CREATE TABLE IF NOT EXISTS story_asset_variants (
+      id           TEXT PRIMARY KEY,
+      project_id   TEXT NOT NULL,
+      asset_id     TEXT NOT NULL,
+      code         TEXT NOT NULL,
+      label        TEXT NOT NULL DEFAULT '',
+      prompt_delta TEXT NOT NULL DEFAULT '',
+      ref_asset_id TEXT NOT NULL DEFAULT '',
+      ref_url      TEXT NOT NULL DEFAULT '',
+      updated_at   TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_story_variants_proj_code ON story_asset_variants(project_id, code);
+    CREATE INDEX IF NOT EXISTS idx_story_variants_asset ON story_asset_variants(asset_id);
+
+    CREATE TABLE IF NOT EXISTS story_states (
+      id          TEXT PRIMARY KEY,
+      project_id  TEXT NOT NULL,
+      episode_num INTEGER NOT NULL DEFAULT 0,
+      scene_num   INTEGER NOT NULL DEFAULT 0,
+      entity_code TEXT NOT NULL DEFAULT '',
+      state_type  TEXT NOT NULL DEFAULT 'character_state',
+      content     TEXT NOT NULL DEFAULT '',
+      resolved    INTEGER NOT NULL DEFAULT 0,
+      created_at  TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_story_states_proj_ep ON story_states(project_id, episode_num, scene_num);
+
+    CREATE TABLE IF NOT EXISTS story_shots (
+      id                    TEXT PRIMARY KEY,
+      project_id            TEXT NOT NULL,
+      scene_id              TEXT NOT NULL DEFAULT '',
+      episode_num           INTEGER NOT NULL,
+      scene_num             INTEGER NOT NULL,
+      shot_index            INTEGER NOT NULL,
+      shot_code             TEXT NOT NULL DEFAULT '',
+      location_variant_id   TEXT NOT NULL DEFAULT '',
+      character_variant_ids TEXT NOT NULL DEFAULT '[]',
+      prop_ids              TEXT NOT NULL DEFAULT '[]',
+      duration              INTEGER NOT NULL DEFAULT 5,
+      camera                TEXT NOT NULL DEFAULT '',
+      action                TEXT NOT NULL DEFAULT '',
+      dialogue              TEXT NOT NULL DEFAULT '',
+      prompt                TEXT NOT NULL DEFAULT '',
+      keyframe_url          TEXT NOT NULL DEFAULT '',
+      video_url             TEXT NOT NULL DEFAULT '',
+      last_frame_url        TEXT NOT NULL DEFAULT '',
+      status                TEXT NOT NULL DEFAULT 'draft',
+      data_json             TEXT NOT NULL DEFAULT '{}',
+      updated_at            TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_story_shots_proj_ep_sc ON story_shots(project_id, episode_num, scene_num, shot_index);
+
+    CREATE TABLE IF NOT EXISTS pipeline_tasks (
+      id               TEXT PRIMARY KEY,
+      project_id       TEXT NOT NULL DEFAULT '',
+      kind             TEXT NOT NULL,
+      status           TEXT NOT NULL DEFAULT 'queued',
+      priority         INTEGER NOT NULL DEFAULT 0,
+      payload_json     TEXT NOT NULL DEFAULT '{}',
+      checkpoint_json  TEXT NOT NULL DEFAULT '{}',
+      result_json      TEXT NOT NULL DEFAULT 'null',
+      progress_current INTEGER NOT NULL DEFAULT 0,
+      progress_total   INTEGER NOT NULL DEFAULT 0,
+      progress_msg     TEXT NOT NULL DEFAULT '',
+      error            TEXT NOT NULL DEFAULT '',
+      attempts         INTEGER NOT NULL DEFAULT 0,
+      max_attempts     INTEGER NOT NULL DEFAULT 3,
+      created_at       TEXT NOT NULL,
+      started_at       TEXT NOT NULL DEFAULT '',
+      finished_at      TEXT NOT NULL DEFAULT '',
+      updated_at       TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pipeline_tasks_status ON pipeline_tasks(status, priority DESC, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_pipeline_tasks_proj ON pipeline_tasks(project_id, created_at DESC);
   `)
 
   function withTx(fn) {
@@ -382,11 +523,260 @@ export function createDatabase(dbPath, storageDir) {
     }
   }
 
+  /* ------------------------------ 长篇流水线 & 后台任务 DAO ------------------------------ */
+
+  function rowToTask(r) {
+    if (!r) return null
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      kind: r.kind,
+      status: r.status,
+      priority: r.priority,
+      payload: safeJsonParse(r.payload_json, {}),
+      checkpoint: safeJsonParse(r.checkpoint_json, {}),
+      result: safeJsonParse(r.result_json, null),
+      progressCurrent: r.progress_current,
+      progressTotal: r.progress_total,
+      progressMsg: r.progress_msg,
+      error: r.error,
+      attempts: r.attempts,
+      maxAttempts: r.max_attempts,
+      createdAt: r.created_at,
+      startedAt: r.started_at,
+      finishedAt: r.finished_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  function createPipelineTask({ id, projectId = '', kind, payload = {}, priority = 0, maxAttempts = 3 }) {
+    const taskId = String(id || `task_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`)
+    const now = nowIso()
+    db.prepare(`
+      INSERT INTO pipeline_tasks (
+        id, project_id, kind, status, priority, payload_json, checkpoint_json, result_json,
+        progress_current, progress_total, progress_msg, error, attempts, max_attempts,
+        created_at, started_at, finished_at, updated_at
+      ) VALUES (?, ?, ?, 'queued', ?, ?, '{}', 'null', 0, 0, '已加入后台队列', '', 0, ?, ?, '', '', ?)
+    `).run(taskId, String(projectId || ''), String(kind), Number(priority) || 0, JSON.stringify(payload ?? {}), Math.max(1, Number(maxAttempts) || 3), now, now)
+    return getPipelineTask(taskId)
+  }
+
+  function getPipelineTask(id) {
+    return rowToTask(db.prepare('SELECT * FROM pipeline_tasks WHERE id = ?').get(String(id || '')))
+  }
+
+  function listPipelineTasks({ projectId = '', status = '', limit = 50 } = {}) {
+    const clauses = []
+    const params = []
+    if (projectId) { clauses.push('project_id = ?'); params.push(String(projectId)) }
+    if (status) { clauses.push('status = ?'); params.push(String(status)) }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''
+    const cap = Math.max(1, Math.min(200, Number(limit) || 50))
+    const rows = db.prepare(`SELECT * FROM pipeline_tasks ${where} ORDER BY created_at DESC LIMIT ?`).all(...params, cap)
+    return rows.map(rowToTask)
+  }
+
+  function updatePipelineTask(id, patch = {}) {
+    const cur = getPipelineTask(id)
+    if (!cur) return null
+    const now = nowIso()
+    const next = {
+      status: patch.status ?? cur.status,
+      checkpoint: patch.checkpoint !== undefined ? patch.checkpoint : cur.checkpoint,
+      result: patch.result !== undefined ? patch.result : cur.result,
+      progressCurrent: patch.progressCurrent !== undefined ? Number(patch.progressCurrent) || 0 : cur.progressCurrent,
+      progressTotal: patch.progressTotal !== undefined ? Number(patch.progressTotal) || 0 : cur.progressTotal,
+      progressMsg: patch.progressMsg !== undefined ? String(patch.progressMsg) : cur.progressMsg,
+      error: patch.error !== undefined ? String(patch.error) : cur.error,
+      attempts: patch.attempts !== undefined ? Number(patch.attempts) || 0 : cur.attempts,
+      startedAt: patch.startedAt !== undefined ? String(patch.startedAt) : cur.startedAt,
+      finishedAt: patch.finishedAt !== undefined ? String(patch.finishedAt) : cur.finishedAt,
+    }
+    db.prepare(`
+      UPDATE pipeline_tasks
+      SET status = ?, checkpoint_json = ?, result_json = ?, progress_current = ?, progress_total = ?,
+          progress_msg = ?, error = ?, attempts = ?, started_at = ?, finished_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      next.status,
+      JSON.stringify(next.checkpoint ?? {}),
+      JSON.stringify(next.result ?? null),
+      next.progressCurrent,
+      next.progressTotal,
+      next.progressMsg,
+      next.error,
+      next.attempts,
+      next.startedAt,
+      next.finishedAt,
+      now,
+      cur.id,
+    )
+    return getPipelineTask(cur.id)
+  }
+
+  function claimNextQueuedTask() {
+    return withTx(() => {
+      const row = db.prepare(`
+        SELECT * FROM pipeline_tasks
+        WHERE status = 'queued'
+        ORDER BY priority DESC, created_at ASC
+        LIMIT 1
+      `).get()
+      if (!row) return null
+      const now = nowIso()
+      db.prepare(`
+        UPDATE pipeline_tasks
+        SET status = 'running', attempts = attempts + 1, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END,
+            error = '', updated_at = ?
+        WHERE id = ? AND status = 'queued'
+      `).run(now, now, row.id)
+      return getPipelineTask(row.id)
+    })
+  }
+
+  function requeueInterruptedTasks() {
+    const now = nowIso()
+    const rows = db.prepare("SELECT id FROM pipeline_tasks WHERE status = 'running'").all()
+    if (!rows.length) return 0
+    db.prepare(`
+      UPDATE pipeline_tasks
+      SET status = 'queued', progress_msg = '服务重启，准备从断点恢复…', updated_at = ?
+      WHERE status = 'running'
+    `).run(now)
+    return rows.length
+  }
+
+  /* ------------------------------ 长篇项目 / 场次 / 资产 / 状态查询 ------------------------------ */
+
+  function getNovelProject(id) {
+    const r = db.prepare('SELECT * FROM novel_projects WHERE id = ?').get(String(id || ''))
+    if (!r) return null
+    return {
+      id: r.id,
+      title: r.title,
+      styleId: r.style_id,
+      stylePrompt: r.style_prompt,
+      aspect: r.aspect,
+      maxShotSeconds: r.max_shot_seconds,
+      worldBible: safeJsonParse(r.world_bible, {}),
+      volumeOutline: safeJsonParse(r.volume_outline, []),
+      episodeOutline: safeJsonParse(r.episode_outline, []),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  function upsertNovelProject(proj) {
+    const now = nowIso()
+    const id = String(proj.id || `np_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`)
+    const existing = getNovelProject(id)
+    db.prepare(`
+      INSERT INTO novel_projects (id, title, style_id, style_prompt, aspect, max_shot_seconds, world_bible, volume_outline, episode_outline, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title, style_id = excluded.style_id, style_prompt = excluded.style_prompt,
+        aspect = excluded.aspect, max_shot_seconds = excluded.max_shot_seconds,
+        world_bible = excluded.world_bible, volume_outline = excluded.volume_outline,
+        episode_outline = excluded.episode_outline, updated_at = excluded.updated_at
+    `).run(
+      id,
+      String(proj.title ?? existing?.title ?? '未命名长篇'),
+      String(proj.styleId ?? existing?.styleId ?? 'cinematic'),
+      String(proj.stylePrompt ?? existing?.stylePrompt ?? ''),
+      String(proj.aspect ?? existing?.aspect ?? '9:16'),
+      Number(proj.maxShotSeconds ?? existing?.maxShotSeconds ?? 10) || 10,
+      JSON.stringify(proj.worldBible ?? existing?.worldBible ?? {}),
+      JSON.stringify(proj.volumeOutline ?? existing?.volumeOutline ?? []),
+      JSON.stringify(proj.episodeOutline ?? existing?.episodeOutline ?? []),
+      existing?.createdAt || now,
+      now,
+    )
+    return getNovelProject(id)
+  }
+
+  function listStoryAssets(projectId) {
+    const assets = db.prepare('SELECT * FROM story_assets WHERE project_id = ? ORDER BY code ASC').all(String(projectId || ''))
+    const variants = db.prepare('SELECT * FROM story_asset_variants WHERE project_id = ? ORDER BY code ASC').all(String(projectId || ''))
+    const varMap = new Map()
+    for (const v of variants) {
+      if (!varMap.has(v.asset_id)) varMap.set(v.asset_id, [])
+      varMap.get(v.asset_id).push({
+        id: v.id,
+        projectId: v.project_id,
+        assetId: v.asset_id,
+        code: v.code,
+        label: v.label,
+        promptDelta: v.prompt_delta,
+        refAssetId: v.ref_asset_id,
+        refUrl: v.ref_url,
+        updatedAt: v.updated_at,
+      })
+    }
+    return assets.map((a) => ({
+      id: a.id,
+      projectId: a.project_id,
+      code: a.code,
+      kind: a.kind,
+      name: a.name,
+      aliases: safeJsonParse(a.aliases_json, []),
+      basePrompt: a.base_prompt,
+      refAssetId: a.ref_asset_id,
+      refUrl: a.ref_url,
+      voiceId: a.voice_id,
+      meta: safeJsonParse(a.meta_json, {}),
+      variants: varMap.get(a.id) || [],
+      updatedAt: a.updated_at,
+    }))
+  }
+
+  function getStoryScene(projectId, episodeNum, sceneNum) {
+    const r = db.prepare('SELECT * FROM story_scenes WHERE project_id = ? AND episode_num = ? AND scene_num = ?')
+      .get(String(projectId || ''), Number(episodeNum) || 0, Number(sceneNum) || 0)
+    if (!r) return null
+    return {
+      id: r.id,
+      projectId: r.project_id,
+      episodeNum: r.episode_num,
+      sceneNum: r.scene_num,
+      sceneCode: r.scene_code,
+      title: r.title,
+      outline: r.outline,
+      scriptText: r.script_text,
+      summary: r.summary,
+      locationVariantId: r.location_variant_id,
+      characterVariantIds: safeJsonParse(r.character_variant_ids, []),
+      propIds: safeJsonParse(r.prop_ids, []),
+      status: r.status,
+      updatedAt: r.updated_at,
+    }
+  }
+
+  function listStoryStates(projectId, { upToEpisode = 999999, unresolvedOnly = false } = {}) {
+    const extra = unresolvedOnly ? ' AND resolved = 0' : ''
+    return db.prepare(`
+      SELECT * FROM story_states
+      WHERE project_id = ? AND episode_num <= ?${extra}
+      ORDER BY episode_num ASC, scene_num ASC, created_at ASC
+    `).all(String(projectId || ''), Number(upToEpisode) || 999999).map((r) => ({
+      id: r.id,
+      projectId: r.project_id,
+      episodeNum: r.episode_num,
+      sceneNum: r.scene_num,
+      entityCode: r.entity_code,
+      stateType: r.state_type,
+      content: r.content,
+      resolved: Boolean(r.resolved),
+      createdAt: r.created_at,
+    }))
+  }
+
   migrateLegacyJson()
 
   return {
     db,
     dbPath,
+    withTx,
     getKv,
     setKv,
     listCollection,
@@ -402,6 +792,18 @@ export function createDatabase(dbPath, storageDir) {
     getStats,
     clearAll,
     getOrCreateSessionSecret,
+    // Phase 1: 规范化长篇表 & 持久化后台任务
+    createPipelineTask,
+    getPipelineTask,
+    listPipelineTasks,
+    updatePipelineTask,
+    claimNextQueuedTask,
+    requeueInterruptedTasks,
+    getNovelProject,
+    upsertNovelProject,
+    listStoryAssets,
+    getStoryScene,
+    listStoryStates,
     close: () => db.close(),
   }
 }

@@ -1,5 +1,5 @@
 # Stage 1: 构建 Vue 3 前端
-FROM node:22-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
 
 COPY package*.json ./
@@ -10,8 +10,8 @@ COPY public ./public
 COPY src ./src
 RUN npm run build
 
-# Stage 2: 轻量生产运行镜像（仅依赖 Node 22+ 内置模块与 ffmpeg）
-FROM node:22-bookworm-slim AS runner
+# Stage 2: 轻量生产运行镜像（仅依赖 Node 24 内置模块与 ffmpeg）
+FROM node:24-bookworm-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production \

@@ -13,6 +13,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
+import { createTaskRunner } from './server/taskRunner.mjs'
+import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const PORT = Number(process.env.PORT || 8787)
@@ -88,6 +90,7 @@ if (fs.existsSync(SKILLS_BUILTIN_DIR)) {
 
 const dbStore = createDatabase(DB_PATH, STORAGE)
 const SESSION_SECRET = dbStore.getOrCreateSessionSecret()
+const taskRunner = createTaskRunner(dbStore, { concurrency: Number(process.env.TASK_CONCURRENCY || 2) })
 
 function resolveMediaBin(name, envKey) {
   const fromEnv = String(process.env[envKey] || '').trim()
@@ -1040,6 +1043,7 @@ const server = http.createServer(async (req, res) => {
         authRequired: Boolean(ACCESS_TOKEN),
         authenticated: isAuthenticated(req),
         version: '1.0.0',
+        nodeVersion: process.version,
         time: Date.now(),
       })
     }
@@ -1083,6 +1087,72 @@ const server = http.createServer(async (req, res) => {
       const assetId = decodeURIComponent(p.slice('/api/assets/'.length))
       return handleAssetDelete(req, res, assetId)
     }
+    if (p === '/api/tasks/stream' && req.method === 'GET') {
+      const taskId = urlObj.searchParams.get('taskId') || ''
+      const projectId = urlObj.searchParams.get('projectId') || ''
+      taskRunner.attachSseClient(req, res, { taskId, projectId })
+      return
+    }
+    if (p === '/api/tasks' && req.method === 'GET') {
+      const projectId = urlObj.searchParams.get('projectId') || ''
+      const status = urlObj.searchParams.get('status') || ''
+      const limit = Number(urlObj.searchParams.get('limit') || 50)
+      return sendJson(res, 200, { ok: true, tasks: taskRunner.listTasks({ projectId, status, limit }) })
+    }
+    if (p === '/api/tasks' && req.method === 'POST') {
+      const body = await readJson(req)
+      try {
+        const task = taskRunner.enqueueTask({
+          projectId: body?.projectId || '',
+          kind: body?.kind || '',
+          payload: body?.payload || {},
+          priority: body?.priority || 0,
+          maxAttempts: body?.maxAttempts || 3,
+        })
+        return sendJson(res, 201, { ok: true, task })
+      } catch (err) {
+        return sendJson(res, 400, { error: String(err.message || err) })
+      }
+    }
+    if (p.startsWith('/api/tasks/')) {
+      const rest = p.slice('/api/tasks/'.length).split('/').map((s) => decodeURIComponent(s))
+      const taskId = rest[0] || ''
+      if (rest.length === 1 && req.method === 'GET') {
+        const task = taskRunner.getTask(taskId)
+        if (!task) return sendJson(res, 404, { error: '任务不存在' })
+        return sendJson(res, 200, { ok: true, task })
+      }
+      if (rest.length === 2 && rest[1] === 'cancel' && req.method === 'POST') {
+        const task = taskRunner.cancelTask(taskId)
+        if (!task) return sendJson(res, 404, { error: '任务不存在' })
+        return sendJson(res, 200, { ok: true, task })
+      }
+      if (rest.length === 2 && rest[1] === 'retry' && req.method === 'POST') {
+        const task = taskRunner.retryTask(taskId)
+        if (!task) return sendJson(res, 404, { error: '任务不存在' })
+        return sendJson(res, 200, { ok: true, task })
+      }
+    }
+    if (p === '/api/context/budget' && req.method === 'POST') {
+      const body = await readJson(req)
+      const budget = computeTokenBudget(body || {})
+      const textTokens = body?.text ? estimateTokens(body.text) : 0
+      let preview = null
+      if (body?.projectId && body?.episodeNum && body?.sceneNum) {
+        try {
+          preview = assembleSceneContext(dbStore, {
+            projectId: body.projectId,
+            episodeNum: Number(body.episodeNum),
+            sceneNum: Number(body.sceneNum),
+            budget,
+          })
+        } catch (err) {
+          return sendJson(res, 400, { error: String(err.message || err) })
+        }
+      }
+      return sendJson(res, 200, { ok: true, budget, textTokens, preview })
+    }
+
     if (p === '/api/backup/db' && req.method === 'GET') return handleBackupDb(req, res)
     if (p === '/api/proxy' && req.method === 'POST') return handleProxy(req, res)
     if (p === '/api/download' && req.method === 'GET') return handleDownload(req, res, urlObj)
@@ -1123,12 +1193,14 @@ const server = http.createServer(async (req, res) => {
 })
 
 server.listen(PORT, HOST, () => {
-  console.log(`[wanxiang] API + SQLite ready on http://${HOST}:${PORT}`)
+  taskRunner.start()
+  console.log(`[wanxiang] API + SQLite ready on http://${HOST}:${PORT} (${process.version})`)
   console.log(`[wanxiang] storage=${STORAGE} db=${DB_PATH} auth=${ACCESS_TOKEN ? 'ENABLED' : 'OFF'} comfyAuth=${COMFYUI_AUTH_ENABLED ? 'ON' : 'OFF'}`)
 })
 
 function shutdown(signal) {
   console.log(`[wanxiang] received ${signal}, shutting down...`)
+  try { taskRunner.stop() } catch {}
   server.close(() => {
     try { dbStore.close() } catch {}
     process.exit(0)

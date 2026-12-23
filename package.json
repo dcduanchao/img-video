@@ -3,6 +3,9 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
   "description": "万象放映局 · Vue 3 AI 影像创作台 — 生图 / 生视频 / 无限画布工作台",
   "scripts": {
     "dev": "node scripts/dev.mjs",
