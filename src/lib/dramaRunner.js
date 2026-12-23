@@ -254,7 +254,7 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
         const raw = await chatCompletion(channel, model, [
           { role: 'system', content: system },
           { role: 'user', content: `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}` },
-        ], { temperature: 0.4, maxTokens: 16384, requireComplete: true })
+        ], { temperature: 0.4, maxTokens: 131072, requireComplete: true })
         // 拆镜不接受从残缺 JSON 内部截取出的局部对象。
         const json = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
         let parsed
