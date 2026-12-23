@@ -197,3 +197,65 @@ export function selectRelevantAssets(allAssets = [], chunkText = '') {
   })
   return matched.length ? matched : allAssets.slice(0, 12)
 }
+
+/**
+ * 将镜头中的场景名、角色名、道具名精确映射为规范化资产/变体 ID（如 L001_V2 / C001_V1 / P001）。
+ * 若镜头描述/提示词命中某个变体标签（如“红衣”“夜晚”），优先绑定该变体 ID，否则绑定默认变体或主资产 code。
+ */
+export function resolveEntityIdsForShot(storyAssets = [], shot = {}) {
+  const assets = Array.isArray(storyAssets) ? storyAssets : []
+  const contextText = `${shot.sceneName || ''} ${shot.description || ''} ${shot.videoPrompt || ''}`
+
+  function matchAsset(kind, rawName) {
+    const q = String(rawName || '').trim()
+    if (!q) return null
+    const lower = q.toLowerCase()
+    const pool = assets.filter((a) => a.kind === kind)
+    // 1. 精确匹配 code / variant code / name / alias
+    for (const a of pool) {
+      if (a.code?.toLowerCase() === lower || a.name?.toLowerCase() === lower) return { asset: a, forcedVariant: null }
+      const vHit = (a.variants || []).find((v) => v.code?.toLowerCase() === lower)
+      if (vHit) return { asset: a, forcedVariant: vHit }
+      if ((a.aliases || []).some((al) => String(al).toLowerCase() === lower)) return { asset: a, forcedVariant: null }
+    }
+    // 2. 包含匹配（如 "夜晚客栈大厅" 命中 "客栈大厅"）
+    for (const a of pool) {
+      if (a.name && (q.includes(a.name) || a.name.includes(q))) return { asset: a, forcedVariant: null }
+      if ((a.aliases || []).some((al) => al && q.includes(al))) return { asset: a, forcedVariant: null }
+    }
+    return null
+  }
+
+  function pickVariantCode(hit) {
+    if (!hit?.asset) return ''
+    if (hit.forcedVariant?.code) return hit.forcedVariant.code
+    const variants = hit.asset.variants || []
+    if (variants.length) {
+      const labelHit = variants.find((v) => v.label && contextText.includes(v.label))
+      if (labelHit?.code) return labelHit.code
+      return variants[0].code
+    }
+    return hit.asset.code
+  }
+
+  const locHit = matchAsset('location', shot.sceneName)
+  const locationVariantId = pickVariantCode(locHit) || String(shot.locationVariantId || '')
+
+  const charSet = new Set()
+  for (const cName of Array.isArray(shot.characters) ? shot.characters : []) {
+    const code = pickVariantCode(matchAsset('character', cName))
+    if (code) charSet.add(code)
+  }
+
+  const propSet = new Set()
+  for (const pName of Array.isArray(shot.props) ? shot.props : []) {
+    const hit = matchAsset('prop', pName)
+    if (hit?.asset?.code) propSet.add(hit.asset.code)
+  }
+
+  return {
+    locationVariantId,
+    characterVariantIds: [...charSet],
+    propIds: [...propSet],
+  }
+}

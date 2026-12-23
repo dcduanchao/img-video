@@ -9,7 +9,7 @@
 import crypto from 'node:crypto'
 import { computeTokenBudget, estimateTokens } from './context.mjs'
 import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb } from './llm.mjs'
-import { assetDescription, selectRelevantAssets } from './storyMemory.mjs'
+import { assetDescription, selectRelevantAssets, resolveEntityIdsForShot } from './storyMemory.mjs'
 
 const nowIso = () => new Date().toISOString()
 
@@ -302,9 +302,16 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     }
     applyAutoChain(merged, p.autoChainSameScene !== false)
 
-    // 1. 逐镜落库 story_shots 规范表
+    // 1. 逐镜落库 story_shots 规范表（解析并绑定真实资产/变体 ID，如 L001_V2 / C001_V1 / P001）
     const projectId = String(p.projectId || p.dramaId || '')
     const epNum = Number(p.episodeNum) || 1
+    const storyAssets = projectId ? dbStore.listStoryAssets(projectId) : []
+    for (const s of merged) {
+      const ids = resolveEntityIdsForShot(storyAssets, s)
+      s.locationVariantId = ids.locationVariantId
+      s.characterVariantIds = ids.characterVariantIds
+      s.propIds = ids.propIds
+    }
     if (projectId) {
       dbStore.withTx(() => {
         dbStore.db.prepare('DELETE FROM story_shots WHERE project_id = ? AND episode_num = ?').run(projectId, epNum)
@@ -320,7 +327,9 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
           const shotCode = `E${String(epNum).padStart(2, '0')}_${String(idx + 1).padStart(3, '0')}`
           ins.run(
             s.id, projectId, String(p.sceneId || ''), epNum, 1, idx + 1, shotCode,
-            s.sceneName || '', JSON.stringify(s.characters || []), JSON.stringify(s.props || []),
+            s.locationVariantId || s.sceneName || '',
+            JSON.stringify(s.characterVariantIds?.length ? s.characterVariantIds : (s.characters || [])),
+            JSON.stringify(s.propIds?.length ? s.propIds : (s.props || [])),
             s.duration || 5, `${s.shotSize || ''} ${s.cameraMove || ''}`.trim(), s.description || '',
             s.dialogue || '', s.videoPrompt || '', JSON.stringify(s), now,
           )
