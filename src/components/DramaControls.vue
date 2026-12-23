@@ -1,22 +1,30 @@
 <script setup>
+import { computed } from 'vue'
+import { isComfyChannelId } from '../lib/concurrency.js'
 import ModelPicker from './ModelPicker.vue'
-import { textGroups } from '../store.js'
-defineProps({ project: Object, episode: Object, hosts: Array, jobs: Array, text: Object, working: Function })
+import { state, resolveChoice, textGroups, imageGroups, videoGroups } from '../store.js'
+const props = defineProps({ project: Object, episode: Object, hosts: Array, jobs: Array, text: Object, working: Function })
+const imageChoice = computed(() => resolveChoice(imageGroups.value, props.episode?.imageModel, state.settings.defaultImage))
+const videoChoice = computed(() => resolveChoice(videoGroups.value, props.episode?.videoModel, state.settings.defaultVideo))
+const autoKinds = computed(() => [
+  ...(isComfyChannelId(imageChoice.value?.channelId) ? ['imageHost'] : []),
+  ...(isComfyChannelId(videoChoice.value?.channelId) ? ['videoHost'] : []),
+])
 defineEmits(['resume', 'forget', 'resume-all', 'inspect-all'])
 </script>
 <template>
 <details class="production" :open="!!jobs.length">
-  <summary>本地制作设置 · {{ project.autoRoute ? '自动选流' : '手动选流' }} · {{ jobs.length }} 个 ComfyUI 任务</summary>
+  <summary>本地制作设置 · {{ project.autoRoute && autoKinds.length ? 'ComfyUI 自动选流' : '跟随顶栏模型' }} · {{ jobs.length }} 个 ComfyUI 任务</summary>
   <div class="prod-row">
-    <label><input type="checkbox" v-model="project.autoRoute" /> 自动选择 ComfyUI 工作流</label>
-    <template v-if="project.autoRoute">
-      <label v-for="key in ['imageHost','videoHost']" :key="key">{{ key === 'imageHost' ? '生图' : '视频' }}
+    <label><input type="checkbox" v-model="project.autoRoute" :disabled="!autoKinds.length" /> 仅 ComfyUI 渠道自动选择工作流</label>
+    <template v-if="project.autoRoute && autoKinds.length">
+      <label v-for="key in autoKinds" :key="key">{{ key === 'imageHost' ? '生图' : '视频' }}
         <select v-model="project[key]" class="input sm">
           <option value="">空闲实例</option>
           <option v-for="h in hosts" :key="h.url" :value="h.url">{{ h.name }}</option>
         </select>
       </label>
-      <small>按实例分配，单镜和资产手选优先。首尾帧模式可用 FL2VA，多图用 Ref2VA。</small>
+      <small>仅顶栏选 ComfyUI 时生效。GPT-Image 等其他渠道严格跟随顶栏，已提交任务仍在原实例运行。</small>
     </template>
   </div>
   <div class="prod-row" v-if="episode.step === 'video'">

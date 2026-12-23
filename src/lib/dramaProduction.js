@@ -1,5 +1,5 @@
 import { autoDetectMapping, parseWorkflowJson, validateImageBindings } from './comfyui.js'
-import { parseComfyEndpoints } from './concurrency.js'
+import { isComfyChannelId, parseComfyEndpoints } from './concurrency.js'
 import { chatCompletion } from './api.js'
 import { parseLlmJson } from './dramaRunner.js'
 
@@ -28,7 +28,7 @@ export function workflowProfile(wf) {
   return { wf, graph, video, ref, fl, edit, nodes }
 }
 
-// 手动指定单镜模型时由调用方跳过自动选择。自动模式只选已启用、能绑定实际输入的工作流。
+// 只有显式选择 ComfyUI 渠道且开启自动选流时，才按输入选择工作流。自动模式只选已启用、能绑定实际输入的工作流。
 export function routeWorkflow(config, project, { video = false, count = 0, first = false, last = false }) {
   if (!project.autoRoute) return null
   if (!config?.enabled) throw new Error('请启用 ComfyUI 或关闭自动选流')
@@ -58,6 +58,17 @@ export function routeWorkflow(config, project, { video = false, count = 0, first
   const host = parseComfyEndpoints(config).find(e => e.url === url)
   if (url && !host) throw new Error('绑定的 ComfyUI 实例已移除，请重新分配')
   return { channelId: host?.id || '__comfyui__', model: wf.name, ...(candidates[0].pictureTags ? { pictureTags: true } : {}) }
+}
+
+/** 顶栏渠道是硬约束：云端/API 模型不能被自动选流切到 ComfyUI。 */
+export function resolveDramaRoute(config, project, primary, inputs = {}) {
+  if (!primary?.channelId || !primary?.model || !isComfyChannelId(primary.channelId)) return primary
+  if (!project?.autoRoute) return primary
+  // 顶栏明确指定实例时，优先使用该实例；只有自动池才允许项目级实例选择。
+  const host = parseComfyEndpoints(config).find(e => e.id === primary.channelId)
+  if (primary.channelId !== '__comfyui__' && !host) throw new Error('顶栏选择的 ComfyUI 实例已移除，请重新选择')
+  const hostKey = inputs.video ? 'videoHost' : 'imageHost'
+  return routeWorkflow(config, host ? { ...project, [hostKey]: host.url } : project, inputs) || primary
 }
 
 export function combineShots(shots, id) {

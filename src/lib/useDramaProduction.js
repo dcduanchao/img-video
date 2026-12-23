@@ -1,7 +1,7 @@
 import { computed, reactive } from 'vue'
 import { state, findChannel, persistDramas, recoverDramaJob, srcOf, toast, uid, runImageGeneration } from '../store.js'
 import { parseComfyEndpoints } from './concurrency.js'
-import { combineShots, reviewVideo, routeWorkflow, skillText, snapshotLook } from './dramaProduction.js'
+import { combineShots, reviewVideo, resolveDramaRoute, skillText, snapshotLook } from './dramaProduction.js'
 import { prepareShotVideoPayload } from './dramaRunner.js'
 
 const busy = reactive(new Set())
@@ -27,7 +27,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     } finally { busy.delete(owner.id) }
   }
   function route(owner, fallback, inputs) {
-    return routeWorkflow(state.settings.comfyui, project.value, inputs) || fallback
+    return resolveDramaRoute(state.settings.comfyui, project.value, fallback, inputs)
   }
   function checkpoint(owner, field, choice, depth = 0) {
     if (owner.pendingJob) throw new Error('已有未完成任务，请恢复或解除关联')
