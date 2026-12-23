@@ -22,19 +22,18 @@ builtin: true
 8. **同时生成首帧图提示词（keyframePrompt）**：用于「先出首帧图再图生视频（I2V）」模式，描述该镜头开场第 1 帧的静态画面构图。
 9. **精炼输出防截断**：每个分镜的 `description` / `keyframePrompt` / `videoPrompt` 尽量凝练（单字段 60~180 字），直接输出最终 JSON，**不要在思考过程中重复草拟完整 JSON**。
 
-10. 每镜填写 transition，仅同场景同机位且动作连续时用 CONTINUE，反打用 REVERSE_SHOT，换场用 SCENE_CHANGE，其他情况用 CUT。参考图按资产标准名列出，不添加后缀。\n\n# 输出格式（严格合法 JSON，不要多余解释）
+# 输出格式（严格合法 JSON，不要多余解释）
 ```json
 {
   "clips": [
     {
       "clipId": 1,
       "duration": 10,
-      "referenceImages": ["角色A", "场景名"],
+      "referenceImages": ["角色A设定表", "场景名空镜图"],
       "shots": [
         {
           "title": "简短镜头标题（4~10字）",
           "startAt": "00:00.000",
-          "transition": "CUT",
           "sceneName": "场景名",
           "characters": ["角色A"],
           "props": ["道具A"],
@@ -52,3 +51,9 @@ builtin: true
   ]
 }
 ```
+
+# 补充规则（2026-12-22《深夜便利店》质检复盘）
+10. **道具在场表（prop ledger）**：每个 shot 必须声明关键道具的 `presence`（in-frame / off-frame / not-yet-introduced）、画面位置和状态（取自资产表 `states`）。叙事道具一旦引入，后续镜头要么在场、要么在 description 里写明它此刻在哪（如「红伞斜靠柜台左侧，画面边缘可见」），不许无声消失——实测红伞 #3 后再未出现，叙事链断裂。
+11. **视线落点必须入画**：写「视线落向某道具/某人」时，该目标必须同时出现在画面内（可虚焦），否则改写为看向画外并注明方向。
+12. **开场主体锁定**：每个 clip 的 `blocking` 必须以「开场主体：角色X，景别，画面位置」开头；接戏镜头开场主体必须是分镜指定的人，不许用上一镜的人物侧脸开场（实测 #9 应为陈默却以林晚侧脸开场）。
+13. **状态变化只发生一次且写明时刻**：道具状态切换（撑开→收起、拿起→放下）在哪个 shot、哪一秒发生，写进该 shot 的 description；其余 shot 保持状态不变并在 prop ledger 里复述。
