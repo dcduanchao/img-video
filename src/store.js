@@ -1190,6 +1190,7 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
   const taskId = uid('imgtask')
   state.tasks.unshift({ id: taskId, kind: 'image', status: 'running', prompt: clean, model, channelName: channel.name, startedAt: Date.now(), count })
   try {
+    onProgress?.('准备输入素材…',{phase:'preparing',model})
     const payloadRefs = await Promise.all(refs.map(refToPayload))
     let results = []
     const batchStart = Date.now()
@@ -1206,13 +1207,13 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       }
       const hasBatchMap = Boolean(wf.mapping?.batchSizePath || String(wf.jsonText || '').includes('{{batch_size}}'))
       const runOneComfy = async (n) => {
-        onProgress?.('正在检测在线 ComfyUI 实例及所需节点…')
+        onProgress?.('正在检测在线 ComfyUI 实例及所需节点…',{phase:'preparing',model})
         const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
-          onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
+          onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`,{phase:'queued',model})
         }, model, requiredNodeTypes)
         try {
           const startedAt = Date.now(), usedChannelName = labelOf(slot.url)
-          onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedChannelName}…`)
+          onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedChannelName}…`,{phase:'running',host:usedChannelName,model})
           const images = await requestComfyImages({ ...comfy, apiUrl: slot.url }, wf, clean, { ratio, quality, count: n, detail, comfyOverrides, onSubmitted }, payloadRefs)
           return images.map(r=>({...r, usedChannelName, elapsedMs:Math.max(1,Date.now()-startedAt)}))
         } finally {
@@ -1230,11 +1231,11 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       const maxConc = modelConcurrencyLimit(channel, model)
       const runOneCloud = async () => {
         const release = await acquireModelLane(channel, model, (pos) => {
-          onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
+          onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`,{phase:'queued',host:channel.name,model})
         })
         try {
           const startedAt = Date.now()
-          onProgress?.('正在生图…')
+          onProgress?.('正在生图…',{phase:'running',host:channel.name,model})
           const arr = await requestImages(channel, model, clean, { ratio, quality, count: 1, detail, extraParams }, payloadRefs)
           return {...arr[0], usedChannelName:channel.name, elapsedMs:Math.max(1,Date.now()-startedAt)}
         } finally {
@@ -1244,6 +1245,7 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
       results = await Promise.all(Array.from({ length: count }, () => runOneCloud()))
     }
     const elapsedMs = Math.max(1, Date.now() - batchStart)
+    onProgress?.('生成成功，正在下载并保存图片…',{phase:'saving',model})
     const items = []
     for (const res of results) {
       let assetId = '', src = '', width = 0, height = 0
@@ -1380,7 +1382,7 @@ export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', c
   const task = { id: uid('vidtask'), kind: 'video', status: 'running', prompt: clean, model, channelName: channel.name, startedAt: Date.now(), mode }
   state.tasks.unshift(task)
   try {
-    onProgress?.('准备输入素材…')
+    onProgress?.('准备输入素材…',{phase:'preparing',model})
     const refs = {}
     if (firstFrame) refs.first = await refToPayload(firstFrame)
     if (lastFrame) refs.last = await refToPayload(lastFrame)
@@ -1395,15 +1397,15 @@ export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', c
       const poolCfg = selectComfyPoolConfig(comfy, comfyHostUrls, channel.pinnedComfyUrl)
       const requiredNodeTypes = Object.values(parseWorkflowJson(wf.jsonText)).map(n=>n.class_type).filter(Boolean)
       const eps = parseComfyEndpoints(comfy)
-      onProgress?.('正在检测在线 ComfyUI 实例及所需节点…')
+      onProgress?.('正在检测在线 ComfyUI 实例及所需节点…',{phase:'preparing',model})
       const slot = await acquireLiveComfyHost(poolCfg, comfy.perHostConcurrent || 1, (pos, total) => {
-        onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`)
+        onProgress?.(`排队等待空闲 ComfyUI（第 ${pos} 位 / ${total} 台）…`,{phase:'queued',model})
       }, model, requiredNodeTypes)
       try {
         execStart = Date.now()
         const hit = eps.find((e) => e.url === slot.url)
         usedVidChannelName = hit ? `ComfyUI #${hit.index + 1} · ${hit.name}` : slot.url
-        onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedVidChannelName}，等待渲染…`)
+        onProgress?.(`在线 ${slot.onlineCount} 台 / 兼容 ${slot.compatibleCount} 台 / 使用最多 ${slot.selectedCount} 台，已分配 ${usedVidChannelName}，等待渲染…`,{phase:'running',host:usedVidChannelName,model})
         res = await requestComfyVideo({ ...comfy, apiUrl: slot.url }, wf, clean, { seconds, resolution, aspect, onSubmitted }, refs)
       } finally {
         slot.release()
@@ -1411,17 +1413,18 @@ export async function runVideoGeneration({ onSubmitted, prompt, mode = 'text', c
     } else {
       const maxConc = modelConcurrencyLimit(channel, model)
       const release = await acquireModelLane(channel, model, (pos) => {
-        onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`)
+        onProgress?.(`排队等待并发槽位（第 ${pos} 位，上限 ${maxConc}）…`,{phase:'queued',host:channel.name,model})
       })
       try {
         execStart = Date.now()
-        onProgress?.('已提交视频任务，等待上游渲染（可能需要数分钟）…')
+        onProgress?.('已分配模型并发槽位，等待上游渲染…',{phase:'running',host:channel.name,model})
         res = await requestVideo(channel, model, clean, { seconds, resolution, aspect }, refs)
       } finally {
         release()
       }
     }
     const elapsedMs = Math.max(1, Date.now() - execStart)
+    onProgress?.('渲染完成，正在下载并保存视频…',{phase:'saving',host:usedVidChannelName,model})
     const url = await persistRemoteVideo(res.url, { comfy: isComfyChannelId(channelId) })
     const duration = res.duration || seconds
     const item = pushHistory({

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, nextTick } from 'vue'
 import {
   ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
@@ -8,6 +8,8 @@ import {
 import { isComfyChannelId, runBounded } from '../lib/concurrency.js'
 import { useDramaProduction } from '../lib/useDramaProduction.js'
 import DramaControls from './DramaControls.vue'
+import DramaBatchPanel from './DramaBatchPanel.vue'
+import { getBatch, beginBatch, batchRecord, taskActive, updateBatchTask, endBatch, phaseLabels } from '../lib/dramaBatch.js'
 import ModelPicker from './ModelPicker.vue'
 import {
   state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
@@ -304,14 +306,26 @@ const resolvedImage = computed(() => resolveChoice(dramaImageGroups.value, poolC
 const resolvedVideo = computed(() => resolveChoice(dramaVideoGroups.value, poolChoice(activeEpisode.value?.videoModel), poolChoice(state.settings.defaultVideo)))
 
 const prod = useDramaProduction(activeDrama, activeEpisode, resolvedText, resolvedImage)
-const { hosts, jobs } = prod
+const { hosts } = prod
+const assetBatch = computed(()=>getBatch(activeDrama.value?.id,'','asset'))
+const keyframeBatch = computed(()=>getBatch(activeDrama.value?.id,activeEpisode.value?.id,'keyframe'))
+const videoBatch = computed(()=>getBatch(activeDrama.value?.id,activeEpisode.value?.id,'video'))
+const assetRecord = id=>batchRecord(assetBatch.value,id)
+const keyframeRecord = id=>batchRecord(keyframeBatch.value,id)
+const videoRecord = id=>batchRecord(videoBatch.value,id)
+const assetInBatch = id=>taskActive(assetRecord(id))
+const shotInBatch = id=>taskActive(keyframeRecord(id))||taskActive(videoRecord(id))
+const reportBatch = (batch,id,msg,meta={})=>updateBatchTask(batch,id,meta.phase||'preparing',msg,meta)
+async function locateBatchItem(id) {
+  if(activeEpisode.value?.step==='assets')assetFilter.value='all'
+  await nextTick()
+  const selector=Array.from(document.querySelectorAll('[data-batch-owner]')).find(el=>el.dataset.batchOwner===String(id))
+  selector?.scrollIntoView({behavior:'smooth',block:'center'})
+}
 const characters = computed(() => (activeDrama.value?.assets || []).filter(a => a.type === 'character' && a.looks?.length))
 function working(owner) {
   return prod.busy.has(owner.id) || !!assetBusyMap.value[owner.id] ||
     ['vid_', 'kf_', 'opt_'].some(prefix => shotBusyMap.value[prefix + owner.id])
-}
-async function resumeAll() {
-  for (const owner of jobs.value) if (!working(owner)) await prod.resume(owner)
 }
 async function inspectAll() {
   const ep = activeEpisode.value
@@ -471,7 +485,7 @@ const assetFilter = ref('all')
 const extracting = ref(false)
 const extractingProgress = ref('')
 const extractingTaskId = ref('')
-const batchAssetRunning = ref(false)
+const batchAssetRunning = computed(()=>Boolean(assetBatch.value?.running))
 const assetBusyMap = ref({})
 const assetUploadTarget = ref(null)
 const assetFileInput = ref(null)
@@ -585,20 +599,24 @@ function canEditTimeline(ep) {
 function removeDramaAsset(id) {
   if (!activeDrama.value) return
   const asset = activeDrama.value.assets.find(a => a.id === id)
-  if (asset && (asset.pendingJob || working(asset))) return toast('请先完成或恢复资产任务', 'info')
+  if (asset && (asset.pendingJob || working(asset) || assetInBatch(asset.id))) return toast('请先完成任务或解除旧任务关联','info')
   activeDrama.value.assets = activeDrama.value.assets.filter((a) => a.id !== id)
   persistDramas()
 }
 
-async function generateAssetImage(asset) {
+async function generateAssetImage(asset, batch=null) {
   const drama = activeDrama.value
-  if (!drama || !asset) return
-  if (working(asset) || asset.pendingJob) return toast('请先完成或恢复资产任务', 'info')
+  if (!drama || !asset) return false
+  if (working(asset) || asset.pendingJob || (!batch&&assetInBatch(asset.id))) {
+    updateBatchTask(batch,asset.id,'skipped','已有执行中或旧任务关联');toast('该资产已有任务，旧任务可在卡片解除关联','info');return false
+  }
+  updateBatchTask(batch,asset.id,'preparing','准备生成参数…')
 
   assetBusyMap.value = { ...assetBusyMap.value, [asset.id]: true }
   try {
     const choice = prod.route(asset, resolveAssetImageChoice(asset), { count: 0 })
     if (!choice?.model) throw new Error('请先选择图片模型')
+    reportBatch(batch,asset.id,'准备生成参数…',{phase:'preparing',model:choice.model})
     const ratio = asset.type === 'scene' ? '16:9' : asset.type === 'prop' ? '1:1' : '3:4'
     const base = (asset.imagePrompt || asset.appearance || asset.name).trim()
     const basePrompt = asset.type === 'character' && asset.outfit && !base.includes(asset.outfit)
@@ -616,14 +634,20 @@ async function generateAssetImage(asset) {
       model: choice.model,
       source: 'drama',
       label: `短剧资产 · ${asset.name}`,
+      onProgress: (msg,meta)=>reportBatch(batch,asset.id,msg,meta),
     })
     if (items[0]) {
       prod.applyOutput(asset, 'asset', items[0])
       persistDramas()
+      updateBatchTask(batch,asset.id,'done','参考图已保存',{host:items[0].channelName,model:items[0].model})
       toast(`已生成「${asset.name}」参考图`, 'success', 1600)
+      return true
     }
+    throw new Error('模型未返回图片')
   } catch (err) {
+    updateBatchTask(batch,asset.id,'failed',err.message||String(err))
     toast(`「${asset.name}」生图失败：${err.message || err}`, 'error', 4200)
+    return false
   } finally {
     const next = { ...assetBusyMap.value }
     delete next[asset.id]
@@ -637,23 +661,23 @@ function resolveShotVideoChoice() { return resolvedVideo.value }
 function resolveAssetImageChoice() { return resolvedImage.value }
 
 async function batchGenerateAssets() {
-  const drama = activeDrama.value
-  if (!drama || batchAssetRunning.value) return
-  const targets = drama.assets.filter((a) => !a.assetId && !a.src && !a.pendingJob)
-  if (!targets.length) { toast('所有资产都已有参考图', 'info'); return }
-  batchAssetRunning.value = true
-  let ok = 0
-  try {
-    // 并发派发：实际同时请求数由 store.js 按各渠道 maxConcurrent 与多 ComfyUI 地址池自动限流
-    await runBounded(targets,await generationConcurrency(resolvedImage.value,drama.imageHosts),async a=>{
-      if(activeDrama.value!==drama)return
-      await generateAssetImage(a)
-      if (a.assetId || a.src) ok++
+  const drama=activeDrama.value
+  if(!drama||batchAssetRunning.value)return
+  const targets=drama.assets.filter(a=>!a.assetId&&!a.src&&!working(a))
+  if(!targets.length){toast('没有待生成的资产','info');return}
+  const batch=beginBatch(drama.id,'','asset',targets.map(a=>({id:a.id,label:a.name,model:resolvedImage.value?.model})))
+  if(!batch)return
+  let ok=0,failure
+  try{
+    const ready=targets.filter(a=>!a.pendingJob)
+    for(const a of targets.filter(a=>a.pendingJob)) updateBatchTask(batch,a.id,'skipped','旧任务未确认，请在卡片解除关联后重试')
+    if(ready.length) await runBounded(ready,await generationConcurrency(resolvedImage.value,drama.imageHosts),async a=>{
+      if(activeDrama.value!==drama){updateBatchTask(batch,a.id,'skipped','已切换项目');return}
+      if(await generateAssetImage(a,batch))ok++
     })
-    toast(`批量并发生成完成：成功 ${ok}/${targets.length}`, 'success')
-  } catch(err){toast(err.message||'批量生成失败','error')} finally {
-    batchAssetRunning.value = false
-  }
+    toast(`批量生成完成：成功 ${ok}/${targets.length}`,'success')
+  }catch(err){failure=err.message||'批量生成失败';toast(failure,'error')}
+  finally{endBatch(batch,failure?{phase:'failed',message:failure}:undefined)}
 }
 
 function triggerAssetUpload(asset) {
@@ -711,8 +735,7 @@ const breaking = ref(false)
 const breakingProgress = ref('')
 const breakingTaskId = ref('')
 const resumableBreakTask = ref(null) // 失败但已有已完成分块断点的拆镜任务
-const batchVideoRunning = ref(false)
-const stopBatchFlag = ref(false)
+const batchVideoRunning = computed(()=>Boolean(videoBatch.value?.running))
 const shotBusyMap = ref({})
 
 function normalizeNewShot(raw, idx) {
@@ -1020,11 +1043,14 @@ async function optimizeShotPrompt(shot, idx) {
   }
 }
 
-async function generateShotKeyframe(shot, idx) {
+async function generateShotKeyframe(shot, idx, batch=null, parentProgress=null) {
   const drama = activeDrama.value
-  if (!drama || !shot) return
-  if (shot.pendingJob) return toast('请先恢复已有任务', 'info')
-  if (shotBusyMap.value['kf_' + shot.id] || prod.busy.has(shot.id)) return
+  if (!drama || !shot) return false
+  if (shot.pendingJob||shotBusyMap.value['kf_' + shot.id]||prod.busy.has(shot.id)||(!batch&&!parentProgress&&shotInBatch(shot.id))) {
+    updateBatchTask(batch,shot.id,'skipped','已有任务关联或正在执行');return false
+  }
+  const report=(msg,meta)=>{reportBatch(batch,shot.id,msg,meta);parentProgress?.('首帧：'+msg,meta)}
+  report('准备生成首帧…',{phase:'preparing'})
 
   shotBusyMap.value = { ...shotBusyMap.value, [`kf_${shot.id}`]: true }
   try {
@@ -1046,30 +1072,39 @@ async function generateShotKeyframe(shot, idx) {
       mode: references.length ? 'edit' : 'text',
       source: 'drama',
       label: `分镜首帧 #${idx + 1}`,
+      onProgress:report,
     })
     if (items[0]) {
       prod.applyOutput(shot, 'keyframe', items[0])
       persistDramas()
+      updateBatchTask(batch,shot.id,'done','首帧已保存',{host:items[0].channelName,model:items[0].model})
       toast(`镜头 ${idx + 1} 首帧图已生成`, 'success', 1500)
+      return true
     }
+    throw new Error('模型未返回首帧')
   } catch (err) {
+    updateBatchTask(batch,shot.id,'failed',err.message||String(err))
     toast(`镜头 ${idx + 1} 首帧图失败：${err.message || err}`, 'error', 4200)
+    return false
   } finally {
     const next = { ...shotBusyMap.value }; delete next[`kf_${shot.id}`]; shotBusyMap.value = next
   }
 }
 
-async function generateShotVideo(shot, idx) {
+async function generateShotVideo(shot, idx, batch=null) {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || !shot || ep.shots[idx] !== shot) return false
-  if (working(shot) || shot.pendingJob) {
-    toast('该镜头正在执行或有待恢复任务', 'info')
+  if (working(shot) || shot.pendingJob || (!batch&&shotInBatch(shot.id))) {
+    updateBatchTask(batch,shot.id,'skipped','镜头已有旧任务关联或正在执行')
+    toast('该镜头已有任务，旧任务可在卡片解除关联', 'info')
     return false
   }
   shot.status = 'running'
   shot.error = ''
   shot.progressText = '准备素材与参考图…'
+  const report=(msg,meta={})=>{shot.progressText=msg;reportBatch(batch,shot.id,msg,meta)}
+  report(shot.progressText,{phase:'preparing'})
   shotBusyMap.value = { ...shotBusyMap.value, [`vid_${shot.id}`]: true }
 
   try {
@@ -1097,7 +1132,7 @@ async function generateShotVideo(shot, idx) {
 
     if (shot.driveMode === 'prev_frame' && prevShot) {
       if (!prevShot.lastFrameUrl && prevShot.videoUrl && state.server.ffmpeg) {
-        shot.progressText = '正在抽取上一镜尾帧…'
+        report('正在抽取上一镜尾帧…',{phase:'preparing'})
         prevShot.lastFrameUrl = await extractVideoFrame(prevShot.videoUrl, 'last')
       }
     }
@@ -1111,7 +1146,7 @@ async function generateShotVideo(shot, idx) {
         refs = [...refs, { src: prevShot.lastFrameUrl, name: '上一镜尾帧' }]
         mode = 'reference'
         nextDepth = 0
-        shot.progressText = '接戏已达 2 代防劣化上限，改作参考图提交…'
+        report('接戏已达 2 代防劣化上限，改作参考图提交…',{phase:'preparing'})
       } else {
         firstFrame = { src: prevShot.lastFrameUrl, name: '上一镜尾帧' }
         mode = 'first-frame'
@@ -1119,9 +1154,9 @@ async function generateShotVideo(shot, idx) {
       }
     } else if (shot.driveMode === 'keyframe') {
       if (!shot.keyframeAssetId && !shot.keyframeSrc) {
-        shot.progressText = '正在先生成分镜首帧图…'
+        report('正在先生成分镜首帧图…',{phase:'preparing'})
         if (activeEpisode.value !== ep) throw new Error('剧集已切换，已暂停自动出图')
-        await generateShotKeyframe(shot, idx)
+        await generateShotKeyframe(shot, idx, null, report)
       }
       if (shot.keyframeAssetId || shot.keyframeSrc) {
         firstFrame = { assetId: shot.keyframeAssetId, src: shot.keyframeSrc, name: `首帧_${idx + 1}` }
@@ -1144,12 +1179,12 @@ async function generateShotVideo(shot, idx) {
       firstFrame,
       references: refs,
       source: 'drama',
-      onProgress: (msg) => { shot.progressText = msg },
+      onProgress: report,
     })
 
     prod.applyOutput(shot, 'video', item, nextDepth)
     ep.exportedUrl = ''
-    shot.progressText = '已出片，正在抽取尾帧…'
+    report('已出片，正在抽取尾帧…',{phase:'saving'})
 
     if (state.server.ffmpeg && shot.videoUrl) {
       try {
@@ -1159,11 +1194,13 @@ async function generateShotVideo(shot, idx) {
     shot.progressText = ''
     persistDramas()
     if (ep.autoReview && activeEpisode.value === ep) await prod.inspect(shot, drama, ep)
+    updateBatchTask(batch,shot.id,'done','视频已保存',{host:item.channelName,model:item.model})
     toast(`镜头 ${idx + 1} 视频已生成`, 'success', 1800)
     return true
   } catch (err) {
     shot.status = 'failed'
     shot.error = String(err.message || err)
+    updateBatchTask(batch,shot.id,'failed',shot.error)
     shot.progressText = ''
     persistDramas()
     toast(`镜头 ${idx + 1} 生成失败：${shot.error}`, 'error', 4200)
@@ -1173,33 +1210,35 @@ async function generateShotVideo(shot, idx) {
   }
 }
 
-const batchKeyframeRunning = ref(false)
+const batchKeyframeRunning = computed(()=>Boolean(keyframeBatch.value?.running))
 async function batchGenerateKeyframes() {
-  const ep = activeEpisode.value
-  if (!ep || batchKeyframeRunning.value) return
-  const targets = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.pendingJob && !working(s) && !s.keyframeAssetId && !s.keyframeSrc)
-  if (!targets.length) { toast('所有镜头都已有首帧图', 'info'); return }
-  batchKeyframeRunning.value = true
-  let ok = 0
-  try {
-    await runBounded(targets,await generationConcurrency(resolvedImage.value,activeDrama.value?.imageHosts),async ({s,i})=>{
-      if(activeEpisode.value!==ep)return
-      await generateShotKeyframe(s,i)
-      if(s.keyframeAssetId||s.keyframeSrc)ok++
+  const ep=activeEpisode.value,drama=activeDrama.value
+  if(!ep||!drama||batchKeyframeRunning.value||batchVideoRunning.value)return
+  const targets=ep.shots.map((s,i)=>({s,i})).filter(({s})=>!working(s)&&!s.keyframeAssetId&&!s.keyframeSrc)
+  if(!targets.length){toast('所有镜头都已有首帧图','info');return}
+  const batch=beginBatch(drama.id,ep.id,'keyframe',targets.map(({s,i})=>({id:s.id,label:`#${i+1} ${s.title||'镜头'}`,model:resolvedImage.value?.model})))
+  if(!batch)return
+  let ok=0,failure
+  try{
+    const ready=targets.filter(({s})=>!s.pendingJob)
+    for(const {s} of targets.filter(({s})=>s.pendingJob)) updateBatchTask(batch,s.id,'skipped','旧任务未确认，请在卡片解除关联后重试')
+    if(ready.length)await runBounded(ready,await generationConcurrency(resolvedImage.value,drama.imageHosts),async ({s,i})=>{
+      if(activeEpisode.value!==ep){updateBatchTask(batch,s.id,'skipped','已切换剧集');return}
+      if(await generateShotKeyframe(s,i,batch))ok++
     })
-    toast(`批量首帧图完成：成功 ${ok}/${targets.length}`, 'success')
-  } catch(err){toast(err.message||'批量首帧失败','error')} finally {
-    batchKeyframeRunning.value = false
-  }
+    toast(`批量首帧完成：成功 ${ok}/${targets.length}`,'success')
+  }catch(err){failure=err.message||'批量首帧失败';toast(failure,'error')}
+  finally{endBatch(batch,failure?{phase:'failed',message:failure}:undefined)}
 }
 
 async function batchGenerateVideos() {
-  const ep = activeEpisode.value
-  if (!ep || batchVideoRunning.value) return
+  const ep = activeEpisode.value,drama=activeDrama.value
+  if (!ep || !drama || batchVideoRunning.value || batchKeyframeRunning.value) return
   const pending = ep.shots.map((s, i) => ({ s, i })).filter(({ s }) => !s.videoUrl)
   if (!pending.length) { toast('所有镜头均已出片', 'info'); return }
-  batchVideoRunning.value = true
-  stopBatchFlag.value = false
+  const batch=beginBatch(drama.id,ep.id,'video',pending.map(({s,i})=>({id:s.id,label:`#${i+1} ${s.title||'镜头'}`,model:resolvedVideo.value?.model})))
+  if(!batch)return
+  batch.stopRequested=false
 
   // 智能链式分组：prev_frame 接戏镜头留在同一串行链内，独立镜头 / 不同场景分成多条链并行执行！
   const chains = []
@@ -1215,18 +1254,23 @@ async function batchGenerateVideos() {
   }
   if (currentChain.length) chains.push(currentChain)
 
-  let ok = 0
+  let ok = 0,failure
   const runChain = async (chain) => {
-    for (const { s, i } of chain) {
-      if (stopBatchFlag.value || ep !== activeEpisode.value) break
+    for (let ii=0;ii<chain.length;ii++) {
+      const {s,i}=chain[ii]
+      if (batch.stopRequested || ep !== activeEpisode.value) {
+        for(const x of chain.slice(ii))updateBatchTask(batch,x.s.id,'skipped',batch.stopRequested?'批次已停止':'已切换剧集');break
+      }
       if (s.pendingJob || working(s)) {
-        toast(`镜头 #${i + 1} 有待恢复或正在执行的任务，该接戏链暂停，其他链继续`, 'info')
+        updateBatchTask(batch,s.id,'skipped','已有旧任务关联或正在执行')
+        for(const x of chain.slice(ii+1))updateBatchTask(batch,x.s.id,'skipped','前一镜未完成，接戏链暂停')
         break
       }
-      const success = await generateShotVideo(s, i)
+      const success = await generateShotVideo(s, i, batch)
       if (success) ok++
       else {
-        toast(`镜头 #${i + 1} 失败，该接戏链已暂停（其他独立链继续并发执行）`, 'error', 3600)
+        updateBatchTask(batch,s.id,'failed',s.error||'生成失败')
+        for(const x of chain.slice(ii+1))updateBatchTask(batch,x.s.id,'skipped','前一镜失败，接戏链暂停')
         break
       }
     }
@@ -1240,10 +1284,10 @@ async function batchGenerateVideos() {
     const family = ([{ s }]) => (s.frameOnly ? 'FL2VA' : (resolvedVideo.value?.model || 'Ref2VA'))
     chains.sort((a, b) => family(a).localeCompare(family(b)))
     await runBounded(chains,await generationConcurrency(resolvedVideo.value,activeDrama.value?.videoHosts),runChain)
-    if (stopBatchFlag.value) toast('已停止批量生成', 'info')
+    if (batch.stopRequested) toast('已停止批量生成', 'info')
     else toast(`本批完成 ${ok}/${pending.length} 个镜头`, ok > 0 ? 'success' : 'info')
-  } catch(err){toast(err.message||'批量生视频失败','error')} finally {
-    batchVideoRunning.value = false
+  } catch(err){failure=err.message||'批量生视频失败';toast(failure,'error')} finally {
+    endBatch(batch,failure?{phase:'failed',message:failure}:{phase:'skipped',message:batch.stopRequested?'批次已停止':'未启动'})
   }
 }
 function useNextFrame(s, i) {
@@ -1252,7 +1296,7 @@ function useNextFrame(s, i) {
   if (s.driveMode === 'reference') s.driveMode = 'keyframe'
 }
 
-function stopBatchVideos() { stopBatchFlag.value = true }
+function stopBatchVideos() { if(videoBatch.value)videoBatch.value.stopRequested=true }
 
 /** 计算某分镜提交生成时会实际带入的全部图片（用于卡片缩略图预览与点击放大） */
 function getShotInputPreviews(shot, idx) {
@@ -1833,9 +1877,9 @@ function sendExportToCanvas() {
             </div>
 
             <div class="stage-scroll">
-              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
-                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" :working="working" @resume="prod.resume" @forget="prod.forget"
-                @resume-all="resumeAll" @inspect-all="inspectAll" />
+              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts"
+                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" @inspect-all="inspectAll" />
+              <DramaBatchPanel :batch="assetBatch" title="批量资产生图" @locate="locateBatchItem" />
 
               <div v-if="!filteredAssets.length" class="inner-empty">
                 <Users :size="28" />
@@ -1843,7 +1887,7 @@ function sendExportToCanvas() {
                 <p>点击右上角「AI 提取资产」自动从剧本中提取角色、场景和道具，并批量生成一致性定妆参考图。</p>
               </div>
               <div v-else class="asset-grid">
-                <article v-for="a in filteredAssets" :key="a.id" class="asset-card">
+                <article v-for="a in filteredAssets" :key="a.id" :data-batch-owner="a.id" class="asset-card">
                   <div class="ac-thumb" @click="srcOf(a) && openLightbox({ kind: 'image', src: srcOf(a), prompt: a.imagePrompt })">
                     <img v-if="srcOf(a)" :src="srcOf(a)" :alt="a.name" />
                     <div v-else class="ac-placeholder">
@@ -1851,6 +1895,7 @@ function sendExportToCanvas() {
                       <span>待生成定妆图</span>
                     </div>
                     <span class="ac-type" :class="a.type">{{ assetTypeLabel(a.type) }}</span>
+                    <span v-if="assetRecord(a.id)" class="asset-task-badge" :class="assetRecord(a.id).phase">{{ phaseLabels[assetRecord(a.id).phase] }}</span>
                   </div>
                   <div class="ac-body">
                     <div class="ac-title-row">
@@ -1870,7 +1915,7 @@ function sendExportToCanvas() {
                     <div class="prod-row">
                       <button class="btn btn-xs" :disabled="working(a)" @click="prod.compileAsset(a)">Skill 编译{{ assetTypeLabel(a.type) }}提示词</button>
                       <template v-if="a.type === 'character' && srcOf(a)">
-                        <button class="btn btn-xs" :disabled="working(a) || !!a.pendingJob" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
+                        <button class="btn btn-xs" :disabled="working(a) || !!a.pendingJob || assetInBatch(a.id)" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
                         <button class="btn btn-xs" :disabled="working(a)" @click="prod.saveLook(a)">保存服装版本</button>
                         <select v-if="a.looks?.length" class="input sm" @change="prod.selectLook(a, $event.target.value); $event.target.value = ''">
                           <option value="">切换当前服装</option>
@@ -1880,9 +1925,16 @@ function sendExportToCanvas() {
                         <img v-if="a.sheet" class="prod-thumb" :src="srcOf(a.sheet)" alt="多角度设定图" @click="openLightbox({ kind:'image', src:srcOf(a.sheet) })" />
                       </template>
                     </div>
+                    <div v-if="assetRecord(a.id)" class="batch-card-status">
+                      <small :class="assetRecord(a.id).phase">{{ phaseLabels[assetRecord(a.id).phase] }} · {{ assetRecord(a.id).host || assetRecord(a.id).model || '等待分配' }}</small>
+                      <small :title="assetRecord(a.id).message">{{ assetRecord(a.id).message }}</small>
+                    </div>
+                    <div v-if="a.pendingJob && !working(a) && !assetInBatch(a.id)" class="old-task-note">
+                      <span>旧任务仍有关联</span><button class="btn btn-xs" @click="prod.forget(a)">解除后可重试</button>
+                    </div>
                     <textarea v-model="a.imagePrompt" rows="3" class="ac-prompt" placeholder="定妆/空镜参考图提示词…"></textarea>
                     <div class="ac-actions">
-                      <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id]" @click="generateAssetImage(a)">
+                      <button class="btn btn-dark btn-xs" :disabled="assetBusyMap[a.id] || assetInBatch(a.id) || !!a.pendingJob" @click="generateAssetImage(a)">
                         <Loader2 v-if="assetBusyMap[a.id]" :size="12" class="spin" />
                         <Sparkles v-else :size="12" />
                         {{ srcOf(a) ? '重绘' : '生成定妆图' }}
@@ -1929,12 +1981,12 @@ function sendExportToCanvas() {
                   <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" @change="toggleAutoChain" />
                   <span>同场景自动尾帧接戏</span>
                 </label>
-                <button class="btn btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
+                <button class="btn btn-sm" :disabled="batchKeyframeRunning || batchVideoRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
                   <Loader2 v-if="batchKeyframeRunning" :size="13" class="spin" />
                   <ImageIcon v-else :size="13" />
                   {{ batchKeyframeRunning ? '生首帧中…' : '批量并发生首帧' }}
                 </button>
-                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="!activeEpisode.shots.length" title="独立镜头并发执行，接戏镜头自动串行等待尾帧" @click="batchGenerateVideos">
+                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" title="独立镜头并发执行，接戏镜头自动串行等待尾帧" @click="batchGenerateVideos">
                   <Play :size="13" /> 批量并发生视频
                 </button>
                 <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> 停止批量</button>
@@ -1943,16 +1995,17 @@ function sendExportToCanvas() {
             </div>
 
             <div class="stage-scroll">
-              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts" :jobs="jobs"
-                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" :working="working" @resume="prod.resume" @forget="prod.forget"
-                @resume-all="resumeAll" @inspect-all="inspectAll" />
+              <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts"
+                :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" @inspect-all="inspectAll" />
+              <DramaBatchPanel :batch="keyframeBatch" title="批量首帧" @locate="locateBatchItem" />
+              <DramaBatchPanel :batch="videoBatch" title="批量生视频" @locate="locateBatchItem" />
               <div v-if="!activeEpisode.shots.length" class="inner-empty">
                 <Video :size="28" />
                 <strong>还没有分镜</strong>
                 <p>点击「AI 拆解分镜」让分镜 Skill 自动按单镜时长拆分镜头；若你的改写剧本已包含 <code>[Shot 1]</code> 标记，也可点「按 [Shot] 秒拆」。</p>
               </div>
               <div v-else class="shot-list">
-                <article v-for="(s, idx) in activeEpisode.shots" :key="s.id" class="shot-card" :class="s.status">
+                <article v-for="(s, idx) in activeEpisode.shots" :key="s.id" :data-batch-owner="s.id" class="shot-card" :class="s.status">
                   <div class="sc-head">
                     <div class="sc-title-row">
                       <span class="shot-idx">#{{ idx + 1 }}</span>
@@ -1974,6 +2027,11 @@ function sendExportToCanvas() {
                   </div>
 
                   <div class="prod-row">
+                    <span v-if="keyframeRecord(s.id)" class="shot-task-chip" :class="keyframeRecord(s.id).phase" :title="keyframeRecord(s.id).message">首帧 · {{ phaseLabels[keyframeRecord(s.id).phase] }} {{ keyframeRecord(s.id).host }}</span>
+                    <span v-if="videoRecord(s.id)" class="shot-task-chip" :class="videoRecord(s.id).phase" :title="videoRecord(s.id).message">视频 · {{ phaseLabels[videoRecord(s.id).phase] }} {{ videoRecord(s.id).host }}</span>
+                    <template v-if="s.pendingJob && !working(s) && !shotInBatch(s.id)">
+                      <span class="old-task-note">旧任务仍有关联</span><button class="btn btn-xs" @click="prod.forget(s)">解除后可重试</button>
+                    </template>
                     <span v-if="s.clipId != null">Clip {{ s.clipId }} · {{ s.startAt }}</span>
                     <button v-if="s.parts || (s.clipId != null && activeEpisode.shots[idx+1]?.clipId === s.clipId)"
                       :disabled="working(s) || !!s.pendingJob || batchVideoRunning || batchKeyframeRunning" class="btn btn-xs" @click="canEditTimeline(activeEpisode) && prod.group(s, idx)">
@@ -1997,7 +2055,7 @@ function sendExportToCanvas() {
                         <div class="sc-field-head">
                           <span>分镜首帧</span>
                           <button class="tiny-btn" :disabled="working(s)" @click="prod.compileFrame(s)">Skill 编译首帧</button>
-                          <button class="tiny-btn" :disabled="shotBusyMap[`kf_${s.id}`]" @click="generateShotKeyframe(s, idx)">
+                          <button class="tiny-btn" :disabled="shotBusyMap[`kf_${s.id}`] || shotInBatch(s.id) || !!s.pendingJob" @click="generateShotKeyframe(s, idx)">
                             <Loader2 v-if="shotBusyMap[`kf_${s.id}`]" :size="11" class="spin" />
                             <ImageIcon v-else :size="11" />
                             {{ (s.keyframeAssetId || s.keyframeSrc) ? '重绘首帧' : '生成首帧图' }}
@@ -2010,7 +2068,7 @@ function sendExportToCanvas() {
                         <div class="sc-field-head">
                           <span>目标尾帧（可选）</span>
                           <button class="tiny-btn" :disabled="working(s)" @click="prod.compileFrame(s, true)">Skill 编译尾帧</button>
-                          <button class="tiny-btn" :disabled="working(s) || !!s.pendingJob" @click="prod.extraImage(s, 'targetFrame')">生成尾帧</button>
+                          <button class="tiny-btn" :disabled="working(s) || !!s.pendingJob || shotInBatch(s.id)" @click="prod.extraImage(s, 'targetFrame')">生成尾帧</button>
                         </div>
                         <textarea class="sc-textarea" v-model="s.endPrompt" rows="2" placeholder="描述动作结束时的静态画面"></textarea>
                         <div class="prod-row">
@@ -2105,7 +2163,7 @@ function sendExportToCanvas() {
                         </template>
                       </div>
                       <div class="sc-vid-actions">
-                        <button class="btn btn-dark btn-xs full" :disabled="shotBusyMap[`vid_${s.id}`]" @click="generateShotVideo(s, idx)">
+                        <button class="btn btn-dark btn-xs full" :disabled="shotBusyMap[`vid_${s.id}`] || shotInBatch(s.id) || !!s.pendingJob" @click="generateShotVideo(s, idx)">
                           <Loader2 v-if="shotBusyMap[`vid_${s.id}`]" :size="12" class="spin" />
                           <Play v-else :size="12" />
                           {{ s.videoUrl ? '重新生成视频' : '生成本镜视频' }}
@@ -2484,4 +2542,15 @@ function sendExportToCanvas() {
   .export-layout { grid-template-columns: 1fr; }
   .dp-form-grid { grid-template-columns: 1fr 1fr; }
 }
+
+.asset-task-badge{position:absolute;right:7px;bottom:7px;border-radius:5px;padding:4px 8px;background:#fef3c7;color:#92400e;font-size:12px;font-weight:600}
+.batch-card-status{display:flex;flex-direction:column;gap:3px;border:1px solid var(--line);border-radius:6px;padding:5px 7px;margin-top:5px}
+.batch-card-status small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+.shot-task-chip{border-radius:5px;padding:4px 7px;font-size:11px;background:#fef3c7;color:#92400e}
+.asset-task-badge.running,.asset-task-badge.saving,.shot-task-chip.running,.shot-task-chip.saving{background:#dbeafe;color:#1d4ed8}
+.asset-task-badge.done,.shot-task-chip.done{background:#dcfce7;color:#166534}
+.asset-task-badge.failed,.shot-task-chip.failed{background:#fee2e2;color:#b91c1c}
+.asset-task-badge.skipped,.shot-task-chip.skipped{background:#ddd;color:#555}
+.batch-card-status .running,.batch-card-status .saving{color:#2563eb}.batch-card-status .done{color:#15935d}.batch-card-status .failed{color:#dc2626}
+.old-task-note{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:11px}
 </style>

@@ -67,9 +67,10 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     })
   }
   function forget(owner) {
-    if (confirm('解除关联后将无法从此处恢复，ComfyUI 中的任务仍会运行。确定继续？')) {
+    if (confirm('解除旧任务关联不会取消 ComfyUI 上的任务；确认不再需要该任务结果后才能重新生成。确定解除？')) {
       owner.pendingJob = null
       if (owner.status === 'running') Object.assign(owner, { status: 'idle', progressText: '' })
+      persistDramas(true)
     }
   }
   function saveLook(a) {

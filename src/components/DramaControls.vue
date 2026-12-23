@@ -3,7 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
 import { isComfyChannelId, isComfyHostAlive } from '../lib/concurrency.js'
 import ModelPicker from './ModelPicker.vue'
 import { state, textGroups, persistDramas } from '../store.js'
-const props = defineProps({ project:Object, episode:Object, hosts:Array, jobs:Array, text:Object, image:Object, video:Object, working:Function })
+const props = defineProps({ project:Object, episode:Object, hosts:Array, text:Object, image:Object, video:Object, working:Function })
 const autoKinds = computed(()=>[
   ...(isComfyChannelId(props.image?.channelId)?['imageHosts']:[]),
   ...(isComfyChannelId(props.video?.channelId)?['videoHosts']:[]),
@@ -35,11 +35,11 @@ function liveSelected(key){
   const urls=selected(key)
   return (props.hosts||[]).filter(h=>live.value[h.url]&&(!urls.length||urls.includes(h.url))).length
 }
-defineEmits(['resume','forget','resume-all','inspect-all'])
+defineEmits(['inspect-all'])
 </script>
 <template>
-<details class="production" :open="!!jobs.length">
-  <summary>本地制作设置 · {{ project.autoRoute && autoKinds.length ? 'ComfyUI 自动选流' : '跟随顶栏模型' }} · {{ jobs.length }} 个 ComfyUI 任务</summary>
+<details class="production" :open="!!autoKinds.length">
+  <summary>本地制作设置 · {{ project.autoRoute && autoKinds.length ? 'ComfyUI 自动选流' : '跟随顶栏模型' }}</summary>
   <div class="prod-row">
     <label><input type="checkbox" v-model="project.autoRoute" :disabled="!autoKinds.length" /> 仅 ComfyUI 渠道自动选择工作流</label>
     <small>仅 ComfyUI 渠道生效；其他渠道严格跟随顶栏。</small>
@@ -65,12 +65,7 @@ defineEmits(['resume','forget','resume-all','inspect-all'])
     <button class="btn btn-xs" @click="$emit('inspect-all')" >质检未检查的片段</button>
     <small>质检会向所选模型发送提示词、对白、最多 4 张参考图和 5 帧截图，不含音频。</small>
   </div>
-  <button v-if="jobs.length" class="btn btn-xs" @click="$emit('resume-all')" >恢复所有中断任务</button>
-  <div v-for="j in jobs" :key="j.id" class="prod-row">
-    <span>{{ j.title || j.name }} · {{ j.pendingJob.model }} · {{ j.pendingJob.promptId }}</span>
-    <button class="btn btn-xs" :disabled="working(j)" @click="$emit('resume',j)">恢复查询</button>
-    <button class="btn btn-xs" :disabled="working(j)" @click="$emit('forget',j)">解除关联</button>
-  </div>
+
 </details>
 </template>
 <style scoped>
