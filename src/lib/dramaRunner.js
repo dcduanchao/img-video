@@ -131,7 +131,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
   const raw = await chatCompletion(channel, model, [
     { role: 'system', content: system },
     { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${clean}` },
-  ], { temperature: 0.3, maxTokens: 12288 })
+  ], { temperature: 0.3, maxTokens: 65536 })
 
   return normalizeAssets(parseLlmJson(raw), existingAssets)
 }
