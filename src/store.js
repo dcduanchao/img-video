@@ -634,6 +634,16 @@ async function flushDrama(target) {
   dramaSaveChains.set(id,saveTask)
   try{return await saveTask}finally{if(dramaSaveChains.get(id)===saveTask)dramaSaveChains.delete(id)}
 }
+// Asset extraction already committed an authoritative snapshot on the server.
+export async function acceptExtractedAssets(projectId,assets){
+  await dramaSaveChains.get(projectId)?.catch(()=>{})
+  const target=state.dramas.find(d=>d.id===projectId)
+  if(!target)return
+  const baseline=dramaBaselines.get(projectId)
+  if(baseline)baseline.assets=dramaClone(assets)
+  target.assets=assets
+  save(LS.dramas,state.dramas)
+}
 export function persistDramas(immediate = false, targetDrama = null) {
   if (hydrating) return Promise.resolve(true)
   const target=targetDrama||state.dramas.find(d=>d.id===state.activeDramaId)

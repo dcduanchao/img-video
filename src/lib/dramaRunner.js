@@ -1,3 +1,4 @@
+import { validateAssetExtraction } from '../../server/assetExtraction.mjs'
 import { resolveShotLook, variantImage, hasImage, wardrobePromptLocks } from './wardrobe.js'
 /** 短剧流水线执行引擎：由本地 SKILL.md 驱动改写、提取、拆镜与提示词编译。 */
 import { chatCompletion } from './api.js'
@@ -121,7 +122,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
   const clean = String(scriptText || '').trim()
   if (!clean) throw new Error('请先完成「02 AI 改写」或在剧本中输入内容')
   const existingSummary = existingAssets.length
-    ? `\n# 项目已有资产（同名请保持一致，避免重复创建）\n${existingAssets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')}`
+    ? `\n# 本次已提取资产（同名保持一致，仍须输出当前块出现的资产）\n${existingAssets.map((a) => `- [${a.type}] ${a.name}：${assetDescription(a)}`).join('\n')}`
     : ''
   const system = [
     skillBody || '从剧本中提取角色、场景和道具，并严格输出 JSON：{ "characters": [], "scenes": [], "props": [] }。',
@@ -134,7 +135,7 @@ export async function runDramaExtractAssets({ channel, model, scriptText, existi
     { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${clean}` },
   ], { temperature: 0.3, maxTokens: Math.min(16384,Number(channel.textMaxOutputTokens)||16384), requireComplete:true })
 
-  return normalizeAssets(parseLlmJson(raw), existingAssets)
+  return normalizeAssets(validateAssetExtraction(parseLlmJson(raw)), existingAssets)
 }
 
 function assetDescription(a) {

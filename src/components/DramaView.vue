@@ -1,5 +1,7 @@
 <script setup>
 import { computed, ref, watch, nextTick } from 'vue'
+import { textTaskState, finishTextTask } from '../lib/dramaTextTasks.js'
+import { projectAssetScripts, mergeExtractedAssets, replaceExtractedAssets } from '../../server/assetExtraction.mjs'
 import {
   ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
   Loader2, Play, Square, Image as ImageIcon, RefreshCw, Upload, Copy, Edit3, Film,
@@ -17,7 +19,7 @@ import {
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, generationConcurrency, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
-  persistDramas, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
+  persistDramas, acceptExtractedAssets, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
 } from '../store.js'
 import {
   runTaskWithProgress, waitForTask, listBackgroundTasks, retryBackgroundTask, cancelBackgroundTask,
@@ -447,13 +449,15 @@ function onStylePresetChange(styleId) {
 
 /* ------------------------------ 02 AI 改写 ------------------------------ */
 
-const rewriting = ref(false)
-const rewritingProgress = ref('')
-const rewritingTaskId = ref('')
+const rewritingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'scene.expand'))
+const rewriting = computed(()=>rewritingState.value.running)
+const rewritingProgress = computed(()=>rewritingState.value.progress)
+const rewritingTaskId = computed(()=>rewritingState.value.id)
 async function doRewrite() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || rewriting.value) return
+  const job = rewritingState.value
   const choice = resolvedText.value
   const channel = findChannel(choice.channelId)
   if (!channel || !choice.model) {
@@ -461,8 +465,8 @@ async function doRewrite() {
     return
   }
   const skill = findSkill(state.localSkills, ep.rewriteSkillId, 'rewrite')
-  rewriting.value = true
-  rewritingProgress.value = '提交后台扩写任务…'
+  job.running = true
+  job.progress = '提交后台扩写任务…'
   try {
     if (state.server.ok && state.server.db) {
       if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
@@ -484,8 +488,8 @@ async function doRewrite() {
           aspect: drama.aspect,
           maxShotSeconds: drama.maxShotSeconds,
         },
-        onTaskCreated: (t) => { rewritingTaskId.value = t.id },
-        onProgress: (t) => { rewritingProgress.value = t.progressMsg || '后台扩写中…' },
+        onTaskCreated: (t) => { job.id = t.id },
+        onProgress: (t) => { job.progress = t.progressMsg || '后台扩写中…' },
       })
       if (done.result?.rewrittenScript) {
         ep.rewrittenScript = done.result.rewrittenScript
@@ -504,15 +508,15 @@ async function doRewrite() {
       })
       ep.rewrittenScript = out
       ep.updatedAt = nowIso()
-      persistDramas()
+      persistDramas(true,drama)
       toast(`AI 改写完成（使用技能：${skill?.name || '默认'}）`, 'success')
     }
   } catch (err) {
     if (!err?.cancelled) toast('改写失败：' + (err.message || err), 'error', 4200)
   } finally {
-    rewriting.value = false
-    rewritingProgress.value = ''
-    rewritingTaskId.value = ''
+    job.running = false
+    job.progress = ''
+    job.id = ''
   }
 }
 
@@ -523,9 +527,10 @@ async function copyText(str, label = '已复制') {
 /* ------------------------------ 03 资产制作 ------------------------------ */
 
 const assetFilter = ref('all')
-const extracting = ref(false)
-const extractingProgress = ref('')
-const extractingTaskId = ref('')
+const extractingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'asset.extract'))
+const extracting = computed(()=>extractingState.value.running)
+const extractingProgress = computed(()=>extractingState.value.progress)
+const extractingTaskId = computed(()=>extractingState.value.id)
 const batchAssetRunning = computed(()=>Boolean(assetBatch.value?.running))
 const assetBusyMap = ref({})
 const assetUploadTarget = ref(null)
@@ -541,85 +546,46 @@ const filteredAssets = computed(() => {
 const assetTypeLabel = (t) => ({ character: '角色', scene: '场景', prop: '道具' }[t] || '资产')
 
 async function doExtractAssets() {
-  const ep = activeEpisode.value
-  const drama = activeDrama.value
-  if (!ep || !drama || extracting.value) return
-  const choice = resolvedText.value
-  const channel = findChannel(choice.channelId)
-  if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
-  const skill = findSkill(state.localSkills, ep.extractSkillId, 'extract')
-  extracting.value = true
-  extractingProgress.value = '提交后台资产提取任务…'
-  try {
-    let extracted = []
-    if (state.server.ok && state.server.db) {
-      if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
-      const done = await runTaskWithProgress({
-        projectId: drama.id,
-        kind: 'asset.extract',
-        payload: {
-          dramaId: drama.id,
-          episodeId: ep.id,
-          projectId: drama.novelProjectId || drama.id,
-          channelId: choice.channelId,
-          model: choice.model,
-          scriptText: ep.rewrittenScript || ep.sourceText,
-          existingAssets: drama.assets || [],
-          skillId: ep.extractSkillId || '',
-          skillBody: skill?.body || '',
-          stylePrompt: drama.stylePrompt,
-        },
-        onTaskCreated: (t) => { extractingTaskId.value = t.id },
-        onProgress: (t) => { extractingProgress.value = t.progressMsg || '后台提取资产中…' },
+  const ep=activeEpisode.value,drama=activeDrama.value
+  if(!ep||!drama||extracting.value)return
+  if(batchAssetRunning.value||drama.assets.some(a=>assetGroupBusy(a)||a.pendingJob||a.looks?.some(l=>l.pendingJob)))return toast('请先完成资产生图或解除旧任务关联','info')
+  const scripts=projectAssetScripts(drama)
+  if(!scripts.length)return toast('请先录入剧本','info')
+  const choice=resolvedText.value,channel=findChannel(choice.channelId)
+  if(!channel||!choice.model)return toast('请先在顶栏选择文本模型','error')
+  const skill=findSkill(state.localSkills,ep.extractSkillId,'extract')
+  const job=extractingState.value
+  job.running=true;job.progress='准备全剧资产重新提取…'
+  try{
+    if(state.server.ok&&state.server.db){
+      if(!await persistDramas(true,drama))throw Error('项目尚未成功同步，请刷新后重试')
+      const done=await runTaskWithProgress({
+        projectId:drama.id,kind:'asset.extract',
+        payload:{dramaId:drama.id,episodeId:ep.id,channelId:choice.channelId,model:choice.model,skillId:ep.extractSkillId||'',skillBody:skill?.body||'',stylePrompt:drama.stylePrompt},
+        onTaskCreated:t=>{job.id=t.id},
+        onProgress:t=>{job.progress=t.progressMsg||'后台重新提取资产…'},
       })
-      if (done.result?.assets) { drama.assets = done.result.assets; toast(`提取完成：共 ${drama.assets.length} 项资产`, 'success'); return }
-      extracted = Array.isArray(done.result?.extracted) ? done.result.extracted : []
-    } else {
-      extracted = await runDramaExtractAssets({
-        channel,
-        model: choice.model,
-        scriptText: ep.rewrittenScript || ep.sourceText,
-        existingAssets: drama.assets || [],
-        skillBody: skill?.body || '',
-        stylePrompt: drama.stylePrompt,
-      })
-    }
-    let added = 0
-    for (const item of extracted) {
-      if(item.type==='character'){
-        const target=drama.assets.find(a=>a.type==='character'&&a.name===item.name)||item
-        target.looks ||= []
-        for(const v of item.variants||[]){
-          const label=String(v?.label||v?.name||v||'').trim()
-          if(label&&label!=='基础造型'&&!target.looks.some(l=>l.name===label))target.looks.push(makeLook(target,label,uid('look'),v?.promptDelta||v?.outfit||label))
-        }
+      if(!Array.isArray(done.result?.assets))throw Error('后台未返回完整资产列表')
+      await acceptExtractedAssets(drama.id,done.result.assets)
+      toast(`「${drama.title}」提取完成：共 ${done.result.assets.length} 项资产`,'success')
+    }else{
+      let extracted=[]
+      const chunks=scripts.flatMap(script=>Array.from({length:Math.ceil(script.length/2400)},(_,i)=>script.slice(i*2400,(i+1)*2400)))
+      for(let i=0;i<chunks.length;i++){
+        job.progress=`重新提取资产 ${i+1}/${chunks.length} 块…`
+        const next=await runDramaExtractAssets({channel,model:choice.model,scriptText:chunks[i],existingAssets:extracted,skillBody:skill?.body||'',stylePrompt:drama.stylePrompt})
+        extracted=mergeExtractedAssets([...extracted,...next])
       }
-
-      const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
-      if (exists) {
-        for (const key of ['appearance', 'imagePrompt', 'summary', 'subjectNo', 'aliases', 'voice', 'outfit', 'owner']) {
-          if ((!exists[key] || (Array.isArray(exists[key]) && !exists[key].length)) && item[key]) exists[key] = item[key]
-        }
-      } else {
-        drama.assets.push({
-          ...item,
-          id: uid('dasset'),
-          assetId: '',
-          src: '',
-          createdAt: nowIso(),
-        })
-        added++
-      }
+      if(!extracted.length)throw Error('未提取到有效资产，旧资产未修改')
+      const current=state.dramas.find(d=>d.id===drama.id)
+      if(!current)return
+      if(JSON.stringify(projectAssetScripts(current))!==JSON.stringify(scripts))throw Error('提取期间剧本已修改，请重新提取')
+      current.assets=replaceExtractedAssets(extracted,current.assets,uid,nowIso)
+      await persistDramas(true,current)
+      toast(`「${current.title}」提取完成：共 ${current.assets.length} 项资产`,'success')
     }
-    persistDramas(true, drama)
-    toast(`提取完成：新增 ${added} 项资产（共 ${drama.assets.length} 项）`, 'success')
-  } catch (err) {
-    if (!err?.cancelled) toast('提取资产失败：' + (err.message || err), 'error', 4200)
-  } finally {
-    extracting.value = false
-    extractingProgress.value = ''
-    extractingTaskId.value = ''
-  }
+  }catch(err){if(!err?.cancelled)toast('提取资产失败：'+(err.message||err),'error',4200)}
+  finally{finishTextTask(job)}
 }
 
 function addManualAsset(type = 'character') {
@@ -758,10 +724,11 @@ function pickOutfitForAsset(asset) {
 
 /* ------------------------------ 04 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
 
-const breaking = ref(false)
-const breakingProgress = ref('')
-const breakingTaskId = ref('')
-const resumableBreakTask = ref(null) // 失败但已有已完成分块断点的拆镜任务
+const breakingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'storyboard.split'))
+const breaking = computed(()=>breakingState.value.running)
+const breakingProgress = computed(()=>breakingState.value.progress)
+const breakingTaskId = computed(()=>breakingState.value.id)
+const resumableBreakTask = computed(()=>breakingState.value.resumable)
 const batchVideoRunning = computed(()=>Boolean(videoBatch.value?.running))
 const shotBusyMap = ref({})
 
@@ -826,49 +793,34 @@ function toggleAutoChain(e) {
   toast(ep.autoChainSameScene ? '已开启同场景自动尾帧接戏（切场自动断开）' : '已关闭自动尾帧接戏，可按镜头手动选择', 'info', 2000)
 }
 
-async function attachTaskIfActive(drama, ep) {
-  if (!state.server.ok || !state.server.db || !drama?.id || !ep?.id) return
-  resumableBreakTask.value = null
-  try {
-    const tasks = await listBackgroundTasks({ projectId: drama.id, limit: 20 })
-    const active=(kind)=>tasks.find(t=>t.kind===kind&&t.payload?.episodeId===ep.id&&['running','queued'].includes(t.status))
-    const rewrite=active('scene.expand'), extract=active('asset.extract')
-    if(rewrite&&!rewriting.value){
-      rewriting.value=true;rewritingTaskId.value=rewrite.id
-      waitForTask(rewrite.id,{onProgress:t=>{rewritingProgress.value=t.progressMsg}}).then(done=>{
-        if(done.result?.rewrittenScript)ep.rewrittenScript=done.result.rewrittenScript
-      }).catch(err=>{if(!err.cancelled)toast(err.message,'error')}).finally(()=>{rewriting.value=false;rewritingTaskId.value='';rewritingProgress.value=''})
+async function attachTaskIfActive(drama,ep) {
+  if(!state.server.ok||!state.server.db||!drama?.id||!ep?.id)return
+  const rewriteJob=textTaskState(drama.id,ep.id,'scene.expand')
+  const extractJob=textTaskState(drama.id,ep.id,'asset.extract')
+  const breakJob=textTaskState(drama.id,ep.id,'storyboard.split')
+  try{
+    const tasks=await listBackgroundTasks({projectId:drama.id,limit:200})
+    const active=kind=>tasks.find(t=>t.projectId===drama.id&&t.kind===kind&&(kind==='asset.extract'||t.payload?.episodeId===ep.id)&&['queued','running'].includes(t.status))
+    function attach(job,task,onDone,onFailure){
+      if(!task||job.running)return
+      job.running=true;job.id=task.id;job.progress=task.progressMsg||'后台执行中…'
+      waitForTask(task.id,{onProgress:t=>{job.progress=t.progressMsg}}).then(onDone).catch(err=>{
+        onFailure?.(err)
+        if(!err.cancelled)toast(err.message,'error')
+      }).finally(()=>finishTextTask(job))
     }
-    if(extract&&!extracting.value){
-      extracting.value=true;extractingTaskId.value=extract.id
-      waitForTask(extract.id,{onProgress:t=>{extractingProgress.value=t.progressMsg}}).then(done=>{
-        if(Array.isArray(done.result?.assets))drama.assets=done.result.assets
-      }).catch(err=>{if(!err.cancelled)toast(err.message,'error')}).finally(()=>{extracting.value=false;extractingTaskId.value='';extractingProgress.value=''})
-    }
-    const activeBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && (t.status === 'running' || t.status === 'queued'))
-    if (activeBreak && !breaking.value) {
-      breaking.value = true
-      breakingTaskId.value = activeBreak.id
-      breakingProgress.value = activeBreak.progressMsg || '后台拆镜进行中…'
-      waitForTask(activeBreak.id, { onProgress: (t) => { breakingProgress.value = t.progressMsg || '后台拆镜中…' } })
-        .then((done) => {
-          if (Array.isArray(done.result?.shots) && done.result.shots.length) {
-            ep.shots = done.result.shots
-            toast(`后台拆镜完成：共 ${ep.shots.length} 个分镜`, 'success')
-          }
-        })
-        .catch((err) => {
-          if (err?.task?.checkpoint?.completedChunks && Object.keys(err.task.checkpoint.completedChunks).length > 0) {
-            resumableBreakTask.value = err.task
-          }
-          if (!err?.cancelled) toast('后台拆镜失败：' + (err.message || err), 'error', 4200)
-        })
-        .finally(() => { breaking.value = false; breakingProgress.value = ''; breakingTaskId.value = '' })
-      return
-    }
-    const failedBreak = tasks.find((t) => t.kind === 'storyboard.split' && t.payload?.episodeId === ep.id && ['failed','cancelled'].includes(t.status) && Object.keys(t.checkpoint?.completedChunks || {}).length > 0)
-    if (failedBreak) resumableBreakTask.value = failedBreak
-  } catch {}
+    attach(rewriteJob,active('scene.expand'),done=>{
+      if(done.result?.rewrittenScript)ep.rewrittenScript=done.result.rewrittenScript
+    })
+    attach(extractJob,active('asset.extract'),async done=>{
+      if(Array.isArray(done.result?.assets))await acceptExtractedAssets(drama.id,done.result.assets)
+    })
+    const split=active('storyboard.split')
+    attach(breakJob,split,done=>{
+      if(done.result?.shots?.length)ep.shots=done.result.shots
+    },err=>{if(err.task?.checkpoint?.completedChunks&&Object.keys(err.task.checkpoint.completedChunks).length)breakJob.resumable=err.task})
+    if(!split&&!breakJob.running)breakJob.resumable=tasks.find(t=>t.kind==='storyboard.split'&&t.payload?.episodeId===ep.id&&['failed','cancelled'].includes(t.status)&&Object.keys(t.checkpoint?.completedChunks||{}).length)||null
+  }catch{}
 }
 
 watch(() => state.server.ok && state.server.db, async ready => {
@@ -894,24 +846,25 @@ async function resumeFailedStoryboard() {
   const t = resumableBreakTask.value
   const ep = activeEpisode.value
   if (!t || !ep || breaking.value) return
-  breaking.value = true
-  breakingTaskId.value = t.id
-  breakingProgress.value = '正在从断点继续拆镜…'
+  const job = breakingState.value
+  job.running = true
+  job.id = t.id
+  job.progress = '正在从断点继续拆镜…'
   try {
     await retryBackgroundTask(t.id)
-    const done = await waitForTask(t.id, { onProgress: (x) => { breakingProgress.value = x.progressMsg || '从断点续跑中…' } })
-    resumableBreakTask.value = null
+    const done = await waitForTask(t.id, { onProgress: (x) => { job.progress = x.progressMsg || '从断点续跑中…' } })
+    job.resumable = null
     if (Array.isArray(done.result?.shots) && done.result.shots.length) {
       ep.shots = done.result.shots
       toast(`断点续跑完成：共 ${ep.shots.length} 个分镜`, 'success')
     }
   } catch (err) {
-    if (err?.task) resumableBreakTask.value = err.task
+    if (err?.task) job.resumable = err.task
     if (!err?.cancelled) toast('断点续跑失败：' + (err.message || err), 'error', 4200)
   } finally {
-    breaking.value = false
-    breakingProgress.value = ''
-    breakingTaskId.value = ''
+    job.running = false
+    job.progress = ''
+    job.id = ''
   }
 }
 
@@ -929,14 +882,15 @@ async function doBreakStoryboards() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || breaking.value) return
+  const job = breakingState.value
   const choice = resolvedText.value
   const channel = findChannel(choice.channelId)
   if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
   const skill = findSkill(state.localSkills, ep.storyboardSkillId, 'storyboard')
   if (!canEditTimeline(ep)) return
-  breaking.value = true
-  breakingProgress.value = '提交后台拆镜任务…'
-  resumableBreakTask.value = null
+  job.running = true
+  job.progress = '提交后台拆镜任务…'
+  job.resumable = null
   try {
     if (state.server.ok && state.server.db) {
       if (!await persistDramas(true, drama)) throw new Error('项目尚未成功同步，请刷新后重试')
@@ -959,8 +913,8 @@ async function doBreakStoryboards() {
           aspect: drama.aspect,
           autoChainSameScene: ep.autoChainSameScene !== false,
         },
-        onTaskCreated: (t) => { breakingTaskId.value = t.id },
-        onProgress: (t) => { breakingProgress.value = t.progressMsg || `拆镜 ${t.progressCurrent}/${t.progressTotal} 块…` },
+        onTaskCreated: (t) => { job.id = t.id },
+        onProgress: (t) => { job.progress = t.progressMsg || `拆镜 ${t.progressCurrent}/${t.progressTotal} 块…` },
       })
       const list = Array.isArray(done.result?.shots) ? done.result.shots : []
       if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
@@ -977,7 +931,7 @@ async function doBreakStoryboards() {
         skillBody: skill?.body || '',
         stylePrompt: drama.stylePrompt,
         aspect: drama.aspect,
-        onProgress: text => { breakingProgress.value = text },
+        onProgress: text => { job.progress = text },
       })
       if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
       ep.shots = list.map(normalizeNewShot)
@@ -988,13 +942,13 @@ async function doBreakStoryboards() {
     }
   } catch (err) {
     if (err?.task?.checkpoint?.completedChunks && Object.keys(err.task.checkpoint.completedChunks).length > 0) {
-      resumableBreakTask.value = err.task
+      job.resumable = err.task
     }
     if (!err?.cancelled) toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
   } finally {
-    breaking.value = false
-    breakingProgress.value = ''
-    breakingTaskId.value = ''
+    job.running = false
+    job.progress = ''
+    job.id = ''
   }
 }
 
@@ -1897,14 +1851,14 @@ function sendExportToCanvas() {
                 <button class="btn btn-dark btn-sm" :disabled="extracting" @click="doExtractAssets">
                   <Loader2 v-if="extracting" :size="13" class="spin" />
                   <Users v-else :size="13" />
-                  {{ extracting ? (extractingProgress || '后台提取中…') : 'AI 提取资产' }}
+                  {{ extracting ? (extractingProgress || '后台提取中…') : 'AI 重新提取全剧资产' }}
                 </button>
-                <button class="btn btn-sm" :disabled="batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
+                <button class="btn btn-sm" :disabled="extracting || batchAssetRunning || !activeDrama.assets.length" @click="batchGenerateAssets">
                   <Loader2 v-if="batchAssetRunning" :size="13" class="spin" />
                   <ImageIcon v-else :size="13" />
                   {{ batchAssetRunning ? '并发生成中…' : '批量并发生定妆图' }}
                 </button>
-                <button class="btn btn-sm" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
+                <button class="btn btn-sm" :disabled="extracting" @click="addManualAsset('character')"><Plus :size="13" /> 手动新增</button>
               </div>
             </div>
 
@@ -1916,9 +1870,9 @@ function sendExportToCanvas() {
               <div v-if="!filteredAssets.length" class="inner-empty">
                 <Users :size="28" />
                 <strong>还没有资产</strong>
-                <p>点击右上角「AI 提取资产」自动从剧本中提取角色、场景和道具，并批量生成一致性定妆参考图。</p>
+                <p>点击右上角「AI 重新提取全剧资产」从项目所有分集剧本中提取角色、场景和道具，并批量生成一致性定妆参考图。</p>
               </div>
-              <div v-else class="asset-grid">
+              <div v-else class="asset-grid" :inert="extracting">
                 <article v-for="a in filteredAssets" :key="a.id" :data-batch-owner="a.id" class="asset-card">
                   <div class="ac-thumb" @click="srcOf(currentLook(a)) && openLightbox({ kind: 'image', src: srcOf(currentLook(a)), prompt: currentLook(a).imagePrompt })">
                     <img v-if="srcOf(currentLook(a))" :src="srcOf(currentLook(a))" :alt="a.name" />

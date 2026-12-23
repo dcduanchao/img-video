@@ -162,6 +162,11 @@ export function createDatabase(dbPath, storageDir) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_story_assets_proj_code ON story_assets(project_id, code);
 
+    CREATE TABLE IF NOT EXISTS story_asset_sequences (
+      project_id TEXT NOT NULL, scope TEXT NOT NULL, last_value INTEGER NOT NULL,
+      PRIMARY KEY(project_id, scope)
+    );
+
     CREATE TABLE IF NOT EXISTS story_asset_variants (
       id           TEXT PRIMARY KEY,
       project_id   TEXT NOT NULL,
@@ -646,7 +651,7 @@ export function createDatabase(dbPath, storageDir) {
   }
   function findActivePipelineTask(projectId, kind, episodeId = '') {
     const row = db.prepare(`SELECT id FROM pipeline_tasks WHERE project_id=? AND kind=?
-      AND status IN ('queued','running') AND COALESCE(json_extract(payload_json,'$.episodeId'),'')=? ORDER BY created_at DESC LIMIT 1`)
+      AND status IN ('queued','running') AND (kind='asset.extract' OR COALESCE(json_extract(payload_json,'$.episodeId'),'')=?) ORDER BY created_at DESC LIMIT 1`)
       .get(projectId, kind, episodeId)
     return row ? getPipelineTaskSummary(row.id) : null
   }

@@ -71,7 +71,7 @@ export function normalizeExtractedAssets(parsed, existingAssets = []) {
 }
 
 /** 将提取的资产合并入规范化表 story_assets / story_asset_variants */
-export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
+export function syncAssetsToStoryTables(dbStore, projectId, extractedList, {replace=false}={}) {
   if (!projectId || !Array.isArray(extractedList) || !extractedList.length) return { added: 0, updated: 0 }
   const existing = dbStore.listStoryAssets(projectId)
   const byKey = new Map()
@@ -84,6 +84,10 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
   const counts = { character: 0, location: 0, prop: 0 }
   for (const a of existing) counts[a.kind] = Math.max(counts[a.kind] || 0, Number(String(a.code).match(/\d+$/)?.[0]) || 0)
 
+  const keptAssets=new Set(), keptVariants=new Set()
+  const lastSeq=scope=>dbStore.db.prepare('SELECT last_value FROM story_asset_sequences WHERE project_id=? AND scope=?').get(projectId,scope)?.last_value||0
+  const saveSeq=(scope,n)=>dbStore.db.prepare('INSERT INTO story_asset_sequences VALUES (?,?,?) ON CONFLICT(project_id,scope) DO UPDATE SET last_value=MAX(last_value,excluded.last_value)').run(projectId,scope,n)
+  for(const kind of Object.keys(counts)){counts[kind]=Math.max(counts[kind],lastSeq(kind));saveSeq(kind,counts[kind])}
   let added = 0
   let updated = 0
   const now = nowIso()
@@ -91,24 +95,26 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
   for (const item of extractedList) {
     const kind = item.type === 'scene' ? 'location' : (item.type === 'prop' ? 'prop' : 'character')
     const key = `${kind}::${item.name.toLowerCase()}`
-    const hit = byKey.get(key) || (item.aliases || []).map(al => byKey.get(`${kind}::${String(al).toLowerCase()}`)).find(Boolean)
+    const candidate = byKey.get(key) || (item.aliases || []).map(al => byKey.get(`${kind}::${String(al).toLowerCase()}`)).find(Boolean)
+    const hit=replace&&keptAssets.has(candidate?.id)?null:candidate
     let assetId = hit?.id || ''
     let code = hit?.code || ''
 
     if (hit) {
-      const mergedAliases = [...new Set([...(hit.aliases || []), ...(item.aliases || [])])]
-      const basePrompt = hit.basePrompt || item.imagePrompt || item.appearance || ''
-      const meta = { ...(hit.meta || {}), subjectNo: item.subjectNo || hit.meta?.subjectNo, outfit: item.outfit || hit.meta?.outfit, owner: item.owner || hit.meta?.owner }
+      const mergedAliases = [...new Set([...(replace?[]:hit.aliases || []), ...(item.aliases || [])])]
+      const basePrompt = (replace?'':hit.basePrompt) || item.imagePrompt || item.appearance || ''
+      const meta = replace ? {subjectNo:item.subjectNo,outfit:item.outfit,owner:item.owner,summary:item.summary} : { ...(hit.meta || {}), subjectNo: item.subjectNo || hit.meta?.subjectNo, outfit: item.outfit || hit.meta?.outfit, owner: item.owner || hit.meta?.owner }
       dbStore.db.prepare(`
         UPDATE story_assets
-        SET aliases_json = ?, base_prompt = ?, voice_id = COALESCE(NULLIF(voice_id, ''), ?), meta_json = ?, updated_at = ?
+        SET name=?, aliases_json = ?, base_prompt = ?, voice_id = CASE WHEN ? THEN ? ELSE COALESCE(NULLIF(voice_id, ''), ?) END, meta_json = ?, updated_at = ?
         WHERE id = ?
-      `).run(JSON.stringify(mergedAliases), basePrompt, item.voice || '', JSON.stringify(meta), now, hit.id)
+      `).run(replace?item.name:hit.name,JSON.stringify(mergedAliases), basePrompt,replace?1:0,item.voice||'',item.voice || '', JSON.stringify(meta), now, hit.id)
       const merged = { ...hit, aliases: mergedAliases, basePrompt, meta }
       for (const name of [hit.name, item.name, ...mergedAliases]) byKey.set(`${kind}::${String(name).toLowerCase()}`, merged)
       updated++
     } else {
       counts[kind] = (counts[kind] || 0) + 1
+      saveSeq(kind,counts[kind])
       const prefix = kind === 'character' ? 'C' : (kind === 'location' ? 'L' : 'P')
       code = `${prefix}${String(counts[kind]).padStart(3, '0')}`
       assetId = makeId('sa')
@@ -123,24 +129,41 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList) {
       added++
     }
 
+    keptAssets.add(assetId)
     // 写入可选变体（如不同服装 / 昼夜）
     if (Array.isArray(item.variants) && item.variants.length && assetId && code) {
       const stored = dbStore.db.prepare('SELECT * FROM story_asset_variants WHERE project_id=? AND asset_id=?').all(projectId, assetId)
-      let seq = Math.max(0, ...stored.map(v => Number(v.code.match(/_V(\d+)$/)?.[1]) || 0))
+      let seq = Math.max(lastSeq(code), ...stored.map(v => Number(v.code.match(/_V(\d+)$/)?.[1]) || 0))
+      saveSeq(code,seq)
       for (const v of item.variants) {
         const label = String(typeof v === 'string' ? v : (v?.label || v?.name || '')).trim()
         if (!label || label==='基础造型' || label==='__base__') continue
         const delta = String(typeof v === 'string' ? v : (v?.promptDelta || v?.prompt || label)).trim()
         const old = stored.find(x => x.label.trim().toLowerCase() === label.toLowerCase())
-        if (old) continue // 已建档版本及其定妆参考图不可由提取任务覆盖
+        if (old) {
+          keptVariants.add(old.id)
+          if(replace)dbStore.db.prepare('UPDATE story_asset_variants SET label=?,prompt_delta=?,updated_at=? WHERE id=?').run(label,delta,now,old.id)
+          continue
+        }
         const vCode = `${code}_V${++seq}`
+        saveSeq(code,seq)
+        const variantId=makeId('sav')
         dbStore.db.prepare(`
           INSERT INTO story_asset_variants
             (id, project_id, asset_id, code, label, prompt_delta, ref_asset_id, ref_url, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, '', '', ?)
-        `).run(makeId('sav'), projectId, assetId, vCode, label, delta, now)
-        stored.push({ code: vCode, label })
+        `).run(variantId, projectId, assetId, vCode, label, delta, now)
+        stored.push({ id:variantId, code: vCode, label })
+        keptVariants.add(variantId)
       }
+    }
+  }
+  if(replace){
+    for(const a of existing){
+      // Record removed variant numbers before deleting them; old shot codes must never point at a new costume.
+      saveSeq(a.code,Math.max(lastSeq(a.code),0,...a.variants.map(v=>Number(v.code.match(/_V(\d+)$/)?.[1])||0)))
+      for(const v of a.variants)if(!keptVariants.has(v.id))dbStore.db.prepare('DELETE FROM story_asset_variants WHERE id=? AND project_id=?').run(v.id,projectId)
+      if(!keptAssets.has(a.id))dbStore.db.prepare('DELETE FROM story_assets WHERE id=? AND project_id=?').run(a.id,projectId)
     }
   }
   return { added, updated }

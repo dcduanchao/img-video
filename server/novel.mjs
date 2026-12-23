@@ -6,6 +6,7 @@
  *   - asset.extract  : 增量提取角色/场景/道具并全剧去重（含变体）-> 写入 story_assets & dramas
  */
 import crypto from 'node:crypto'
+import { projectAssetScripts, mergeExtractedAssets, validateAssetExtraction, replaceExtractedAssets } from './assetExtraction.mjs'
 import { computeTokenBudget, trimToTokenBudget, estimateTokens, assembleSceneContext } from './context.mjs'
 import { resolveChannelConfig, loadLocalSkillBody, parseLlmJson, serverChatCompletion, updateDramaInDb, getModelBudget } from './llm.mjs'
 import { assetDescription, normalizeExtractedAssets, syncAssetsToStoryTables, recordSceneMemory, selectRelevantAssets, syncDramaAssetReferences } from './storyMemory.mjs'
@@ -576,41 +577,40 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
     const model = String(p.model || '').trim()
     if (!model) throw new Error('未指定文本模型')
 
-    const scriptText = String(p.scriptText || '').trim()
-    if (!scriptText) throw new Error('剧本内容为空，无法提取资产')
+    const drama = p.dramaId ? dbStore.getDramaItem(p.dramaId) : null
+    if(p.dramaId && (!drama || task.projectId && task.projectId!==drama.id)) throw Error('资产提取项目不存在或不匹配')
+    const scripts = drama ? projectAssetScripts(drama) : [String(p.scriptText || '').trim()].filter(Boolean)
+    if (!scripts.length) throw new Error('剧本内容为空，无法提取资产')
 
     const stylePrompt = String(p.stylePrompt || '')
     const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'extract')
-    const existingAssets = Array.isArray(p.existingAssets) ? [...p.existingAssets] : []
-
-    const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
+    const snapshotHash=crypto.createHash('sha256').update(JSON.stringify(scripts)).digest('hex')
+    const prevCp = task.checkpoint?.assetSnapshotVersion === 2 && task.checkpoint.snapshotHash===snapshotHash ? task.checkpoint : {}
     const assetBudget=getModelBudget(channel,model,{maxOutputTokens:16384})
     const assetChunkChars=Math.max(300,Math.min(3600,Math.floor(assetBudget.availableInput*0.25)))
     const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
       ? prevCp.chunks
-      : (scriptText.length <= assetChunkChars ? [scriptText] : splitNovelIntoChapters(scriptText, { maxChapterChars: assetChunkChars }).map((c) => c.text))
+      : scripts.flatMap(scriptText => scriptText.length <= assetChunkChars ? [scriptText] : splitNovelIntoChapters(scriptText, { maxChapterChars: assetChunkChars }).map(c => c.text))
 
     const extractedByChunk = { ...(prevCp.extractedByChunk || {}) }
-    let runningAssets = [...existingAssets]
+    let runningAssets = []
 
     for (let i = 0; i < chunks.length; i++) {
       if (ctx.isCancelled()) return { cancelled: true }
       if (Array.isArray(extractedByChunk[String(i)])) {
-        for (const item of extractedByChunk[String(i)]) {
-          if (!runningAssets.some((a) => a.type === item.type && a.name === item.name)) runningAssets.push(item)
-        }
+        runningAssets = mergeExtractedAssets([...runningAssets,...extractedByChunk[String(i)]])
         continue
       }
 
       ctx.updateProgress({
         current: Object.keys(extractedByChunk).length,
         total: chunks.length,
-        msg: chunks.length > 1 ? `增量提取资产 ${i + 1}/${chunks.length} 块…` : 'AI 正在提取角色、场景与道具…',
-        checkpoint: { chunks, extractedByChunk },
+        msg: chunks.length > 1 ? `全剧重新提取资产 ${i + 1}/${chunks.length} 块…` : 'AI 正在提取角色、场景与道具…',
+        checkpoint: { assetSnapshotVersion:2, snapshotHash, chunks, extractedByChunk },
       })
 
       const existingSummary = runningAssets.length
-        ? `\n# 项目已有资产（同名或别名请复用已有名称与编号，禁止重复创建；换装/昼夜变化可写入 variants）\n${fitAllEntries(selectRelevantAssets(runningAssets,chunks[i]),Math.min(3500,Math.floor(assetBudget.availableInput*0.2)),a=>`- [${a.type}] ${a.name}：${assetDescription(a)}`) + '\n已有资产名称索引：' + fitAllEntries(runningAssets,Math.min(1800,Math.floor(assetBudget.availableInput*0.12)),a=>a.name)}`
+        ? `\n# 本次重新提取已确认的资产（同名或别名请复用名称与编号，仍须输出当前块出现的资产；换装/昼夜变化可写入 variants）\n${fitAllEntries(selectRelevantAssets(runningAssets,chunks[i]),Math.min(3500,Math.floor(assetBudget.availableInput*0.2)),a=>`- [${a.type}] ${a.name}：${assetDescription(a)}`) + '\n已有资产名称索引：' + fitAllEntries(runningAssets,Math.min(1800,Math.floor(assetBudget.availableInput*0.12)),a=>a.name)}`
         : ''
 
       const system = [
@@ -625,52 +625,39 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
         { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${chunks[i]}` },
       ], { temperature: 0.3, maxTokens: 16384, requireComplete:true })
 
-      const normalized = normalizeExtractedAssets(parseLlmJson(raw), runningAssets)
+      const normalized = normalizeExtractedAssets(validateAssetExtraction(parseLlmJson(raw,{strict:true})), runningAssets)
       extractedByChunk[String(i)] = normalized
-      for (const item of normalized) {
-        if (!runningAssets.some((a) => a.type === item.type && a.name === item.name)) runningAssets.push(item)
-      }
+      runningAssets = mergeExtractedAssets([...runningAssets,...normalized])
 
       ctx.updateProgress({
         current: Object.keys(extractedByChunk).length,
         total: chunks.length,
         msg: `已提取 ${Object.keys(extractedByChunk).length}/${chunks.length} 块`,
-        checkpoint: { chunks, extractedByChunk },
+        checkpoint: { assetSnapshotVersion:2, snapshotHash, chunks, extractedByChunk },
       })
     }
 
-    const allExtracted = chunks.flatMap((_, i) => extractedByChunk[String(i)] || [])
-    const projectId = String(p.projectId || p.dramaId || '')
-    if (projectId) syncAssetsToStoryTables(dbStore, projectId, allExtracted)
-
-    let added = 0
-    let totalCount = allExtracted.length
-    let savedAssets = null
-    if (p.dramaId) {
-      const updatedDrama = updateDramaInDb(dbStore, p.dramaId, (drama) => {
-        if (!Array.isArray(drama.assets)) drama.assets = []
-        for (const item of allExtracted) {
-          const exists = drama.assets.find((a) => a.type === item.type && a.name === item.name)
-          if (exists) {
-            for (const key of ['appearance', 'imagePrompt', 'summary', 'subjectNo', 'aliases', 'voice', 'outfit', 'owner']) {
-              if ((!exists[key] || (Array.isArray(exists[key]) && !exists[key].length)) && item[key]) exists[key] = item[key]
-            }
-          } else {
-            drama.assets.push({
-              ...item,
-              id: makeId('dasset'),
-              assetId: '',
-              src: '',
-              createdAt: nowIso(),
-            })
-            added++
-          }
-        }
-        syncDramaAssetReferences(dbStore,drama)
-        totalCount = drama.assets.length
-      })
-      if (updatedDrama) {totalCount = updatedDrama.assets.length; savedAssets=updatedDrama.assets}
-    }
+    if(ctx.isCancelled())return {cancelled:true}
+    const allExtracted = mergeExtractedAssets(chunks.flatMap((_, i) => extractedByChunk[String(i)] || []))
+    if(!allExtracted.length)throw Error('未提取到有效资产，旧资产未修改')
+    const projectId = String(drama?.novelProjectId || drama?.id || p.projectId || '')
+    let added=0,totalCount=allExtracted.length,savedAssets=null
+    dbStore.withTx(()=>{
+      if(p.dramaId){
+        const updatedDrama=updateDramaInDb(dbStore,p.dramaId,current=>{
+          if(JSON.stringify(projectAssetScripts(current))!==JSON.stringify(scripts))throw Error('提取期间剧本已修改，请重新提取')
+          const previous=current.assets||[]
+          current.assets=replaceExtractedAssets(allExtracted,previous,makeId,nowIso)
+          const oldIds=new Set(previous.map(a=>a.id))
+          added=current.assets.filter(a=>!oldIds.has(a.id)).length
+          syncAssetsToStoryTables(dbStore,projectId,allExtracted,{replace:true})
+          syncDramaAssetReferences(dbStore,current)
+        })
+        if(!updatedDrama)throw Error('项目已删除，未写入资产')
+        savedAssets=updatedDrama.assets
+        totalCount=savedAssets.length
+      }else if(projectId)syncAssetsToStoryTables(dbStore,projectId,allExtracted,{replace:true})
+    })
 
     return {
       dramaId: p.dramaId || '',
