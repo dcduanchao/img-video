@@ -5,7 +5,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { createDatabase } from '../server/db.mjs'
 import { createTaskRunner } from '../server/taskRunner.mjs'
-import { createSplitStoryboardHandler, normalizeStoryboardPayload } from '../server/storyboard.mjs'
+import { createSplitStoryboardHandler, normalizeStoryboardPayload, clearEpisodeShots } from '../server/storyboard.mjs'
 import { allocateEpisodeSources, createAnalyzeNovelHandler, createExpandSceneHandler } from '../server/novel.mjs'
 import { syncAssetsToStoryTables, recordSceneMemory, syncDramaAssetReferences } from '../server/storyMemory.mjs'
 import { computeTokenBudget, estimateTokens, trimToTokenBudget, assembleSceneContext } from '../server/context.mjs'
@@ -206,4 +206,46 @@ test('后台拆镜让模型引用真实资产 ID，规范化场景与有序引�
   assert.deepEqual(shot.referenceImages,['沈昭宁','王府庭院·雪夜'])
   assert.equal(shot.locationVariantId,drama.assets[1].storyCode)
   assert.deepEqual(db.getDramaItem(drama.id).episodes[0].shots[0].referenceBindings,shot.referenceBindings)
+})
+
+
+test('清空当前集分镜、旧断点和规范表，不误删其他集/项目/剧本，旧任务不可重试',async t=>{
+  const {db}=setup(t)
+  const assets=[{id:'hero',name:'女主',type:'character',assetId:'reference'}]
+  const drama={id:'clear-test',novelProjectId:'novel-clear',assets,episodes:[
+    {id:'first',title:'第 1 集',sourceText:'原稿',rewrittenScript:'改写',shots:[],exportedUrl:'/storage/old.mp4',exportedDuration:10},
+    {id:'second',title:'第 2 集',sourceText:'另一集',shots:[],exportedUrl:'/storage/keep.mp4'}]}
+  db.upsertCollectionItem('dramas',drama)
+  db.upsertCollectionItem('dramas',{id:'other',assets:[],episodes:[{id:'first',title:'第 1 集',shots:[{id:'other-shot'}]}]})
+  t.mock.method(globalThis,'fetch',async()=>reply(clip))
+  const handler=createSplitStoryboardHandler({dbStore:db,skillsDir:path.resolve('skills')})
+  const payload=(episodeId,episodeNum)=>({dramaId:drama.id,episodeId,episodeNum,projectId:drama.novelProjectId,channelId:'mock',model:'mock',scriptText:'第1场：厅堂\n女主走入。'})
+  await handler({payload:payload('first',1)},ctx)
+  const second=await handler({payload:payload('second',2)},ctx)
+  const existing=db.getDramaItem(drama.id).episodes[0].shots
+  const old=db.createPipelineTask({projectId:drama.id,kind:'storyboard.split',payload:payload('first',1)})
+  db.updatePipelineTask(old.id,{status:'failed',checkpoint:{chunks:['旧稿'],completedChunks:{0:existing}}})
+  const keep=db.createPipelineTask({projectId:drama.id,kind:'storyboard.split',payload:payload('second',2)})
+  db.updatePipelineTask(keep.id,{status:'failed',checkpoint:{completedChunks:{0:second.shots}}})
+  const running=db.createPipelineTask({projectId:drama.id,kind:'storyboard.split',payload:payload('first',1)})
+  assert.equal(clearEpisodeShots(db,drama.id,'first').status,409)
+  assert.equal(db.getDramaItem(drama.id).episodes[0].shots.length,2)
+  db.updatePipelineTask(running.id,{status:'cancelled'})
+  const cleared=clearEpisodeShots(db,drama.id,'first')
+  assert.equal(cleared.status,200);assert.equal(cleared.removed,2);assert.equal(cleared.clearedTasks,2)
+  const result=db.getDramaItem(drama.id)
+  assert.deepEqual(result.assets,assets)
+  assert.deepEqual(result.episodes[0].shots,[])
+  assert.equal(result.episodes[0].sourceText,'原稿');assert.equal(result.episodes[0].rewrittenScript,'改写')
+  assert.equal(result.episodes[0].exportedUrl,'');assert.equal(result.episodes[0].exportedDuration,0)
+  assert.equal(result.episodes[1].exportedUrl,'/storage/keep.mp4');assert.deepEqual(result.episodes[1].shots,JSON.parse(JSON.stringify(second.shots)))
+  assert.equal(db.getDramaItem('other').episodes[0].shots[0].id,'other-shot')
+  assert.equal(db.db.prepare('SELECT count(*) n FROM story_shots WHERE project_id=? AND episode_num=1').get(drama.novelProjectId).n,0)
+  assert.equal(db.db.prepare('SELECT count(*) n FROM story_shots WHERE project_id=? AND episode_num=2').get(drama.novelProjectId).n,2)
+  assert.equal(db.getPipelineTask(old.id),null);assert.ok(db.getPipelineTask(keep.id))
+  assert.equal(db.db.prepare('SELECT count(*) n FROM pipeline_task_chunks WHERE task_id=?').get(old.id).n,0)
+  const runner=createTaskRunner(db);assert.equal(runner.retryTask(old.id),null);runner.stop()
+  assert.equal(clearEpisodeShots(db,drama.id,'unknown').status,404)
+  const fresh=await handler({payload:payload('first',1)},ctx)
+  assert.equal(fresh.shots.length,2);assert.notEqual(fresh.shots[0].id,existing[0].id)
 })

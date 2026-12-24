@@ -79,6 +79,11 @@ export function waitForTask(taskId, { onProgress } = {}) {
     let settled = false, finishing = false, pollTimer = null, unsub = () => {}, polling = false
     const stopPoll = () => { if (pollTimer) clearInterval(pollTimer); pollTimer = null }
     const cleanup = () => { stopPoll(); unsub() }
+    const missingTask=()=>{
+      if(settled)return
+      settled=true;cleanup()
+      const error=new Error('任务已清空或不存在');error.cancelled=true;reject(error)
+    }
     const handle = async (t) => {
       if (!t || t.id !== taskId || settled || finishing) return
       onProgress?.(t)
@@ -86,6 +91,7 @@ export function waitForTask(taskId, { onProgress } = {}) {
         finishing = true
         try {
           const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}?result=1`, { cache:'no-store' })
+          if(r.status===404)return missingTask()
           const j = await r.json()
           if (!r.ok || !j?.task?.result) throw new Error(j?.error || '任务结果暂未读取成功')
           settled = true; cleanup(); resolve(j.task)
@@ -101,13 +107,14 @@ export function waitForTask(taskId, { onProgress } = {}) {
       polling = true
       try {
         const r = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, { cache:'no-store' })
+        if(r.status===404)return missingTask()
         if (!r.ok) return
         const j = await r.json(); if (j.task) await handle(j.task)
       } catch {} finally { polling = false }
     }
     function startPoll() { if (!pollTimer && !settled) { pollTimer = setInterval(poll, 3000); poll() } }
     unsub = subscribeTaskStream({
-      taskId, onSnapshot: list => { stopPoll(); const t=list.find(x=>x.id===taskId); if(t) handle(t) },
+      taskId, onSnapshot: list => { const t=list.find(x=>x.id===taskId); if(t){stopPoll();handle(t)}else startPoll() },
       onTask:t => { stopPoll(); handle(t) }, onError:startPoll,
     })
     // 连接建立或收到 EventSource 事件后关掉轮询，断连自动恢复。

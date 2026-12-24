@@ -57,4 +57,13 @@ test('真实 HTTP 后台拆镜/SSE/结果接口：无原文重复传输，增量
  assert.deepEqual(after.items.find(x=>x.id==='drama').episodes,d.episodes)
  assert.equal(after.items.find(x=>x.id==='other').assets.length,1)
  assert.equal((await post('/api/dramas/missing/assets/clear',{})).status,404)
+ const clearShots=await post('/api/dramas/drama/episodes/ep1/shots/clear',{})
+ assert.equal(clearShots.status,200);assert.equal((await clearShots.json()).removed,1)
+ const afterShots=await (await fetch(base+'/api/state/collection/dramas')).json()
+ assert.deepEqual(afterShots.items.find(x=>x.id==='drama').episodes[0].shots,[])
+ assert.deepEqual(afterShots.items.find(x=>x.id==='drama').episodes[1],d.episodes[1])
+ assert.equal((await fetch(base+'/api/tasks/'+task.id)).status,404)
+ assert.equal((await post('/api/tasks/'+task.id+'/retry',{})).status,404)
+ assert.equal((await post('/api/dramas/drama/episodes/missing/shots/clear',{})).status,404)
+
 })

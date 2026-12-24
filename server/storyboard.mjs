@@ -430,3 +430,55 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     }
   }
 }
+
+/** Explicitly discard only one episode's old timeline and split checkpoints. */
+export function clearEpisodeShots(dbStore,dramaId,episodeId){
+  return dbStore.withTx(()=>{
+    const drama=dbStore.getDramaItem(dramaId)
+    const episode=drama?.episodes?.find(ep=>ep.id===episodeId)
+    if(!episode)return {status:404,error:'项目或剧集不存在'}
+    // Other tasks in the same project may read this timeline as continuity context.
+    const active=dbStore.db.prepare("SELECT id FROM pipeline_tasks WHERE project_id=? AND status IN ('queued','running') LIMIT 1").get(dramaId)
+    if(active)return {status:409,error:'本项目有后台任务正在执行，请等待完成或取消后再清空'}
+    const allTasks=dbStore.db.prepare(`SELECT id,json_extract(payload_json,'$.episodeId') AS episode_id,
+      COALESCE(json_extract(payload_json,'$.episodeNum'),1) AS episode_num
+      FROM pipeline_tasks WHERE project_id=? AND kind='storyboard.split'
+      AND (json_extract(payload_json,'$.dramaId')=? OR json_extract(payload_json,'$.dramaId') IS NULL)`).all(dramaId,dramaId)
+    const tasks=allTasks.filter(t=>t.episode_id===episodeId)
+    const numOf=ep=>{
+      const title=String(ep?.title||'')
+      const m=title.match(/第\s*(\d+)\s*集/)||title.match(/(?:ep|e)\s*0*(\d+)/i)||title.match(/(\d+)/)
+      return m?Number(m[1]):100000
+    }
+    const projectId=drama.novelProjectId||drama.id
+    const numbers=new Set([numOf(episode),...tasks.map(t=>Number(t.episode_num)||1)])
+    const otherNumbers=new Set([
+      ...drama.episodes.filter(ep=>ep.id!==episodeId).map(numOf),
+      ...allTasks.filter(t=>t.episode_id!==episodeId).map(t=>Number(t.episode_num)||1)
+    ])
+    // The normalized table is keyed by episode number, not episode ID.
+    // If legacy titles collide, only remove exact known shot IDs instead.
+    const sharedProject=dbStore.db.prepare("SELECT id FROM dramas WHERE id<>? AND (id=? OR json_extract(data,'$.novelProjectId')=?) LIMIT 1").get(dramaId,projectId,projectId)
+    for(const n of numbers)if(!sharedProject&&!otherNumbers.has(n)){
+      dbStore.db.prepare('DELETE FROM story_shots WHERE project_id=? AND episode_num=?').run(projectId,n)
+    }
+    const removeShot=dbStore.db.prepare('DELETE FROM story_shots WHERE project_id=? AND id=?')
+    const removed=episode.shots?.length||0
+    for(const shot of episode.shots||[])if(shot.id)removeShot.run(projectId,shot.id)
+    // Old terminal tasks must not be resumable after an explicit reset.
+    for(const task of tasks){
+      const full=dbStore.getPipelineTask(task.id)
+      for(const shot of full?.result?.shots||[])if(shot.id)removeShot.run(projectId,shot.id)
+      for(const block of Object.values(full?.checkpoint?.completedChunks||{})){
+        if(Array.isArray(block))for(const shot of block)if(shot.id)removeShot.run(projectId,shot.id)
+      }
+      dbStore.db.prepare('DELETE FROM pipeline_task_chunks WHERE task_id=?').run(task.id)
+      dbStore.db.prepare('DELETE FROM pipeline_tasks WHERE id=?').run(task.id)
+    }
+    const updatedAt=nowIso()
+    Object.assign(episode,{shots:[],exportedUrl:'',exportedDuration:0,updatedAt})
+    drama.updatedAt=updatedAt
+    dbStore.upsertCollectionItem('dramas',drama)
+    return {status:200,episodeId,shots:[],exportedUrl:'',exportedDuration:0,updatedAt,removed,clearedTasks:tasks.length}
+  })
+}

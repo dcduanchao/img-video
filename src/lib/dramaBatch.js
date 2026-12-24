@@ -13,6 +13,11 @@ export function batchScope(projectId, episodeId, kind) {
 export function getBatch(projectId, episodeId, kind) {
   return batches.get(batchScope(projectId,episodeId,kind)) || null
 }
+export function forgetBatch(projectId,episodeId,kind){
+  const key=batchScope(projectId,episodeId,kind)
+  if(batches.get(key)?.running)return false
+  return batches.delete(key)
+}
 export function beginBatch(projectId, episodeId, kind, items) {
   const key=batchScope(projectId,episodeId,kind)
   if (batches.get(key)?.running) return null

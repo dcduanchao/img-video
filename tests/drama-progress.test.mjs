@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {beginBatch,getBatch,updateBatchTask,endBatch,batchRecord,taskActive,summarizeBatch} from '../src/lib/dramaBatch.js'
+import {beginBatch,getBatch,forgetBatch,updateBatchTask,endBatch,batchRecord,taskActive,summarizeBatch} from '../src/lib/dramaBatch.js'
 
 test('批量任务初始排队，只有获取模型/实例槽位后进入执行中，终态不被迟到通知覆盖',()=>{
   const batch=beginBatch('p','e','asset',[{id:'1',label:'角色A',model:'GPT-Image'},{id:'2',label:'角色B'}])
@@ -34,4 +34,16 @@ test('批次按项目、剧集、阶段区分，避免重复提交并支持组�
   assert.equal(batchRecord(video,'s').message,'选定 GPU 离线')
   assert.equal(summarizeBatch(video).failed,1)
   endBatch(a);endBatch(frame)
+})
+
+
+test('清空只移除本集已结束的视频和首帧批次，运行中批次不删除',()=>{
+  const first=beginBatch('clear-batches','e1','video',[{id:'a'}])
+  const second=beginBatch('clear-batches','e2','video',[{id:'b'}])
+  assert.equal(forgetBatch('clear-batches','e1','video'),false)
+  endBatch(first)
+  assert.equal(forgetBatch('clear-batches','e1','video'),true)
+  assert.equal(getBatch('clear-batches','e1','video'),null)
+  assert.equal(getBatch('clear-batches','e2','video'),second)
+  endBatch(second)
 })

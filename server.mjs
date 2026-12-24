@@ -17,7 +17,7 @@ import { syncDramaAssetReferences, clearDramaAssets } from './server/storyMemory
 import { applyDramaPatch } from './server/dramaPatch.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
 import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
-import { createSplitStoryboardHandler } from './server/storyboard.mjs'
+import { createSplitStoryboardHandler, clearEpisodeShots } from './server/storyboard.mjs'
 import { createAnalyzeNovelHandler, createExpandSceneHandler, createExtractAssetsHandler } from './server/novel.mjs'
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
@@ -1101,6 +1101,11 @@ const server = http.createServer(async (req, res) => {
     const clearAssetsRoute=p.match(/^\/api\/dramas\/([^/]+)\/assets\/clear$/)
     if(clearAssetsRoute&&req.method==='POST'){
       const result=clearDramaAssets(dbStore,decodeURIComponent(clearAssetsRoute[1]))
+      return sendJson(res,result.status,result)
+    }
+    const clearShotsRoute=p.match(/^\/api\/dramas\/([^/]+)\/episodes\/([^/]+)\/shots\/clear$/)
+    if(clearShotsRoute&&req.method==='POST'){
+      const result=clearEpisodeShots(dbStore,decodeURIComponent(clearShotsRoute[1]),decodeURIComponent(clearShotsRoute[2]))
       return sendJson(res,result.status,result)
     }
     if (p.startsWith('/api/state/collection/')) {

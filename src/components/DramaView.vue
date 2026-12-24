@@ -14,14 +14,14 @@ import { useDramaProduction } from '../lib/useDramaProduction.js'
 import DramaControls from './DramaControls.vue'
 import DramaBatchPanel from './DramaBatchPanel.vue'
 import { activeLook, currentLook, makeLook, BASE_LOOK, hasImage, buildRedrawSpec, resolveShotLook, applyLookRange, wardrobePromptLocks } from '../lib/wardrobe.js'
-import { getBatch, beginBatch, batchRecord, taskActive, updateBatchTask, endBatch, phaseLabels } from '../lib/dramaBatch.js'
+import { getBatch, beginBatch, forgetBatch, batchRecord, taskActive, updateBatchTask, endBatch, phaseLabels } from '../lib/dramaBatch.js'
 import ModelPicker from './ModelPicker.vue'
 import {
   state, uid, nowIso, toast, srcOf, openLightbox, openOutfitPicker, downloadCurrent,
   textGroups, imageGroups, videoGroups, resolveChoice, findChannel,
   runImageGeneration, runVideoGeneration, generationConcurrency, registerAsset, pushGalleryItem,
   addAssetObjectToCanvas, createDramaProject, createDramaEpisode, deleteDramaProject,
-  persistDramas, acceptExtractedAssets, clearProjectAssets, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
+  persistDramas, acceptExtractedAssets, clearProjectAssets, clearProjectEpisodeShots, openSkillInWorkshop, formatElapsed, syncCollectionsFromServer,
 } from '../store.js'
 import {
   runTaskWithProgress, waitForTask, listBackgroundTasks, retryBackgroundTask, cancelBackgroundTask,
@@ -630,7 +630,7 @@ function addManualAsset(type = 'character') {
 }
 
 function canEditTimeline(ep) {
-  if (batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(s => working(s) || s.pendingJob)) {
+  if (clearingShots.value || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(s => working(s) || s.pendingJob)) {
     toast('请先完成或恢复任务，再调整分镜', 'info')
     return false
   }
@@ -751,6 +751,8 @@ function pickOutfitForAsset(asset) {
 
 const breakingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'storyboard.split'))
 const breaking = computed(()=>breakingState.value.running)
+const clearingShotsState=computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'storyboard.clear'))
+const clearingShots=computed(()=>clearingShotsState.value.running)
 const breakingProgress = computed(()=>breakingState.value.progress)
 const breakingTaskId = computed(()=>breakingState.value.id)
 const resumableBreakTask = computed(()=>breakingState.value.resumable)
@@ -811,7 +813,7 @@ function applyAutoChainModes(ep) {
 
 function toggleAutoChain(e) {
   const ep = activeEpisode.value
-  if (!ep || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(working)) return
+  if (!ep || clearingShots.value || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(working)) return
   ep.autoChainSameScene = !!e.target.checked
   applyAutoChainModes(ep)
   persistDramas()
@@ -823,6 +825,7 @@ async function attachTaskIfActive(drama,ep) {
   const rewriteJob=textTaskState(drama.id,ep.id,'scene.expand')
   const extractJob=textTaskState(drama.id,ep.id,'asset.extract')
   const breakJob=textTaskState(drama.id,ep.id,'storyboard.split')
+  const clearJob=textTaskState(drama.id,ep.id,'storyboard.clear'),clearRevision=clearJob.revision||0
   try{
     const tasks=await listBackgroundTasks({projectId:drama.id,limit:200})
     const active=kind=>tasks.find(t=>t.projectId===drama.id&&t.kind===kind&&(kind==='asset.extract'||t.payload?.episodeId===ep.id)&&['queued','running'].includes(t.status))
@@ -840,6 +843,7 @@ async function attachTaskIfActive(drama,ep) {
     attach(extractJob,active('asset.extract'),async done=>{
       if(Array.isArray(done.result?.assets))await acceptExtractedAssets(drama.id,done.result.assets)
     })
+    if(clearJob.running||(clearJob.revision||0)!==clearRevision)return
     const split=active('storyboard.split')
     attach(breakJob,split,done=>{
       if(done.result?.shots?.length)ep.shots=done.result.shots
@@ -870,7 +874,7 @@ watch(activeEpisode, (ep) => {
 async function resumeFailedStoryboard() {
   const t = resumableBreakTask.value
   const ep = activeEpisode.value
-  if (!t || !ep || breaking.value) return
+  if (!t || !ep || breaking.value || clearingShots.value) return
   const job = breakingState.value
   job.running = true
   job.id = t.id
@@ -906,7 +910,7 @@ async function cancelActiveBreakTask() {
 async function doBreakStoryboards() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
-  if (!ep || !drama || breaking.value) return
+  if (!ep || !drama || breaking.value || clearingShots.value) return
   const job = breakingState.value
   const choice = resolvedText.value
   const channel = findChannel(choice.channelId)
@@ -977,6 +981,24 @@ async function doBreakStoryboards() {
   }
 }
 
+async function doClearShots(){
+  const ep=activeEpisode.value,drama=activeDrama.value
+  if(!ep||!drama||clearingShots.value)return
+  if(breaking.value||batchVideoRunning.value||batchKeyframeRunning.value||exporting.value||ep.shots.some(working)){
+    return toast('请先完成本集正在执行的任务','info')
+  }
+  if(!confirm(`清空「${drama.title} · ${ep.title}」的 ${ep.shots.length} 个旧分镜、首尾帧及视频绑定和拆镜断点？原剧本、AI 改写、角色资产及素材文件不会删除。清空后可手动重新拆镜；不会取消已提交的远程任务。`))return
+  const job=clearingShotsState.value,splitJob=breakingState.value
+  job.running=true;job.revision=(job.revision||0)+1
+  try{
+    const removed=await clearProjectEpisodeShots(drama,ep)
+    splitJob.resumable=null
+    forgetBatch(drama.id,ep.id,'keyframe');forgetBatch(drama.id,ep.id,'video')
+    toast(`已清空本集 ${removed} 镜及旧断点，请重新 AI 拆解分镜`,'success')
+  }catch(err){toast(err.message||'清空分镜失败','error')}
+  finally{finishTextTask(job)}
+}
+
 function quickParseShotTags() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
@@ -995,7 +1017,7 @@ function quickParseShotTags() {
 }
 
 function addManualShot() {
-  if (!activeEpisode.value) return
+  if (!activeEpisode.value || clearingShots.value || !canEditTimeline(activeEpisode.value)) return
   activeEpisode.value.shots.push(normalizeNewShot({}, activeEpisode.value.shots.length))
   persistDramas()
 }
@@ -1232,7 +1254,7 @@ async function generateShotVideo(shot, idx, batch=null) {
 const batchKeyframeRunning = computed(()=>Boolean(keyframeBatch.value?.running))
 async function batchGenerateKeyframes() {
   const ep=activeEpisode.value,drama=activeDrama.value
-  if(!ep||!drama||batchKeyframeRunning.value||batchVideoRunning.value)return
+  if(!ep||!drama||clearingShots.value||batchKeyframeRunning.value||batchVideoRunning.value)return
   const targets=ep.shots.map((s,i)=>({s,i})).filter(({s})=>!working(s)&&!s.keyframeAssetId&&!s.keyframeSrc)
   if(!targets.length){toast('所有镜头都已有首帧图','info');return}
   const batch=beginBatch(drama.id,ep.id,'keyframe',targets.map(({s,i})=>({id:s.id,label:`#${i+1} ${s.title||'镜头'}`,model:resolvedImage.value?.model})))
@@ -1254,7 +1276,7 @@ const sequentialVideo=computed(()=>needsSequentialVideo(activeEpisode.value))
 const sequentialVideoBusy=computed(()=>sequentialVideo.value&&Boolean(activeEpisode.value?.shots.some(working)))
 async function batchGenerateVideos() {
   const ep=activeEpisode.value,drama=activeDrama.value
-  if(!ep||!drama||batchVideoRunning.value||batchKeyframeRunning.value)return
+  if(!ep||!drama||clearingShots.value||batchVideoRunning.value||batchKeyframeRunning.value)return
   if(ep.shots.some(working))return toast('请先等待本集正在执行的镜头任务','info')
   const pending=ep.shots.map((s,i)=>({s,i})).filter(({s})=>!s.videoUrl)
   if(!pending.length)return toast('所有镜头均已出片','info')
@@ -1307,7 +1329,7 @@ function chooseReferenceSlot(shot,index,id){
 }
 async function repairEpisodeReferences(){
   const ep=activeEpisode.value,drama=activeDrama.value
-  if(!ep||!drama||batchVideoRunning.value||batchKeyframeRunning.value)return
+  if(!ep||!drama||clearingShots.value||batchVideoRunning.value||batchKeyframeRunning.value)return
   let changed=0,unresolved=0
   for(const shot of ep.shots){
     if(working(shot)||shot.pendingJob)continue
@@ -1387,7 +1409,7 @@ const exportableShots = computed(() => (activeEpisode.value?.shots || []).filter
 async function doExportEpisode() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
-  if (!ep || !drama || exporting.value) return
+  if (!ep || !drama || exporting.value || clearingShots.value) return
   const clips = ep.shots.filter((s) => s.videoUrl && s.includeExport !== false).map((s) => s.videoUrl)
   if (!clips.length) { toast('请至少勾选 1 个已出片的分镜', 'info'); return }
   exporting.value = true
@@ -2013,7 +2035,11 @@ function sendExportToCanvas() {
                 <select v-model="activeEpisode.videoPromptSkillId" class="input sm skill-select" title="视频提示词 Skill">
                   <option v-for="skill in videoPromptSkills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
                 </select>
-                <button class="btn btn-dark btn-sm" :disabled="breaking || batchVideoRunning || batchKeyframeRunning" @click="doBreakStoryboards">
+                <button class="btn btn-sm danger" :disabled="clearingShots || breaking || batchVideoRunning || batchKeyframeRunning" @click="doClearShots">
+                  <Loader2 v-if="clearingShots" :size="13" class="spin" /><Trash2 v-else :size="13" />
+                  {{ clearingShots ? '清空中…' : '清空分镜' }}
+                </button>
+                <button class="btn btn-dark btn-sm" :disabled="clearingShots || breaking || batchVideoRunning || batchKeyframeRunning" @click="doBreakStoryboards">
                   <Loader2 v-if="breaking" :size="13" class="spin" />
                   <Scissors v-else :size="13" />
                   {{ breaking ? (breakingProgress || '后台拆镜中…') : 'AI 拆解分镜' }}
@@ -2021,25 +2047,25 @@ function sendExportToCanvas() {
                 <button v-if="breaking && breakingTaskId" class="btn btn-sm danger" title="取消当前后台拆镜任务（已完成分块会保留在断点中）" @click="cancelActiveBreakTask">
                   <Square :size="12" /> 取消
                 </button>
-                <button v-else-if="resumableBreakTask" class="btn btn-sm" style="border-color: rgba(24,160,88,.45); color: #19824a" title="从上次已落库的分块继续，不重做已完成块" @click="resumeFailedStoryboard">
+                <button v-else-if="resumableBreakTask" :disabled="clearingShots" class="btn btn-sm" style="border-color: rgba(24,160,88,.45); color: #19824a" title="从上次已落库的分块继续，不重做已完成块" @click="resumeFailedStoryboard">
                   <RefreshCw :size="12" /> 从断点继续 ({{ Object.keys(resumableBreakTask.checkpoint?.completedChunks || {}).length }}/{{ resumableBreakTask.progressTotal || '?' }} 块)
                 </button>
-                <button class="btn btn-sm" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
+                <button class="btn btn-sm" :disabled="clearingShots" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
                 <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">
                   <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" :disabled="batchVideoRunning || batchKeyframeRunning" @change="toggleAutoChain" />
                   <span>同场景自动尾帧接戏</span>
                 </label>
-                <button class="btn btn-sm" :disabled="batchKeyframeRunning || batchVideoRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
+                <button class="btn btn-sm" :disabled="clearingShots || batchKeyframeRunning || batchVideoRunning || !activeEpisode.shots.length" title="按各镜头选定的图片模型并发生成首帧图" @click="batchGenerateKeyframes">
                   <Loader2 v-if="batchKeyframeRunning" :size="13" class="spin" />
                   <ImageIcon v-else :size="13" />
                   {{ batchKeyframeRunning ? '生首帧中…' : '批量并发生首帧' }}
                 </button>
-                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="batchKeyframeRunning || !activeEpisode.shots.length" :title="sequentialVideo ? '按镜头顺序执行，前一镜完成才开始下一镜' : '独立镜头按模型配置并发'" @click="batchGenerateVideos">
+                <button v-if="!batchVideoRunning" class="btn btn-accent btn-sm" :disabled="clearingShots || batchKeyframeRunning || !activeEpisode.shots.length" :title="sequentialVideo ? '按镜头顺序执行，前一镜完成才开始下一镜' : '独立镜头按模型配置并发'" @click="batchGenerateVideos">
                   <Play :size="13" /> {{ sequentialVideo ? '顺序生视频' : '批量并发生视频' }}
                 </button>
                 <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> {{ videoBatch?.serial ? '停止顺序生成' : '停止批量' }}</button>
-                <button class="btn btn-sm" :disabled="batchVideoRunning || batchKeyframeRunning || breaking || !activeEpisode.shots.length" @click="repairEpisodeReferences"><Link2 :size="13" /> 绑定本集参考图</button>
-                <button class="btn btn-sm" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
+                <button class="btn btn-sm" :disabled="clearingShots || batchVideoRunning || batchKeyframeRunning || breaking || !activeEpisode.shots.length" @click="repairEpisodeReferences"><Link2 :size="13" /> 绑定本集参考图</button>
+                <button class="btn btn-sm" :disabled="clearingShots" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
               </div>
             </div>
 
@@ -2053,7 +2079,7 @@ function sendExportToCanvas() {
                 <strong>还没有分镜</strong>
                 <p>点击「AI 拆解分镜」让分镜 Skill 自动按单镜时长拆分镜头；若你的改写剧本已包含 <code>[Shot 1]</code> 标记，也可点「按 [Shot] 秒拆」。</p>
               </div>
-              <div v-else class="shot-list">
+              <div v-else class="shot-list" :inert="clearingShots">
                 <article v-for="(s, idx) in activeEpisode.shots" :key="s.id" :data-batch-owner="s.id" class="shot-card" :class="s.status">
                   <div class="sc-head">
                     <div class="sc-title-row">
