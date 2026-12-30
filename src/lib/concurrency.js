@@ -5,6 +5,8 @@
  */
 
 import { proxied } from './api.js'
+import { parseComfyEndpoints, shortHostLabel } from '../../server/comfyEndpoints.mjs'
+export { parseComfyEndpoints, normalizeComfyEndpointAuth } from '../../server/comfyEndpoints.mjs'
 
 const lanes = new Map() // key -> { active: number, queue: Array<() => void> }
 
@@ -66,63 +68,6 @@ export function comfyEndpointIndexOf(id) {
   if (!s.startsWith('__comfyui__::')) return -1
   const n = Number(s.slice('__comfyui__::'.length))
   return Number.isInteger(n) && n >= 0 ? n : -1
-}
-
-function shortHostLabel(url) {
-  try {
-    const u = new URL(url)
-    return u.host || url
-  } catch {
-    return url.replace(/^https?:\/\//i, '')
-  }
-}
-
-/**
- * 解析 ComfyUI 地址列表（支持 `http://...` 或 `别名 | http://...` 写法）。
- * 返回 [{ index, id, name, url, raw }]
- */
-export function parseComfyEndpoints(comfyConfig) {
-  const rawList = []
-  if (Array.isArray(comfyConfig?.apiUrls)) rawList.push(...comfyConfig.apiUrls)
-  else if (typeof comfyConfig?.apiUrls === 'string') rawList.push(...comfyConfig.apiUrls.split(/[\r\n,]+/))
-  if (comfyConfig?.apiUrl && !rawList.some((x) => String(x || '').includes(comfyConfig.apiUrl))) {
-    rawList.unshift(comfyConfig.apiUrl)
-  }
-
-  const seen = new Set()
-  const out = []
-  for (const item of rawList) {
-    const line = String(item || '').trim()
-    if (!line) continue
-    let alias = ''
-    let urlPart = line
-    const sepIdx = line.search(/[|｜]/)
-    if (sepIdx > 0) {
-      const left = line.slice(0, sepIdx).trim()
-      const right = line.slice(sepIdx + 1).trim()
-      if (/^https?:\/\//i.test(right)) {
-        alias = left
-        urlPart = right
-      }
-    }
-    const cleanUrl = urlPart.replace(/\/+$/, '')
-    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) continue
-    const key = cleanUrl.toLowerCase().replace('://localhost', '://127.0.0.1')
-    if (seen.has(key)) continue
-    seen.add(key)
-    const index = out.length
-    out.push({
-      index,
-      id: `__comfyui__::${index}`,
-      name: alias || shortHostLabel(cleanUrl),
-      url: cleanUrl,
-      raw: alias ? `${alias} | ${cleanUrl}` : cleanUrl,
-    })
-  }
-  if (!out.length) {
-    out.push({ index: 0, id: '__comfyui__::0', name: '127.0.0.1:8188', url: 'http://127.0.0.1:8188', raw: 'http://127.0.0.1:8188' })
-  }
-  return out
 }
 
 /** 规范化多 ComfyUI 地址 URL 字符串列表（去重、去尾部斜杠） */
@@ -227,6 +172,12 @@ const nodeHealth = new Map()
 const NODE_TTL = 60000
 const NODE_FAIL_TTL = 10000
 
+// Credentials changed: discard cached healthy/offline and node-capability results.
+export function invalidateComfyHealth(url) {
+  health.delete(url)
+  for (const key of nodeHealth.keys()) if (key.startsWith(url + '\n')) nodeHealth.delete(key)
+}
+
 /** Check actual API-format workflow node classes, not merely HTTP liveness. */
 export async function isComfyNodeAvailable(url, type) {
   const key = url + '\n' + type
@@ -242,7 +193,7 @@ export async function isComfyNodeAvailable(url, type) {
       ])
       available = Boolean(r?.ok && r.json && Object.prototype.hasOwnProperty.call(r.json,type))
     } catch {} finally { clearTimeout(timer) }
-    nodeHealth.set(key,{available,expiresAt:Date.now()+(available?NODE_TTL:NODE_FAIL_TTL)})
+    if (nodeHealth.get(key)?.pending === check) nodeHealth.set(key,{available,expiresAt:Date.now()+(available?NODE_TTL:NODE_FAIL_TTL)})
     return available
   })()
   nodeHealth.set(key,{pending:check})
@@ -272,8 +223,10 @@ export async function isComfyHostAlive(url) {
       alive = Boolean(result?.ok && result.json?.system && typeof result.json.system === 'object' && Array.isArray(result.json.devices))
     } catch { /* 断线、认证错误、非 JSON 代理错误页均不是在线实例 */ }
     finally { clearTimeout(timer) }
-    if (!alive) for (const key of nodeHealth.keys()) if(key.startsWith(url+'\n'))nodeHealth.delete(key)
-    health.set(url, { alive, expiresAt: Date.now() + (alive ? HEALTHY_TTL : OFFLINE_TTL) })
+    if (health.get(url)?.pending === check) {
+      if (!alive) for (const key of nodeHealth.keys()) if(key.startsWith(url+'\n'))nodeHealth.delete(key)
+      health.set(url, { alive, expiresAt: Date.now() + (alive ? HEALTHY_TTL : OFFLINE_TTL) })
+    }
     return alive
   })()
   health.set(url, { pending: check })

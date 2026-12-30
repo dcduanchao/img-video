@@ -794,8 +794,10 @@ function cleanBase(apiUrl) {
 export async function testComfyConnection(apiUrl) {
   const base = cleanBase(apiUrl)
   const r = await proxied(`${base}/system_stats`, { method: 'GET', timeoutMs: 12000 })
+  if ([401, 403].includes(r.status)) throw new Error(`HTTP ${r.status}：认证失败，请检查此节点的认证配置`)
   if (!r.ok) throw new Error(`HTTP ${r.status}：${r.bodyText?.slice(0, 120) || '无法访问 ComfyUI'}`)
   const j = r.json || {}
+  if (!j.system || !Array.isArray(j.devices)) throw new Error('未返回有效的 ComfyUI 系统信息')
   const ver = j.system?.comfyui_version || ''
   const dev = j.devices?.[0]?.name || ''
   return { ok: true, version: ver, device: dev, raw: j }

@@ -13,6 +13,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
+import { prepareComfyUpstream } from './server/comfyAuth.mjs'
 import { syncDramaAssetReferences, clearDramaAssets } from './server/storyMemory.mjs'
 import { applyDramaPatch } from './server/dramaPatch.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
@@ -326,49 +327,9 @@ function safeStoragePath(rel) {
   return abs
 }
 
-const COMFY_PATH_RE = /(?:^|\/)(?:system_stats|prompt|history(?:\/|$)|view(?:\/|$)|upload\/image|free|queue|object_info|api\/manager\/|api\/userdata\/|userdata\/)/i
-
-function isConfiguredComfyOrigin(origin) {
-  try {
-    const settings = dbStore.getKv('settings', null)
-    const comfy = settings?.comfyui
-    if (!comfy) return false
-    const rawList = []
-    if (Array.isArray(comfy.apiUrls)) rawList.push(...comfy.apiUrls)
-    else if (typeof comfy.apiUrls === 'string') rawList.push(...comfy.apiUrls.split(/[\r\n,]+/))
-    if (comfy.apiUrl) rawList.push(comfy.apiUrl)
-    for (const item of rawList) {
-      const line = String(item || '').trim()
-      if (!line) continue
-      const sep = line.search(/[|｜]/)
-      const urlPart = sep > 0 ? line.slice(sep + 1).trim() : line
-      try {
-        if (new URL(urlPart).origin === origin) return true
-      } catch {}
-    }
-  } catch {}
-  return false
-}
-
-/** 提取 URL 内嵌的 user:pass 或按 .env COMFYUI_BASIC_AUTH 开关自动附带 HTTP Basic Authorization 头。 */
-function prepareUpstreamFetch(parsed, headers = {}, { forceComfyAuth = false } = {}) {
-  const outHeaders = { ...headers }
-  const cleanUrl = new URL(parsed.toString())
-  const hasAuth = Object.keys(outHeaders).some((k) => k.toLowerCase() === 'authorization')
-  if (cleanUrl.username || cleanUrl.password) {
-    if (!hasAuth) {
-      const user = decodeURIComponent(cleanUrl.username)
-      const pass = decodeURIComponent(cleanUrl.password)
-      outHeaders.Authorization = `Basic ${Buffer.from(`${user}:${pass}`, 'utf8').toString('base64')}`
-    }
-    cleanUrl.username = ''
-    cleanUrl.password = ''
-  } else if (COMFYUI_AUTH_ENABLED && !hasAuth) {
-    if (forceComfyAuth || COMFY_PATH_RE.test(cleanUrl.pathname) || isConfiguredComfyOrigin(cleanUrl.origin)) {
-      outHeaders.Authorization = COMFYUI_AUTH_HEADER
-    }
-  }
-  return { url: cleanUrl.toString(), headers: outHeaders }
+// Resolve credentials from the persisted configuration for every upstream request.
+function prepareUpstreamFetch(parsed, headers = {}) {
+  return prepareComfyUpstream(parsed, headers, dbStore.getKv('settings', null)?.comfyui, COMFYUI_AUTH_HEADER)
 }
 
 async function handleProxy(req, res) {
@@ -391,7 +352,7 @@ async function handleProxy(req, res) {
     const up = prepareUpstreamFetch(parsed, headers)
     let upstream
     try {
-      upstream = await fetch(up.url, { method: payload.method || 'GET', headers: up.headers, body, signal: controller.signal })
+      upstream = await fetch(up.url, { method: payload.method || 'GET', headers: up.headers, redirect: up.redirect, body, signal: controller.signal })
     } finally { clearTimeout(timer) }
     const buf = Buffer.from(await upstream.arrayBuffer())
     const contentType = upstream.headers.get('content-type') || ''
@@ -416,15 +377,14 @@ async function handleProxy(req, res) {
 
 async function handleDownload(req, res, urlObj) {
   const target = urlObj.searchParams.get('url') || ''
-  const forceComfyAuth = urlObj.searchParams.get('comfy') === '1'
   let parsed
   try { parsed = new URL(target) } catch { res.writeHead(400); res.end('bad url'); return }
   if (!/^https?:$/.test(parsed.protocol)) { res.writeHead(400); res.end('bad protocol'); return }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 120000)
   try {
-    const up = prepareUpstreamFetch(parsed, {}, { forceComfyAuth })
-    const upstream = await fetch(up.url, { headers: up.headers, signal: controller.signal })
+    const up = prepareUpstreamFetch(parsed)
+    const upstream = await fetch(up.url, { headers: up.headers, redirect: up.redirect, signal: controller.signal })
     if (!upstream.ok) {
       res.writeHead(upstream.status, { 'Content-Type': 'text/plain; charset=utf-8' })
       res.end(`upstream error (${upstream.status})`)
@@ -495,7 +455,7 @@ async function resolveClip(clip, tmpDir, index) {
   try { parsed = new URL(input) } catch { throw new Error(`第 ${index + 1} 段地址无效`) }
   const out = path.join(tmpDir, `input-${index}${path.extname(parsed.pathname) || '.mp4'}`)
   const up = prepareUpstreamFetch(parsed)
-  const upstream = await fetch(up.url, { headers: up.headers })
+  const upstream = await fetch(up.url, { headers: up.headers, redirect: up.redirect })
   if (!upstream.ok) throw new Error(`第 ${index + 1} 段下载失败 (${upstream.status})`)
   fs.writeFileSync(out, Buffer.from(await upstream.arrayBuffer()))
   return out

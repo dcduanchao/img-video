@@ -1,12 +1,12 @@
 <script setup>
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   Settings2, Plus, Pencil, Trash2, Check, Star, KeyRound, Globe, Eye, EyeOff, Copy, Download,
   RotateCcw, Server, Activity, AlertTriangle, X, CheckCircle2, Loader2, PlugZap, Bot, Database,
   Sparkles, ChevronRight, Layers, Film, Image as ImageIcon, Wand2, ShieldCheck, Clock3, CircleDot,
   RefreshCw, ListFilter, MessageSquareText, Search, Workflow, Upload,
 } from 'lucide-vue-next'
-import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, isComfyVideoWorkflow, toast, persistAll, clearAllData, uid } from '../store.js'
+import { state, imageGroups, videoGroups, textGroups, findChannel, resolveChoice, isComfyVideoWorkflow, toast, persistAll, clearAllData, uid, saveComfySettings } from '../store.js'
 import { proxied, authHeaders } from '../lib/api.js'
 import { classifyModelIds, extractModelIds } from '../lib/modelClassifier.js'
 import {
@@ -19,7 +19,7 @@ import {
   autoDetectMapping, testComfyConnection, freeComfyMemory, rebootComfy,
   fetchComfyWorkflows, fetchComfyUserdataWorkflow,
 } from '../lib/comfyui.js'
-import { normalizeComfyUrls, parseComfyEndpoints, isComfyChannelId } from '../lib/concurrency.js'
+import { normalizeComfyUrls, parseComfyEndpoints, normalizeComfyEndpointAuth, isComfyChannelId, invalidateComfyHealth } from '../lib/concurrency.js'
 import ModelPicker from './ModelPicker.vue'
 
 const tabs = [
@@ -648,20 +648,50 @@ const comfyModal = reactive({
 const comfyUrlsDraft = ref(parseComfyEndpoints(state.settings.comfyui).map((e) => e.raw).join('\n'))
 const comfyEndpoints = computed(() => parseComfyEndpoints(comfyConfig.value))
 const comfyPoolCount = computed(() => comfyEndpoints.value.length)
+const comfyAuthRows = computed(() => comfyEndpoints.value.map(ep => ({
+  ...ep, auth: comfyConfig.value.endpointAuth?.find(a => a.url === ep.url),
+})))
+watch(() => comfyConfig.value.apiUrls, () => {
+  comfyUrlsDraft.value = comfyEndpoints.value.map(e => e.raw).join('\n')
+}, { deep: true })
+
 function commitComfyUrls() {
+  const oldUrls = new Set(comfyEndpoints.value.map(e => e.url))
   const eps = parseComfyEndpoints({ apiUrls: comfyUrlsDraft.value })
+  const auth = normalizeComfyEndpointAuth(comfyConfig.value, eps)
+  // New nodes are independent and unauthenticated until the user sets a mode.
+  for (const a of auth) if (!oldUrls.has(a.url)) a.mode = 'none'
+  comfyConfig.value.endpointAuth = auth
   comfyConfig.value.apiUrls = eps.map((e) => e.raw)
   comfyConfig.value.apiUrl = eps[0]?.url || 'http://127.0.0.1:8188'
   comfyUrlsDraft.value = eps.map((e) => e.raw).join('\n')
   persistAll()
 }
 
-async function doTestComfy() {
+function changeComfyAuth(url) {
+  comfyConfig.value.endpointAuth = normalizeComfyEndpointAuth(comfyConfig.value)
+  invalidateComfyHealth(url)
+  persistAll()
+}
+
+async function saveNodeAuth(url) {
+  try {
+    changeComfyAuth(url)
+    await saveComfySettings()
+    toast('该节点认证已保存', 'success')
+  } catch (e) {
+    toast(String(e.message || e), 'error')
+  }
+}
+
+async function doTestComfy(targetUrl = '') {
   commitComfyUrls()
   comfyTest.testing = true
   comfyTest.message = ''
   try {
-    const urls = normalizeComfyUrls(comfyConfig.value)
+    await saveComfySettings()
+    const urls = targetUrl ? [targetUrl] : normalizeComfyUrls(comfyConfig.value)
+    urls.forEach(invalidateComfyHealth)
     const results = await Promise.allSettled(urls.map(async (u) => ({ url: u, ...(await testComfyConnection(u)) })))
     const okList = results.filter((r) => r.status === 'fulfilled').map((r) => r.value)
     const failList = results.map((r, i) => (r.status === 'rejected' ? `${urls[i]} (${r.reason?.message || '失败'})` : null)).filter(Boolean)
@@ -1298,7 +1328,7 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                   <span class="toggle-ui"></span>
                   <span>{{ comfyConfig.enabled ? '已启用（显示在模型列表）' : '已停用' }}</span>
                 </label>
-                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.testing || comfyTest.rebooting" @click="doTestComfy">
+                <button class="btn" style="margin-top: 20px" :disabled="comfyTest.testing || comfyTest.rebooting" @click="doTestComfy()">
                   <Loader2 v-if="comfyTest.testing" :size="14" class="spin" />
                   <Globe v-else :size="14" />
                   测试连接
@@ -1315,13 +1345,44 @@ function keyPresent(c) { return !!(c.apiKey && c.apiKey.length) }
                 </button>
               </div>
             </div>
-            <div v-if="comfyEndpoints.length > 1" style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px">
-              <div v-for="ep in comfyEndpoints" :key="ep.id" style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); font-size: 11.5px">
+            <div class="muted small" style="margin-top: 12px">每个节点独立认证。旧配置可沿用 .env；新节点默认无需认证。公网地址建议使用 HTTPS，测试连接可能唤醒云 GPU。</div>
+            <div v-for="ep in comfyAuthRows" :key="ep.url" style="margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg)">
+              <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap">
                 <strong>#{{ ep.index + 1 }} {{ ep.name }}</strong>
-                <span class="muted mono" style="font-size: 10.5px">{{ ep.url }}</span>
-                <button class="mini-action" :disabled="comfyTest.freeing" @click="doFreeComfy(ep.url)">清显存</button>
-                <button class="mini-action" :disabled="comfyTest.rebooting" @click="doRebootComfy(ep.url)">重启</button>
+                <span class="muted mono" style="font-size: 11px; overflow-wrap: anywhere">{{ ep.url }}</span>
+                <div style="margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px">
+                  <button class="mini-action" :disabled="comfyTest.testing || comfyTest.rebooting" @click="doTestComfy(ep.url)">测试此节点</button>
+                  <button class="mini-action" :disabled="comfyTest.freeing" @click="doFreeComfy(ep.url)">清显存</button>
+                  <button class="mini-action" :disabled="comfyTest.rebooting" @click="doRebootComfy(ep.url)">重启</button>
+                </div>
               </div>
+              <template v-if="ep.auth">
+                <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-top: 10px">
+                  <div class="form-row" style="min-width: 150px; margin: 0">
+                    <label>认证方式</label>
+                    <select v-model="ep.auth.mode" class="input" @change="changeComfyAuth(ep.url)">
+                      <option value="none">无需认证</option>
+                      <option value="basic">Basic Auth</option>
+                      <option value="bearer">Bearer Token</option>
+                      <option value="headers">自定义请求头</option>
+                      <option value="legacy">兼容旧 .env / URL 配置</option>
+                    </select>
+                  </div>
+                  <template v-if="ep.auth.mode === 'basic'">
+                    <div class="form-row" style="flex: 1; min-width: 130px; margin: 0"><label>用户名</label><input v-model="ep.auth.username" class="input" autocomplete="off" @change="changeComfyAuth(ep.url)" /></div>
+                    <div class="form-row" style="flex: 1; min-width: 130px; margin: 0"><label>密码</label><input v-model="ep.auth.password" class="input" type="password" autocomplete="new-password" @change="changeComfyAuth(ep.url)" /></div>
+                  </template>
+                  <div v-if="ep.auth.mode === 'bearer'" class="form-row" style="flex: 1; min-width: 200px; margin: 0">
+                    <label>Token（自动添加 Bearer 前缀）</label>
+                    <input v-model="ep.auth.token" class="input" type="password" autocomplete="new-password" placeholder="wk-... 或 Bearer wk-..." @change="changeComfyAuth(ep.url)" />
+                  </div>
+                  <div v-if="ep.auth.mode === 'headers'" class="form-row" style="flex: 1; min-width: 240px; margin: 0">
+                    <label>请求头（每行 Name: Value，勿共享配置备份）</label>
+                    <textarea v-model="ep.auth.headers" class="textarea mono" rows="2" autocomplete="off" placeholder="Modal-Key: wk-...&#10;Modal-Secret: ws-..." @change="changeComfyAuth(ep.url)"></textarea>
+                  </div>
+                  <button class="btn" @click="saveNodeAuth(ep.url)"><Check :size="14" /> 保存认证</button>
+                </div>
+              </template>
             </div>
             <div v-if="comfyTest.message" class="test-result" :class="{ ok: comfyTest.ok }" style="margin: 10px 0 0">{{ comfyTest.message }}</div>
           </div>

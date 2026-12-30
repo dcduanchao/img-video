@@ -15,7 +15,7 @@ import {
 } from './lib/comfyui.js'
 import { fetchLocalSkills } from './lib/dramaSkills.js'
 import { DRAMA_STYLE_PRESETS } from './lib/dramaRunner.js'
-import { acquireModelLane, modelConcurrencyLimit, acquireLiveComfyHost, parseComfyEndpoints, selectComfyPoolConfig, isComfyHostAlive, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
+import { acquireModelLane, modelConcurrencyLimit, acquireLiveComfyHost, parseComfyEndpoints, normalizeComfyEndpointAuth, selectComfyPoolConfig, isComfyHostAlive, isComfyChannelId, comfyEndpointIndexOf } from './lib/concurrency.js'
 
 const LS = {
   settings: 'wanxiang.settings.v2', history: 'wanxiang.history.v4', gallery: 'wanxiang.gallery.v4',
@@ -131,6 +131,7 @@ function sanitizeSettings(raw) {
     enabled: rawComfy.enabled !== false,
     apiUrl: rawComfyEps[0]?.url || 'http://127.0.0.1:8188',
     apiUrls: rawComfyEps.map((e) => e.raw),
+    endpointAuth: normalizeComfyEndpointAuth(rawComfy, rawComfyEps),
     perHostConcurrent: Math.max(1, Math.min(8, Math.floor(Number(rawComfy.perHostConcurrent) || 1))),
     maxOnlineHosts: Math.max(0, Math.floor(Number(rawComfy.maxOnlineHosts) || 0)),
     workflows: Array.isArray(rawComfy.workflows)
@@ -414,6 +415,19 @@ function syncKvToServer(key, value, delay = 350) {
   }
   if (delay <= 0) run()
   else kvTimers[key] = setTimeout(run, delay)
+}
+
+// Wait for the backend to save newly edited credentials before connection testing.
+export async function saveComfySettings() {
+  save(LS.settings, state.settings)
+  if (!canSyncServer()) throw new Error('本地服务尚未连接，无法保存 ComfyUI 认证')
+  clearTimeout(kvTimers.settings)
+  const r = await fetch('/api/state/kv/settings', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value: state.settings }),
+  })
+  handlePossible401(r)
+  if (!r.ok) throw new Error('保存 ComfyUI 认证失败，请检查本地服务登录状态')
 }
 
 function syncCollectionToServer(name, items, delay = 450) {
@@ -1309,7 +1323,7 @@ export async function runImageGeneration({ onSubmitted, prompt, ratio = '1:1', q
           assetId = await registerAsset(blob, { name: `${model}-${taskId}.png`, mime: blob.type })
           try { width = await imageDim(assetId, 'w'); height = await imageDim(assetId, 'h') } catch {}
         } catch (err) {
-          if (isComfy) throw new Error(`拉取 ComfyUI 生成图片失败（请确认 COMFYUI_BASIC_AUTH 账号密码配置正确）：${err.message || err}`)
+          if (isComfy) throw new Error(`拉取 ComfyUI 生成图片失败（请检查该 ComfyUI 节点的认证配置）：${err.message || err}`)
           src = res.url
         }
       }
