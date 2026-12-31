@@ -33,9 +33,20 @@ export function scriptScenes(script, episodeId='') {
 export function replaceScene(script, index, replacement){
   const scenes=scriptScenes(script)
   if(!scenes[index-1])throw Error('场次不存在')
-  if(scriptScenes(replacement).length!==1)throw Error('单场编辑必须保留一个完整场次')
-  scenes[index-1].scriptText=String(replacement).trim()
-  return scenes.map(s=>s.scriptText).join('\n\n')
+  let text=String(replacement||'').trim()
+  if(scriptScenes(text).length!==1)throw Error('单场编辑必须保留一个完整场次')
+  const originalHeading=scenes[index-1].scriptText.split('\n')[0]
+  // 正文式编辑/模型输出没有标题时，保留原场次边界，避免被并入前一场。
+  if(sceneHeading.test(originalHeading)&&!sceneHeading.test(text.split('\n')[0])){
+    text=originalHeading+'\n'+text
+  }
+  scenes[index-1].scriptText=text
+  const merged=scenes.map(s=>s.scriptText).join('\n\n')
+  const parsed=scriptScenes(merged)
+  if(parsed.length!==scenes.length||parsed.some((s,i)=>s.scriptText!==scenes[i].scriptText)){
+    throw Error('单场编辑不能改变其他场次或场次边界')
+  }
+  return merged
 }
 
 export function assetDetails(x){

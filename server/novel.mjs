@@ -542,7 +542,17 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       if(!current || current.rewrittenScript!==p.baseScript) throw Error('剧本已修改，请重新提交单场改写')
       finalScript=replaceScene(p.baseScript,Number(p.targetSceneIndex),finalScript)
     }
-    if (projectId) {
+    if (projectId && p.targetSceneIndex) {
+      // 单场可能分块生成正文，但归并后只能写回一个正式场次。
+      const scene=scriptScenes(finalScript)[Number(p.targetSceneIndex)-1]
+      const records=Object.values(memoryByChunk).flat()
+      recordSceneMemory(dbStore,{
+        projectId,episodeNum:epNum,sceneNum:scene.index,title:scene.title,scriptText:scene.scriptText,
+        summary:records.map(x=>x.summary||'').filter(Boolean).join('；')||scene.scriptText.slice(-200),
+        states:records.flatMap(x=>Array.isArray(x.states)?x.states:[]),
+        foreshadows:records.flatMap(x=>Array.isArray(x.foreshadows)?x.foreshadows:[])
+      })
+    } else if (projectId) {
       let sceneIndex=scNum
       for (let i=0;i<chunks.length;i++){
         const scenes=splitExpandedScenes(parts[String(i)])
