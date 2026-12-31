@@ -763,7 +763,7 @@ async function onAssetFileSelected(e){
     const ref={assetId,src:'',name:file.name}
     if(kind==='face')asset.faceRef=ref
     else if(kind==='outfit')target.outfitRef=ref
-    else Object.assign(target,{assetId,src:'',sheet:null,useSheet:false})
+    else Object.assign(target,{assetId,src:'',sheet:null,useSheet:false,expression:null})
     persistDramas(true)
     toast(kind==='face'?'已上传人脸身份参考':kind==='outfit'?'已上传服装参考，点击重绘即可换装':'已绑定整张造型图','success',1500)
   }catch(err){toast('上传参考图失败：'+(err.message||err),'error')}
@@ -773,6 +773,7 @@ function pickGalleryImage(item) {
   if (!galleryPickerFor.value) return
   galleryPickerFor.value.sheet = null
   galleryPickerFor.value.useSheet = false
+  galleryPickerFor.value.expression = null
   galleryPickerFor.value.assetId = item.assetId || ''
   galleryPickerFor.value.src = item.src || ''
   galleryPickerFor.value = null
@@ -787,7 +788,7 @@ function pickOutfitForAsset(asset) {
       const r=picked?.[0];if(!r)return
       const ref={assetId:'',src:r.imageSrc||r.src,name:r.name||'服装参考'}
       if(asset.type==='character')target.outfitRef=ref
-      else Object.assign(target,{assetId:'',src:ref.src,sheet:null,useSheet:false})
+      else Object.assign(target,{assetId:'',src:ref.src,sheet:null,useSheet:false,expression:null})
       persistDramas(true);toast('已设置参考图；可使用当前模型重绘','success',1400)
     }
   })
@@ -2086,11 +2087,13 @@ function sendExportToCanvas() {
                     <div class="prod-row">
                       <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="prod.compileAsset(a)">Skill 编译{{ assetTypeLabel(a.type) }}提示词</button>
                       <template v-if="a.type === 'character' && srcOf(currentLook(a))">
-                        <button class="btn btn-xs" :disabled="working(targetFor(a)) || !!targetFor(a).pendingJob || assetGroupBusy(a)" @click="prod.extraImage(a, 'sheet')">生成多角度设定图</button>
+                        <button class="btn btn-xs" :disabled="working(targetFor(a)) || !!targetFor(a).pendingJob || assetGroupBusy(a)" @click="prod.extraImage(a, 'sheet')">生成三视图设定图</button>
+                        <button class="btn btn-xs" :disabled="working(targetFor(a)) || !!targetFor(a).pendingJob || assetGroupBusy(a)" @click="prod.extraImage(a, 'expression')">生成表情九宫格</button>
                         <button class="btn btn-xs" :disabled="assetGroupBusy(a)" @click="prod.saveLook(a)">保存服装版本</button>
 
                         <label v-if="currentLook(a).sheet"><input type="checkbox" v-model="currentLook(a).useSheet" /> 分镜使用设定图</label>
-                        <img v-if="currentLook(a).sheet" class="prod-thumb" :src="srcOf(currentLook(a).sheet)" alt="多角度设定图" @click="openLightbox({ kind:'image', src:srcOf(currentLook(a).sheet) })" />
+                        <img v-if="currentLook(a).sheet" class="prod-thumb" :src="srcOf(currentLook(a).sheet)" alt="三视图设定图" @click="openLightbox({ kind:'image', src:srcOf(currentLook(a).sheet) })" />
+                        <img v-if="currentLook(a).expression" class="prod-thumb" :src="srcOf(currentLook(a).expression)" alt="表情九宫格" @click="openLightbox({ kind:'image', src:srcOf(currentLook(a).expression) })" />
                       </template>
                     </div>
                     <div v-if="cardAssetRecord(a)" class="batch-card-status">

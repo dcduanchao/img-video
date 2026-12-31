@@ -7,7 +7,7 @@ export function lookName(asset,look){return look===asset||!look?'基础造型':l
 export function makeLook(asset,name,id,outfit=''){
   const label=String(name||'').trim()
   if(!label||label===BASE_LOOK||asset.looks?.some(v=>v.name===label))throw Error('请填写不同的造型名称')
-  return {id,name:label,outfit:String(outfit||'').trim(),imagePrompt:'',assetId:'',src:'',sheet:null,useSheet:false}
+  return {id,name:label,outfit:String(outfit||'').trim(),imagePrompt:'',assetId:'',src:'',sheet:null,useSheet:false,expression:null}
 }
 
 /** Reference ordering is deliberate: face first, clothes second; never treat a garment photo as the whole character. */

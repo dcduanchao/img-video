@@ -127,8 +127,8 @@ export function combineShots(shots, id) {
 export function snapshotLook(asset, name) {
   if (!name.trim() || (!asset.assetId && !asset.src)) throw new Error('需要版本名称和已确认的角色图')
   if (asset.looks?.some(x => x.name === name.trim())) throw new Error('版本名已存在，请换一个名称')
-  const { assetId, src, outfit, imagePrompt, sheet, useSheet, outfitRef } = asset
-  return { name: name.trim(), assetId, src, outfit, imagePrompt, sheet: sheet || null, useSheet: !!useSheet, outfitRef:outfitRef||null }
+  const { assetId, src, outfit, imagePrompt, sheet, useSheet, expression, outfitRef } = asset
+  return { name: name.trim(), assetId, src, outfit, imagePrompt, sheet: sheet || null, useSheet: !!useSheet, expression: expression || null, outfitRef:outfitRef||null }
 }
 
 export function parseReview(raw, clipId) {

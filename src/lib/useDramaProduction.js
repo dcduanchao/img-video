@@ -40,7 +40,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
   }
   function applyOutput(owner, field, result, depth = 0) {
     const image = { assetId: result.assetId || '', src: result.src || '' }
-    if (field === 'asset') Object.assign(owner, image, { sheet: null, useSheet: false })
+    if (field === 'asset') Object.assign(owner, image, { sheet: null, useSheet: false, expression: null })
     else if (field === 'keyframe') {
       owner.keyframeAssetId = image.assetId
       owner.keyframeSrc = image.src
@@ -48,7 +48,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
       if (owner.driveMode === 'reference') owner.driveMode = 'keyframe'
     } else if (field === 'video') {
       Object.assign(owner, { videoUrl: result.src, chainDepth: depth, lastFrameUrl: '', status: 'done', error: '', progressText: '', review: null, wardrobeVideoStale:false })
-    } else if (['sheet', 'targetFrame'].includes(field)) {
+    } else if (['sheet', 'expression', 'targetFrame'].includes(field)) {
       owner[field] = image
       if (field === 'targetFrame' && owner.driveMode === 'reference') owner.driveMode = 'keyframe'
     } else throw new Error('未知任务类型')
@@ -105,9 +105,10 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
       episode.value.exportedUrl = ''
     })
   }
-  function assetPrompt(a, sheet = false) {
-    return skillText(...llm(), skill(a.type === 'character' ? 'drama-character-prompt' : 'drama-scene-prompt'), {
-      task: sheet ? '以第一张人物锚点图为身份依据，生成同一人物多角度设定表' :
+  function assetPrompt(a, kind = false) {
+    return skillText(...llm(), skill(kind ? 'drama-character-sheet' : a.type === 'character' ? 'drama-character-prompt' : 'drama-scene-prompt'), {
+      task: kind === 'sheet' ? '以参考图为身份依据，生成同一人物三视图设定表（背面全身+正面全身+面部特写）'
+        : kind === 'expression' ? '以参考图为身份依据，生成同一人物表情九宫格（3x3 头肩特写）' :
         ({ character: '单人正面定妆锚点图', scene: '无人场景空镜', prop: '单件道具' })[a.type],
       name: a.name, appearance: a.appearance || a.summary || a.imagePrompt, outfit: a.outfit, style: project.value.stylePrompt,
     })
@@ -128,7 +129,7 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
     })
   }
   function extraImage(owner, field) {
-    const sheet = field === 'sheet'
+    const sheet = field === 'sheet' || field === 'expression'
     const target=sheet?currentLook(owner):owner
     return action(target, async () => {
       const drama = project.value
@@ -138,11 +139,11 @@ export function useDramaProduction(project, episode, textChoice, defaultImage) {
       const refs = payload.references
       const choice = route(owner, defaultImage.value, { count: refs.length })
       const onSubmitted = checkpoint(target, field, choice)
-      const prompt = sheet ? await assetPrompt({...owner,...target,name:owner.name}, true) : owner.endPrompt?.trim()
+      const prompt = sheet ? await assetPrompt({...owner,...target,name:owner.name}, field) : owner.endPrompt?.trim()
       if (!prompt) throw new Error('请先填写或编译目标尾帧提示词')
       const [item] = await runImageGeneration({ ...choice, onSubmitted, prompt, refs, count: 1,
-        ratio: sheet ? '16:9' : drama.aspect, mode: refs.length ? 'edit' : 'text', source: 'drama',
-        label: sheet ? '角色多角度设定表' : '分镜目标尾帧' })
+        ratio: field === 'expression' ? '1:1' : sheet ? '16:9' : drama.aspect, mode: refs.length ? 'edit' : 'text', source: 'drama',
+        label: field === 'expression' ? '角色表情九宫格' : sheet ? '角色三视图设定表' : '分镜目标尾帧' })
       applyOutput(target, field, item)
     })
   }
