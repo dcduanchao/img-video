@@ -250,8 +250,12 @@ export function createDatabase(dbPath, storageDir) {
     );
   `)
 
+  let transactionDepth=0
   function withTx(fn) {
-    db.exec('BEGIN IMMEDIATE')
+    // Synchronous nested writes (e.g. scene memory plus episode patch) share
+    // the outer transaction; any propagated exception rolls everything back.
+    if(transactionDepth)return fn()
+    db.exec('BEGIN IMMEDIATE');transactionDepth++
     try {
       const res = fn()
       db.exec('COMMIT')
@@ -259,7 +263,7 @@ export function createDatabase(dbPath, storageDir) {
     } catch (err) {
       try { db.exec('ROLLBACK') } catch {}
       throw err
-    }
+    } finally {transactionDepth--}
   }
 
   /* ------------------------------ KV ------------------------------ */
@@ -649,6 +653,22 @@ export function createDatabase(dbPath, storageDir) {
     if (summary && result && summary.status === 'done') summary.result = safeJsonParse(db.prepare('SELECT result_json FROM pipeline_tasks WHERE id=?').get(id)?.result_json, null)
     return summary
   }
+  // Only validated result blocks may be read; SSE never carries script or checkpoint bodies.
+  function getPipelineTaskParts(id, key=null) {
+    const row=db.prepare('SELECT kind,checkpoint_json FROM pipeline_tasks WHERE id=?').get(id)
+    if(!row)return null
+    const section={'scene.expand':'parts','asset.extract':'extractedByChunk','storyboard.split':'completedChunks'}[row.kind]
+    if(!section)return {keys:[]}
+    const cp=safeJsonParse(row.checkpoint_json,{})
+    if(key!==null){
+      if(!/^\d+$/.test(String(key)))return {part:null}
+      const stored=db.prepare('SELECT data_json FROM pipeline_task_chunks WHERE task_id=? AND section=? AND chunk_key=?').get(id,section,String(key))
+      return {part:stored?safeJsonParse(stored.data_json,null):cp[section]?.[key]??null}
+    }
+    const keys=cp._sections?db.prepare('SELECT chunk_key FROM pipeline_task_chunks WHERE task_id=? AND section=? ORDER BY CAST(chunk_key AS INTEGER)').all(id,section).map(r=>r.chunk_key):Object.keys(cp[section]||{})
+    return {keys}
+  }
+
   function findActivePipelineTask(projectId, kind, episodeId = '') {
     const row = db.prepare(`SELECT id FROM pipeline_tasks WHERE project_id=? AND kind=?
       AND status IN ('queued','running') AND (kind='asset.extract' OR COALESCE(json_extract(payload_json,'$.episodeId'),'')=?) ORDER BY created_at DESC LIMIT 1`)
@@ -826,7 +846,7 @@ export function createDatabase(dbPath, storageDir) {
   }
 
   function getPreviousStoryScene(projectId, episodeNum, sceneNum) {
-    const row = db.prepare(`SELECT episode_num, scene_num FROM story_scenes WHERE project_id = ?
+    const row = db.prepare(`SELECT episode_num, scene_num FROM story_scenes WHERE project_id = ? AND status != 'obsolete'
       AND (episode_num < ? OR (episode_num = ? AND scene_num < ?))
       ORDER BY episode_num DESC, scene_num DESC LIMIT 1`).get(projectId, episodeNum, episodeNum, sceneNum)
     return row ? getStoryScene(projectId, row.episode_num, row.scene_num) : null
@@ -869,6 +889,7 @@ export function createDatabase(dbPath, storageDir) {
     createPipelineTask,
     getPipelineTask,
     getPipelineTaskSummary,
+    getPipelineTaskParts,
     findActivePipelineTask,
     listPipelineTasks,
     updatePipelineTask,

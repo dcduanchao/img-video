@@ -1,3 +1,4 @@
+import { scriptScenes, replaceScene } from './productionScenes.mjs'
 /**
  * 长篇小说分析、逐场扩写与全剧资产提取后端处理器（server/novel.mjs）
  * 注册 3 个任务处理器：
@@ -62,17 +63,7 @@ export function splitNovelIntoChapters(rawText, { maxChapterChars = 2800 } = {})
 
 /* ============================== 1. novel.analyze ============================== */
 
-export function splitExpandedScenes(text) {
-  const result=[];let title='',lines=[]
-  const heading=/^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场(?:\s|[:：、.．]|$)|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+(?:\s|[:：、.．]|$)|(?:Scene|SCENE)\s+\d+|(?:INT|EXT)\.\s)/
-  for(const line of String(text||'').split('\n')){
-    if(heading.test(line)&&lines.join('\n').trim()){result.push({title,scriptText:lines.join('\n').trim()});lines=[]}
-    if(heading.test(line))title=line.trim()
-    lines.push(line)
-  }
-  if(lines.join('\n').trim())result.push({title,scriptText:lines.join('\n').trim()})
-  return result
-}
+export function splitExpandedScenes(text) { return scriptScenes(text) }
 
 export function allocateEpisodeSources(chapters, count) {
   const target = Math.max(1, Math.min(120, Math.floor(Number(count) || 1)))
@@ -417,6 +408,10 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
     const maxShotSeconds = Math.max(3, Number(p.maxShotSeconds) || 10)
     const stylePrompt = String(p.stylePrompt || '')
     const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'rewrite')
+    const submittedEpisode=p.dramaId&&p.episodeId?dbStore.getDramaItem(p.dramaId)?.episodes?.find(e=>e.id===p.episodeId):null
+    if(p.dramaId&&p.episodeId&&!submittedEpisode)throw Error('剧集不存在')
+    if(p.targetSceneIndex&&submittedEpisode?.rewrittenScript!==p.baseScript)throw Error('剧本已修改，请重新提交单场改写')
+    if(submittedEpisode&&!p.targetSceneIndex&&String(submittedEpisode.sourceText||'').trim()!==sourceText)throw Error('原始剧本已修改，请重新提交改写')
 
     const budget = getModelBudget(channel,model,{maxOutputTokens:12288,reasoningReserve:1536})
     const maxChunkChars = Math.max(300, Math.min(2800, Math.floor(budget.availableInput * 0.35)))
@@ -465,11 +460,15 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       stylePrompt ? `\n# 项目视觉画风约束\n${stylePrompt}` : '',
       `\n# 制作规格\n- 画幅比例：${aspect}\n- 建议单镜时长上限：${maxShotSeconds} 秒`,
       structuredContextBlock,
+      (!p.skillId||p.skillId==='drama-script-rewriter')&&!p.targetSceneIndex?'每场使用 ### 场次 N · 场景名 · 日/夜 · 内/外 标题，标题下一行写 出场人物：角色A、角色B（包括无对白人物）。':'',
+      p.outlineSummary ? '本集大纲：'+trimToTokenBudget(p.outlineSummary,500) : '',
+      p.targetDuration>0 ? '本集目标时长约 '+Number(p.targetDuration)+' 秒，保持原剧情完整并合理安排场次。' : '',
+      p.targetSceneIndex ? '仅改写当前一个场次，保留原场次标题和叙事边界。不得新增其他场次。' : '',
     ].filter(Boolean).join('\n')
 
     for (let i = 0; i < chunks.length; i++) {
       if (ctx.isCancelled()) return { cancelled: true }
-      if (parts[String(i)]) continue
+      if (parts[String(i)] && (p.extractMemory===false || Array.isArray(memoryByChunk[String(i)]))) continue
 
       ctx.updateProgress({
         current: Object.keys(parts).length,
@@ -501,7 +500,9 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
           return results.join('\n\n')
         }
       }
-      parts[String(i)] = String(await expandPart(chunks[i])).trim()
+      if(!parts[String(i)]) parts[String(i)] = String(await expandPart(chunks[i])).trim()
+      if(!parts[String(i)]) throw Error('改写未返回有效正文')
+      ctx.updateProgress({current:Object.keys(memoryByChunk).length,total:chunks.length,msg:'正文已生成，正在提取本段剧情记忆…',checkpoint:{chunks,parts,rollingSummary,memoryByChunk}})
       if(ctx.isCancelled()) return {cancelled:true}
       // 仅用末尾作临时衔接，正式状态在每个分块提取并保存。
       rollingSummary = parts[String(i)].slice(-450)
@@ -531,7 +532,16 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       })
     }
 
-    const finalScript = chunks.map((_, i) => parts[String(i)] || '').filter(Boolean).join('\n\n')
+    if(ctx.isCancelled())return {cancelled:true}
+    const liveEpisode=p.dramaId&&p.episodeId?dbStore.getDramaItem(p.dramaId)?.episodes?.find(e=>e.id===p.episodeId):null
+    if(submittedEpisode&&(!liveEpisode||liveEpisode.sourceText!==submittedEpisode.sourceText||liveEpisode.rewrittenScript!==submittedEpisode.rewrittenScript))throw Error('任务期间剧本已修改，未覆盖最新内容')
+    let finalScript = chunks.map((_, i) => parts[String(i)] || '').filter(Boolean).join('\n\n')
+    if (p.targetSceneIndex) {
+      if(scriptScenes(finalScript).length!==1) throw Error('单场改写必须返回一个场次，请重试')
+      const current=dbStore.getDramaItem(p.dramaId)?.episodes?.find(e=>e.id===p.episodeId)
+      if(!current || current.rewrittenScript!==p.baseScript) throw Error('剧本已修改，请重新提交单场改写')
+      finalScript=replaceScene(p.baseScript,Number(p.targetSceneIndex),finalScript)
+    }
     if (projectId) {
       let sceneIndex=scNum
       for (let i=0;i<chunks.length;i++){
@@ -547,7 +557,10 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
           })
         }
       }
-
+      if(!p.targetSceneIndex){
+        dbStore.db.prepare('DELETE FROM story_states WHERE project_id=? AND episode_num=? AND scene_num>=?').run(projectId,epNum,sceneIndex)
+        dbStore.db.prepare("UPDATE story_scenes SET status='obsolete', script_text='', summary='' WHERE project_id=? AND episode_num=? AND scene_num>=?").run(projectId,epNum,sceneIndex)
+      }
     }
 
     if (p.dramaId && p.episodeId) {
@@ -563,6 +576,7 @@ export function createExpandSceneHandler({ dbStore, skillsDir }) {
       dramaId: p.dramaId || '',
       episodeId: p.episodeId || '',
       rewrittenScript: finalScript,
+      scenes:scriptScenes(finalScript,p.episodeId),
       chunkCount: chunks.length,
     }
   }
@@ -584,13 +598,15 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
 
     const stylePrompt = String(p.stylePrompt || '')
     const skillBody = p.skillBody || loadLocalSkillBody(skillsDir, p.skillId, 'extract')
-    const snapshotHash=crypto.createHash('sha256').update(JSON.stringify(scripts)).digest('hex')
-    const prevCp = task.checkpoint?.assetSnapshotVersion === 2 && task.checkpoint.snapshotHash===snapshotHash ? task.checkpoint : {}
+    const snapshotOf=d=>JSON.stringify((d?.episodes||[]).map(ep=>[ep.id,ep.title,ep.rewrittenScript?.trim()||ep.sourceText?.trim()||'']))
+    const snapshot=drama?snapshotOf(drama):JSON.stringify(scripts)
+    const snapshotHash=crypto.createHash('sha256').update(snapshot).digest('hex')
+    const prevCp = task.checkpoint?.assetSnapshotVersion === 3 && task.checkpoint.snapshotHash===snapshotHash ? task.checkpoint : {}
     const assetBudget=getModelBudget(channel,model,{maxOutputTokens:16384})
     const assetChunkChars=Math.max(300,Math.min(3600,Math.floor(assetBudget.availableInput*0.25)))
-    const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
-      ? prevCp.chunks
-      : scripts.flatMap(scriptText => scriptText.length <= assetChunkChars ? [scriptText] : splitNovelIntoChapters(scriptText, { maxChapterChars: assetChunkChars }).map(c => c.text))
+    const sceneInputs=drama?(drama.episodes||[]).flatMap(ep=>scriptScenes(ep.rewrittenScript?.trim()||ep.sourceText,ep.id).map(scene=>({episodeId:ep.id,episodeTitle:ep.title,sceneIndex:scene.index,title:scene.title,text:scene.scriptText}))):scripts.flatMap(script=>scriptScenes(script).map(scene=>({sceneIndex:scene.index,title:scene.title,text:scene.scriptText})))
+    const units=sceneInputs.flatMap(scene=>(scene.text.length<=assetChunkChars?[scene.text]:splitNovelIntoChapters(scene.text,{maxChapterChars:assetChunkChars}).map(c=>c.text)).map(text=>({...scene,text})))
+    const chunks=units.map(x=>x.text)
 
     const extractedByChunk = { ...(prevCp.extractedByChunk || {}) }
     let runningAssets = []
@@ -606,7 +622,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
         current: Object.keys(extractedByChunk).length,
         total: chunks.length,
         msg: chunks.length > 1 ? `全剧重新提取资产 ${i + 1}/${chunks.length} 块…` : 'AI 正在提取角色、场景与道具…',
-        checkpoint: { assetSnapshotVersion:2, snapshotHash, chunks, extractedByChunk },
+        checkpoint: { assetSnapshotVersion:3, snapshotHash, chunks, extractedByChunk },
       })
 
       const existingSummary = runningAssets.length
@@ -625,7 +641,8 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
         { role: 'user', content: `请提取以下剧本中的全部角色、场景与关键道具（严格输出 JSON）：\n\n${chunks[i]}` },
       ], { temperature: 0.3, maxTokens: 16384, requireComplete:true })
 
-      const normalized = normalizeExtractedAssets(validateAssetExtraction(parseLlmJson(raw,{strict:true})), runningAssets)
+      const {text:ignored,...source}=units[i]
+      const normalized = normalizeExtractedAssets(validateAssetExtraction(parseLlmJson(raw,{strict:true})), mergeExtractedAssets([...(drama?.assets||[]),...runningAssets])).map(a=>({...a,sources:[source]}))
       extractedByChunk[String(i)] = normalized
       runningAssets = mergeExtractedAssets([...runningAssets,...normalized])
 
@@ -633,7 +650,7 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
         current: Object.keys(extractedByChunk).length,
         total: chunks.length,
         msg: `已提取 ${Object.keys(extractedByChunk).length}/${chunks.length} 块`,
-        checkpoint: { assetSnapshotVersion:2, snapshotHash, chunks, extractedByChunk },
+        checkpoint: { assetSnapshotVersion:3, snapshotHash, chunks, extractedByChunk },
       })
     }
 
@@ -645,12 +662,12 @@ export function createExtractAssetsHandler({ dbStore, skillsDir }) {
     dbStore.withTx(()=>{
       if(p.dramaId){
         const updatedDrama=updateDramaInDb(dbStore,p.dramaId,current=>{
-          if(JSON.stringify(projectAssetScripts(current))!==JSON.stringify(scripts))throw Error('提取期间剧本已修改，请重新提取')
+          if(snapshotOf(current)!==snapshot)throw Error('提取期间剧本已修改，请重新提取')
           const previous=current.assets||[]
           current.assets=replaceExtractedAssets(allExtracted,previous,makeId,nowIso)
           const oldIds=new Set(previous.map(a=>a.id))
           added=current.assets.filter(a=>!oldIds.has(a.id)).length
-          syncAssetsToStoryTables(dbStore,projectId,allExtracted,{replace:true})
+          syncAssetsToStoryTables(dbStore,projectId,current.assets,{replace:true})
           syncDramaAssetReferences(dbStore,current)
         })
         if(!updatedDrama)throw Error('项目已删除，未写入资产')

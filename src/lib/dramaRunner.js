@@ -1,3 +1,4 @@
+import { assetDetails } from '../../server/productionScenes.mjs'
 import { resolveReferenceSlots, resolveReferenceAsset, bindShotReferences } from '../../server/referenceBindings.mjs'
 import { validateAssetExtraction } from '../../server/assetExtraction.mjs'
 import { resolveShotLook, variantImage, hasImage, wardrobePromptLocks } from './wardrobe.js'
@@ -174,6 +175,8 @@ export function normalizeAssets(parsed, existingAssets = []) {
         variants:Array.isArray(x.variants)?x.variants:[],
       } : {}),
       ...(type === 'prop' ? { owner: String(x.owner || '').trim() } : {}),
+      ...assetDetails(x),
+      variants:Array.isArray(x.variants)?x.variants:[],
       summary: String(x.summary || '').trim(),
       appearance: String(x.appearance || '').trim(),
       imagePrompt: String(x.imagePrompt || x.appearance || x.name).trim(),
@@ -349,6 +352,11 @@ export async function runDramaBreakStoryboards({ channel, model, scriptText, ass
 }
 
 // 继续按单镜渲染，同时保留原始片段及其参考图顺序。
+function validShotDuration(value,maxShotSeconds){
+  const duration=Number(value)
+  if(!Number.isFinite(duration)||duration<3||duration>maxShotSeconds)throw Error('分镜时长不合法，必须为3–'+maxShotSeconds+'秒')
+  return duration
+}
 export function normalizeStoryboard(parsed, maxShotSeconds = 10) {
   const clips = Array.isArray(parsed?.clips) ? parsed.clips
     : [{ shots: Array.isArray(parsed) ? parsed : parsed?.shots }]
@@ -374,7 +382,8 @@ export function normalizeStoryboard(parsed, maxShotSeconds = 10) {
     characters: Array.isArray(s.characters) ? s.characters.map(String).filter(Boolean) : [],
     characterLooks: s.characterLooks && typeof s.characterLooks==='object'&&!Array.isArray(s.characterLooks)?s.characterLooks:{},
     props: Array.isArray(s.props) ? s.props.map(String).filter(Boolean) : [],
-    duration: Math.max(3, Math.min(Number(s.duration) || 5, maxShotSeconds)),
+    duration: validShotDuration(s.duration,maxShotSeconds),
+    propLedger:s.propLedger||s.prop_ledger||s.ledger||null,
     shotSize: String(s.shotSize || '中景').trim(),
     cameraMove: String(s.cameraMove || '平稳运镜').trim(),
     blocking: String(s.blocking || '').trim(),
@@ -515,6 +524,7 @@ export async function composeEpisodeVideos(clips, aspect = '9:16') {
 export function sameSceneContinuation(prev, shot) {
   const scene = prev?.sceneName?.trim()
   return Boolean(scene && scene === shot?.sceneName?.trim()
+    && (!prev.sceneNum||!shot.sceneNum||prev.sceneNum===shot.sceneNum)
     && (!shot.transition || shot.transition === 'CONTINUE'))
 }
 

@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import { createDatabase, ALLOWED_KV_KEYS, ALLOWED_COLLECTIONS } from './server/db.mjs'
 import { prepareComfyUpstream } from './server/comfyAuth.mjs'
-import { syncDramaAssetReferences, clearDramaAssets } from './server/storyMemory.mjs'
+import { syncDramaAssetReferences, clearDramaAssets, syncEditedScriptScenes } from './server/storyMemory.mjs'
 import { applyDramaPatch } from './server/dramaPatch.mjs'
 import { createTaskRunner } from './server/taskRunner.mjs'
 import { computeTokenBudget, estimateTokens, assembleSceneContext } from './server/context.mjs'
@@ -688,7 +688,10 @@ async function handleStateCollectionItemPost(req, res, name) {
       }
     }
     if(name==='dramas' && (!payload?.patch || payload.patch.some(op=>op.path?.[0]==='assets'))) syncDramaAssetReferences(dbStore,item)
-    const id = dbStore.upsertCollectionItem(name, item)
+    const id=dbStore.withTx(()=>{
+      if(name==='dramas')syncEditedScriptScenes(dbStore,dbStore.getDramaItem(item.id),item)
+      return dbStore.upsertCollectionItem(name,item)
+    })
     sendJson(res, 200, { ok: true, name, id })
   } catch (err) {
     sendJson(res, 500, { error: String(err.message || err) })
@@ -1122,6 +1125,11 @@ const server = http.createServer(async (req, res) => {
         const task = taskRunner.getTaskSummary(taskId, { result: urlObj.searchParams.get('result') === '1' })
         if (!task) return sendJson(res, 404, { error: '任务不存在' })
         return sendJson(res, 200, { ok: true, task })
+      }
+      if(rest.length===2 && rest[1]==='parts' && req.method==='GET'){
+        const result=dbStore.getPipelineTaskParts(taskId,urlObj.searchParams.get('key'))
+        if(!result)return sendJson(res,404,{error:'任务不存在'})
+        return sendJson(res,200,result)
       }
       if (rest.length === 2 && rest[1] === 'cancel' && req.method === 'POST') {
         const task = taskRunner.cancelTask(taskId)

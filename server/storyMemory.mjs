@@ -1,3 +1,4 @@
+import { assetDetails, scriptScenes } from './productionScenes.mjs'
 /**
  * 剧情记忆库与全剧资产圣经管理（server/storyMemory.mjs）
  * - 持久化记录每场的摘要、人物状态变化、未解伏笔
@@ -17,6 +18,9 @@ export function assetDescription(a) {
     a.outfit && `服装：${a.outfit}`,
     a.voice && `音色：${a.voice}`,
     a.owner && `所属：${a.owner}`,
+    a.states?.length && '允许状态：'+a.states.join('、'),
+    a.forbiddenStates?.length && '禁止状态：'+a.forbiddenStates.join('、'),
+    a.textPolicy, a.sizeAnchor,
   ].filter(Boolean).join('，')
 }
 
@@ -57,6 +61,7 @@ export function normalizeExtractedAssets(parsed, existingAssets = []) {
           voice: String(x.voice || '').trim(),
         } : {}),
         ...(type === 'prop' ? { owner: String(x.owner || '').trim() } : {}),
+        ...assetDetails(x),
         summary: String(x.summary || '').trim(),
         appearance: String(x.appearance || '').trim(),
         imagePrompt: String(x.imagePrompt || x.appearance || name).trim(),
@@ -104,7 +109,7 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList, {repl
     if (hit) {
       const mergedAliases = [...new Set([...(replace?[]:hit.aliases || []), ...(item.aliases || [])])]
       const basePrompt = (replace?'':hit.basePrompt) || item.imagePrompt || item.appearance || ''
-      const meta = replace ? {subjectNo:item.subjectNo,outfit:item.outfit,owner:item.owner,summary:item.summary} : { ...(hit.meta || {}), subjectNo: item.subjectNo || hit.meta?.subjectNo, outfit: item.outfit || hit.meta?.outfit, owner: item.owner || hit.meta?.owner }
+      const meta = replace ? {subjectNo:item.subjectNo,outfit:item.outfit,owner:item.owner,summary:item.summary,...assetDetails(item),locked:!!item.locked} : { ...(hit.meta || {}), subjectNo: item.subjectNo || hit.meta?.subjectNo, outfit: item.outfit || hit.meta?.outfit, owner: item.owner || hit.meta?.owner }
       dbStore.db.prepare(`
         UPDATE story_assets
         SET name=?, aliases_json = ?, base_prompt = ?, voice_id = CASE WHEN ? THEN ? ELSE COALESCE(NULLIF(voice_id, ''), ?) END, meta_json = ?, updated_at = ?
@@ -119,7 +124,7 @@ export function syncAssetsToStoryTables(dbStore, projectId, extractedList, {repl
       const prefix = kind === 'character' ? 'C' : (kind === 'location' ? 'L' : 'P')
       code = `${prefix}${String(counts[kind]).padStart(3, '0')}`
       assetId = makeId('sa')
-      const meta = { subjectNo: item.subjectNo, outfit: item.outfit, owner: item.owner, summary: item.summary }
+      const meta = { subjectNo: item.subjectNo, outfit: item.outfit, owner: item.owner, summary: item.summary,...assetDetails(item),locked:!!item.locked }
       dbStore.db.prepare(`
         INSERT OR REPLACE INTO story_assets
           (id, project_id, code, kind, name, aliases_json, base_prompt, ref_asset_id, ref_url, voice_id, meta_json, updated_at)
@@ -377,5 +382,24 @@ export function syncDramaAssetReferences(dbStore,drama) {
         a.looks.push({id:'look_'+v.id,name:v.label,storyVariantCode:v.code,outfit:v.promptDelta||v.label,imagePrompt:'',assetId:v.refAssetId||'',src:v.refUrl||'',sheet:null,useSheet:false})
       }
     }
+  }
+}
+
+// Manual edits change the canonical episode text, so outdated derived memory
+// must not win over it. Keep IDs and media; only recompute facts on AI rewrite.
+export function syncEditedScriptScenes(dbStore,previous,current){
+  if(!previous||!current)return
+  const projectId=current.novelProjectId||current.id
+  for(const [i,ep] of (current.episodes||[]).entries()){
+    const old=previous.episodes?.find(e=>e.id===ep.id)
+    if(!old||old.rewrittenScript===ep.rewrittenScript)continue
+    const before=scriptScenes(old.rewrittenScript),after=scriptScenes(ep.rewrittenScript)
+    const episodeNum=Number(ep.index)||i+1
+    for(const scene of after){
+      if(before[scene.index-1]?.scriptText===scene.scriptText&&dbStore.getStoryScene(projectId,episodeNum,scene.index))continue
+      recordSceneMemory(dbStore,{projectId,episodeNum,sceneNum:scene.index,title:scene.title,scriptText:scene.scriptText,summary:scene.scriptText.slice(-200)})
+    }
+    dbStore.db.prepare('DELETE FROM story_states WHERE project_id=? AND episode_num=? AND scene_num>?').run(projectId,episodeNum,after.length)
+    dbStore.db.prepare("UPDATE story_scenes SET status='obsolete',script_text='',summary='' WHERE project_id=? AND episode_num=? AND scene_num>?").run(projectId,episodeNum,after.length)
   }
 }

@@ -11,6 +11,7 @@ COPY src ./src
 COPY server/dramaPatch.mjs ./server/dramaPatch.mjs
 COPY server/comfyEndpoints.mjs ./server/comfyEndpoints.mjs
 COPY server/assetExtraction.mjs ./server/assetExtraction.mjs
+COPY server/productionScenes.mjs ./server/productionScenes.mjs
 COPY server/referenceBindings.mjs ./server/referenceBindings.mjs
 RUN npm run build
 

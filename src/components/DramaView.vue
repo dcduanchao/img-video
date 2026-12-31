@@ -2,7 +2,7 @@
 import { computed, ref, watch, nextTick } from 'vue'
 import { resolveReferenceSlots, bindShotReferences, setReferenceSlot } from '../../server/referenceBindings.mjs'
 import { needsSequentialVideo, executeVideoQueue } from '../lib/dramaVideoQueue.js'
-import { textTaskState, finishTextTask } from '../lib/dramaTextTasks.js'
+import { textTaskState, finishTextTask, updateTextTaskProgress } from '../lib/dramaTextTasks.js'
 import { projectAssetScripts, mergeExtractedAssets, replaceExtractedAssets } from '../../server/assetExtraction.mjs'
 import {
   ArrowLeft, Plus, Trash2, Sparkles, Wand2, FileText, Users, Video, Download, Check,
@@ -11,6 +11,8 @@ import {
 } from 'lucide-vue-next'
 import { isComfyChannelId, runBounded } from '../lib/concurrency.js'
 import { useDramaProduction } from '../lib/useDramaProduction.js'
+import { scriptScenes, replaceScene, scriptRevision } from '../../server/productionScenes.mjs'
+import DramaTextProgress from './DramaTextProgress.vue'
 import DramaControls from './DramaControls.vue'
 import DramaBatchPanel from './DramaBatchPanel.vue'
 import { activeLook, currentLook, makeLook, BASE_LOOK, hasImage, buildRedrawSpec, resolveShotLook, applyLookRange, wardrobePromptLocks } from '../lib/wardrobe.js'
@@ -391,19 +393,18 @@ const epStats = computed(() => {
   const ep = activeEpisode.value
   if (!drama || !ep) return { chars: 0, paras: 0, doneSteps: 0 }
   const chars = (drama.assets || []).filter((a) => a.type === 'character').length
-  const paras = ep.shots?.length || countScriptParagraphs(ep.rewrittenScript)
-  let doneSteps = 0
-  if (ep.sourceText?.trim()) doneSteps++
-  if (ep.rewrittenScript?.trim()) doneSteps++
+  const paras = scriptScenes(ep.rewrittenScript).length
+  const doneSteps = Object.keys(stepMeta).filter(stepDone).length
   return { chars, paras, doneSteps }
 })
 
 const stepMeta = {
   source: { num: '01', group: '剧本阶段', label: '原始内容' },
   rewrite: { num: '02', group: '剧本阶段', label: 'AI 改写' },
-  assets: { num: '03', group: '制作阶段', label: '资产制作' },
-  video: { num: '04', group: '制作阶段', label: '视频制作' },
-  export: { num: '05', group: '导出阶段', label: '拼接导出' },
+  assets: { num: '03', group: '制作阶段', label: '资产提取' },
+  storyboard: { num: '04', group: '制作阶段', label: '分镜拆解' },
+  video: { num: '05', group: '制作阶段', label: '视频制作' },
+  export: { num: '06', group: '导出阶段', label: '拼接导出' },
 }
 
 const currentStepMeta = computed(() => stepMeta[activeEpisode.value?.step || 'source'] || stepMeta.source)
@@ -415,7 +416,8 @@ function stepDone(key) {
   if (key === 'source') return Boolean(ep.sourceText?.trim())
   if (key === 'rewrite') return Boolean(ep.rewrittenScript?.trim())
   if (key === 'assets') return (drama.assets?.length || 0) > 0
-  if (key === 'video') return (ep.shots || []).some((s) => s.videoUrl)
+  if (key === 'storyboard') return Boolean(ep.shots?.length&&!storyboardStale.value)
+  if (key === 'video') return Boolean(!storyboardStale.value && ep.shots?.length && ep.shots.every(s=>s.videoUrl&&!s.wardrobeVideoStale))
   if (key === 'export') return Boolean(ep.exportedUrl)
   return false
 }
@@ -455,11 +457,52 @@ const rewritingState = computed(()=>textTaskState(activeDrama.value?.id,activeEp
 const rewriting = computed(()=>rewritingState.value.running)
 const rewritingProgress = computed(()=>rewritingState.value.progress)
 const rewritingTaskId = computed(()=>rewritingState.value.id)
-async function doRewrite() {
+const storyboardStale=computed(()=>{const ep=activeEpisode.value;return Boolean(ep?.shots?.length&&ep.storyboardRevision&&ep.storyboardRevision!==scriptRevision(ep.rewrittenScript||ep.sourceText))})
+const rewriteScenes=computed(()=>scriptScenes(activeEpisode.value?.rewrittenScript,activeEpisode.value?.id))
+const rawRewrite=ref(false)
+const sceneEdit=ref(null)
+const sceneDraft=ref('')
+const sourceSceneIndex=ref('all')
+const filteredStoryboard=computed(()=>{
+  const shots=activeEpisode.value?.shots||[]
+  return shots.map((shot,index)=>({shot,index})).filter(({shot})=>sourceSceneIndex.value==='all'||String(shot.sceneNum||1)===sourceSceneIndex.value)
+})
+watch(activeEpisode,()=>{sceneEdit.value=null;rawRewrite.value=false;sourceSceneIndex.value='all'})
+function editScene(scene){sceneEdit.value=scene.index;sceneDraft.value=scene.scriptText}
+function saveScene(){
+  try{
+    activeEpisode.value.rewrittenScript=replaceScene(activeEpisode.value.rewrittenScript,sceneEdit.value,sceneDraft.value)
+    sceneEdit.value=null;persistDramas()
+    toast('已保存场次，原有资产及视频保留，请按需更新分镜','success')
+  }catch(err){toast(err.message,'error')}
+}
+function setProgress(job,t){updateTextTaskProgress(job,t)}
+function failedTextTask(job,err){
+  if(!err?.cancelled){job.error=err.message;job.resumable=err.task||job.resumable||null}
+}
+async function retryTextStage(kind){
+  const drama=activeDrama.value,ep=activeEpisode.value
+  const job=textTaskState(drama.id,ep.id,kind),task=job.resumable
+  if(!task||job.running)return
+  job.running=true;job.id=task.id;job.error=''
+  try{
+    await retryBackgroundTask(task.id)
+    const done=await waitForTask(task.id,{onProgress:t=>setProgress(job,t)})
+    if(kind==='scene.expand'&&done.result?.rewrittenScript)ep.rewrittenScript=done.result.rewrittenScript
+    if(kind==='asset.extract'&&Array.isArray(done.result?.assets))await acceptExtractedAssets(drama.id,done.result.assets)
+    job.resumable=null;job.error='';toast('失败分块重试完成','success')
+  }catch(err){failedTextTask(job,err);toast(err.message,'error')}
+  finally{finishTextTask(job)}
+}
+async function doRewrite(sceneIndex=null) {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || rewriting.value) return
   const job = rewritingState.value
+  const targeted=Number.isInteger(sceneIndex)
+  const baseScript=ep.rewrittenScript||''
+  const source=targeted?rewriteScenes.value.find(s=>s.index===sceneIndex)?.scriptText:ep.sourceText
+  if(!source?.trim())return toast('请先录入原始内容','info')
   const choice = resolvedText.value
   const channel = findChannel(choice.channelId)
   if (!channel || !choice.model) {
@@ -468,6 +511,7 @@ async function doRewrite() {
   }
   const skill = findSkill(state.localSkills, ep.rewriteSkillId, 'rewrite')
   job.running = true
+  job.error='';job.resumable=null;job.parts={};job.total=0;job.completed=0
   job.progress = '提交后台扩写任务…'
   try {
     if (state.server.ok && state.server.db) {
@@ -483,7 +527,10 @@ async function doRewrite() {
           episodeTitle: ep.title,
           channelId: choice.channelId,
           model: choice.model,
-          sourceText: ep.sourceText,
+          sourceText: source,
+          targetDuration:ep.targetDuration||0,
+          outlineSummary:ep.outlineSummary||'',
+          ...(targeted?{targetSceneIndex:sceneIndex,sceneNum:sceneIndex,baseScript}:{}),
           skillId: ep.rewriteSkillId || '',
           skillBody: skill?.body || '',
           stylePrompt: drama.stylePrompt,
@@ -491,7 +538,7 @@ async function doRewrite() {
           maxShotSeconds: drama.maxShotSeconds,
         },
         onTaskCreated: (t) => { job.id = t.id },
-        onProgress: (t) => { job.progress = t.progressMsg || '后台扩写中…' },
+        onProgress: t => setProgress(job,t),
       })
       if (done.result?.rewrittenScript) {
         ep.rewrittenScript = done.result.rewrittenScript
@@ -502,23 +549,22 @@ async function doRewrite() {
       const out = await runDramaRewrite({
         channel,
         model: choice.model,
-        sourceText: ep.sourceText,
+        sourceText: source,
         skillBody: skill?.body || '',
         stylePrompt: drama.stylePrompt,
         aspect: drama.aspect,
         maxShotSeconds: drama.maxShotSeconds,
       })
-      ep.rewrittenScript = out
+      ep.rewrittenScript = targeted?replaceScene(baseScript,sceneIndex,out):out
       ep.updatedAt = nowIso()
       persistDramas(true,drama)
       toast(`AI 改写完成（使用技能：${skill?.name || '默认'}）`, 'success')
     }
   } catch (err) {
+    failedTextTask(job,err)
     if (!err?.cancelled) toast('改写失败：' + (err.message || err), 'error', 4200)
   } finally {
-    job.running = false
-    job.progress = ''
-    job.id = ''
+    finishTextTask(job)
   }
 }
 
@@ -580,7 +626,7 @@ async function doExtractAssets() {
   if(!channel||!choice.model)return toast('请先在顶栏选择文本模型','error')
   const skill=findSkill(state.localSkills,ep.extractSkillId,'extract')
   const job=extractingState.value
-  job.running=true;job.progress='准备全剧资产重新提取…'
+  job.running=true;job.error='';job.resumable=null;job.parts={};job.total=0;job.completed=0;job.progress='准备全剧资产重新提取…'
   try{
     if(state.server.ok&&state.server.db){
       if(!await persistDramas(true,drama))throw Error('项目尚未成功同步，请刷新后重试')
@@ -588,18 +634,18 @@ async function doExtractAssets() {
         projectId:drama.id,kind:'asset.extract',
         payload:{dramaId:drama.id,episodeId:ep.id,channelId:choice.channelId,model:choice.model,skillId:ep.extractSkillId||'',skillBody:skill?.body||'',stylePrompt:drama.stylePrompt},
         onTaskCreated:t=>{job.id=t.id},
-        onProgress:t=>{job.progress=t.progressMsg||'后台重新提取资产…'},
+        onProgress:t=>setProgress(job,t),
       })
       if(!Array.isArray(done.result?.assets))throw Error('后台未返回完整资产列表')
       await acceptExtractedAssets(drama.id,done.result.assets)
       toast(`「${drama.title}」提取完成：共 ${done.result.assets.length} 项资产`,'success')
     }else{
       let extracted=[]
-      const chunks=scripts.flatMap(script=>Array.from({length:Math.ceil(script.length/2400)},(_,i)=>script.slice(i*2400,(i+1)*2400)))
+      const chunks=(drama.episodes||[]).flatMap(episode=>scriptScenes(episode.rewrittenScript?.trim()||episode.sourceText,episode.id).flatMap(scene=>Array.from({length:Math.ceil(scene.scriptText.length/2400)},(_,i)=>({text:scene.scriptText.slice(i*2400,(i+1)*2400),source:{episodeId:episode.id,episodeTitle:episode.title,sceneIndex:scene.index,title:scene.title}}))))
       for(let i=0;i<chunks.length;i++){
         job.progress=`重新提取资产 ${i+1}/${chunks.length} 块…`
-        const next=await runDramaExtractAssets({channel,model:choice.model,scriptText:chunks[i],existingAssets:extracted,skillBody:skill?.body||'',stylePrompt:drama.stylePrompt})
-        extracted=mergeExtractedAssets([...extracted,...next])
+        const next=await runDramaExtractAssets({channel,model:choice.model,scriptText:chunks[i].text,existingAssets:extracted,skillBody:skill?.body||'',stylePrompt:drama.stylePrompt})
+        extracted=mergeExtractedAssets([...extracted,...next.map(a=>({...a,sources:[chunks[i].source]}))])
       }
       if(!extracted.length)throw Error('未提取到有效资产，旧资产未修改')
       const current=state.dramas.find(d=>d.id===drama.id)
@@ -609,7 +655,7 @@ async function doExtractAssets() {
       await persistDramas(true,current)
       toast(`「${current.title}」提取完成：共 ${current.assets.length} 项资产`,'success')
     }
-  }catch(err){if(!err?.cancelled)toast('提取资产失败：'+(err.message||err),'error',4200)}
+  }catch(err){failedTextTask(job,err);if(!err?.cancelled)toast('提取资产失败：'+(err.message||err),'error',4200)}
   finally{finishTextTask(job)}
 }
 
@@ -630,7 +676,7 @@ function addManualAsset(type = 'character') {
 }
 
 function canEditTimeline(ep) {
-  if (clearingShots.value || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(s => working(s) || s.pendingJob)) {
+  if (breaking.value || clearingShots.value || batchVideoRunning.value || batchKeyframeRunning.value || ep.shots.some(s => working(s) || s.pendingJob)) {
     toast('请先完成或恢复任务，再调整分镜', 'info')
     return false
   }
@@ -747,7 +793,7 @@ function pickOutfitForAsset(asset) {
   })
 }
 
-/* ------------------------------ 04 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
+/* ------------------------------ 05 视频制作（分镜 + 首帧图 + 批量生成） ------------------------------ */
 
 const breakingState = computed(()=>textTaskState(activeDrama.value?.id,activeEpisode.value?.id,'storyboard.split'))
 const breaking = computed(()=>breakingState.value.running)
@@ -832,7 +878,8 @@ async function attachTaskIfActive(drama,ep) {
     function attach(job,task,onDone,onFailure){
       if(!task||job.running)return
       job.running=true;job.id=task.id;job.progress=task.progressMsg||'后台执行中…'
-      waitForTask(task.id,{onProgress:t=>{job.progress=t.progressMsg}}).then(onDone).catch(err=>{
+      waitForTask(task.id,{onProgress:t=>setProgress(job,t)}).then(onDone).catch(err=>{
+        failedTextTask(job,err)
         onFailure?.(err)
         if(!err.cancelled)toast(err.message,'error')
       }).finally(()=>finishTextTask(job))
@@ -844,11 +891,15 @@ async function attachTaskIfActive(drama,ep) {
       if(Array.isArray(done.result?.assets))await acceptExtractedAssets(drama.id,done.result.assets)
     })
     if(clearJob.running||(clearJob.revision||0)!==clearRevision)return
+    for(const [kind,job] of [['scene.expand',rewriteJob],['asset.extract',extractJob]]){
+      const latest=tasks.find(t=>t.kind===kind&&(kind==='asset.extract'||t.payload?.episodeId===ep.id))
+      if(!job.running&&latest?.status==='failed'){job.resumable=latest;setProgress(job,latest);job.error=latest.error||'上次任务失败'}
+    }
     const split=active('storyboard.split')
     attach(breakJob,split,done=>{
-      if(done.result?.shots?.length)ep.shots=done.result.shots
+      if(done.result?.shots?.length){ep.shots=done.result.shots;ep.storyboardRevision=scriptRevision(ep.rewrittenScript||ep.sourceText)}
     },err=>{if(err.task?.checkpoint?.completedChunks&&Object.keys(err.task.checkpoint.completedChunks).length)breakJob.resumable=err.task})
-    if(!split&&!breakJob.running)breakJob.resumable=tasks.find(t=>t.kind==='storyboard.split'&&t.payload?.episodeId===ep.id&&['failed','cancelled'].includes(t.status)&&Object.keys(t.checkpoint?.completedChunks||{}).length)||null
+    if(!split&&!breakJob.running){const latest=tasks.find(t=>t.kind==='storyboard.split'&&t.payload?.episodeId===ep.id);breakJob.resumable=latest?.status==='failed'?latest:null;if(breakJob.resumable){setProgress(breakJob,latest);breakJob.error=latest.error||'上次拆镜失败'}}
   }catch{}
 }
 
@@ -878,22 +929,21 @@ async function resumeFailedStoryboard() {
   const job = breakingState.value
   job.running = true
   job.id = t.id
-  job.progress = '正在从断点继续拆镜…'
+  job.progress = '正在重试失败分块…';job.error=''
   try {
     await retryBackgroundTask(t.id)
-    const done = await waitForTask(t.id, { onProgress: (x) => { job.progress = x.progressMsg || '从断点续跑中…' } })
-    job.resumable = null
+    const done = await waitForTask(t.id, { onProgress: x=>setProgress(job,x) })
+    job.resumable = null;job.error=''
     if (Array.isArray(done.result?.shots) && done.result.shots.length) {
       ep.shots = done.result.shots
+      ep.storyboardRevision=scriptRevision(ep.rewrittenScript||ep.sourceText)
       toast(`断点续跑完成：共 ${ep.shots.length} 个分镜`, 'success')
     }
   } catch (err) {
-    if (err?.task) job.resumable = err.task
+    failedTextTask(job,err)
     if (!err?.cancelled) toast('断点续跑失败：' + (err.message || err), 'error', 4200)
   } finally {
-    job.running = false
-    job.progress = ''
-    job.id = ''
+    finishTextTask(job)
   }
 }
 
@@ -917,6 +967,8 @@ async function doBreakStoryboards() {
   if (!channel || !choice.model) { toast('请先在顶栏选择文本模型', 'error'); return }
   const skill = findSkill(state.localSkills, ep.storyboardSkillId, 'storyboard')
   if (!canEditTimeline(ep)) return
+  if(ep.shots.some(s=>s.videoUrl||s.keyframeAssetId||s.keyframeSrc)&&!confirm('重新拆镜会替换本集旧镜头绑定，已有素材文件保留。确认重新拆镜？'))return
+  job.error='';job.parts={};job.total=0;job.completed=0
   job.running = true
   job.progress = '提交后台拆镜任务…'
   job.resumable = null
@@ -934,6 +986,7 @@ async function doBreakStoryboards() {
           channelId: choice.channelId,
           model: choice.model,
           scriptText: ep.rewrittenScript || ep.sourceText,
+          expectedScript:ep.rewrittenScript||ep.sourceText,
           assets: drama.assets || [],
           maxShotSeconds: drama.maxShotSeconds || 10,
           skillId: ep.storyboardSkillId || '',
@@ -943,11 +996,12 @@ async function doBreakStoryboards() {
           autoChainSameScene: ep.autoChainSameScene !== false,
         },
         onTaskCreated: (t) => { job.id = t.id },
-        onProgress: (t) => { job.progress = t.progressMsg || `拆镜 ${t.progressCurrent}/${t.progressTotal} 块…` },
+        onProgress:t=>setProgress(job,t),
       })
       const list = Array.isArray(done.result?.shots) ? done.result.shots : []
       if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
       ep.shots = list
+      ep.storyboardRevision=scriptRevision(ep.rewrittenScript||ep.sourceText)
       if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
       toast(`后台拆镜完成：共 ${ep.shots.length} 个分镜（已逐块落库 SQLite）`, 'success')
     } else {
@@ -964,20 +1018,20 @@ async function doBreakStoryboards() {
       })
       if (!list.length) { toast('未解析到有效分镜，请重试', 'error'); return }
       ep.shots = list.map(normalizeNewShot)
+      ep.storyboardRevision=scriptRevision(ep.rewrittenScript||ep.sourceText)
       if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
       applyAutoChainModes(ep)
       persistDramas(true, drama)
       toast(`已拆解出 ${ep.shots.length} 个分镜`, 'success')
     }
   } catch (err) {
-    if (err?.task?.checkpoint?.completedChunks && Object.keys(err.task.checkpoint.completedChunks).length > 0) {
+    failedTextTask(job,err)
+    if (err?.task&&!err.cancelled) {
       job.resumable = err.task
     }
     if (!err?.cancelled) toast('拆解分镜失败：' + (err.message || err), 'error', 4200)
   } finally {
-    job.running = false
-    job.progress = ''
-    job.id = ''
+    finishTextTask(job)
   }
 }
 
@@ -992,7 +1046,7 @@ async function doClearShots(){
   job.running=true;job.revision=(job.revision||0)+1
   try{
     const removed=await clearProjectEpisodeShots(drama,ep)
-    splitJob.resumable=null
+    splitJob.resumable=null;splitJob.error='';splitJob.parts={}
     forgetBatch(drama.id,ep.id,'keyframe');forgetBatch(drama.id,ep.id,'video')
     toast(`已清空本集 ${removed} 镜及旧断点，请重新 AI 拆解分镜`,'success')
   }catch(err){toast(err.message||'清空分镜失败','error')}
@@ -1003,6 +1057,7 @@ function quickParseShotTags() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama) return
+  if(ep.shots.some(s=>s.videoUrl||s.keyframeSrc||s.keyframeAssetId)&&!confirm('解析会替换现有镜头绑定，已有素材文件保留。继续？'))return
   const parsed = parseMultimodalShots(ep.rewrittenScript || ep.sourceText, drama.maxShotSeconds || 10)
   if (!parsed.length) {
     toast('剧本中未检测到 [Shot N] 标记，请使用「AI 拆解分镜」', 'info', 2600)
@@ -1010,6 +1065,7 @@ function quickParseShotTags() {
   }
   if (!canEditTimeline(ep)) return
   ep.shots = parsed.map(normalizeNewShot)
+  ep.storyboardRevision=scriptRevision(ep.rewrittenScript||ep.sourceText)
   if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
   applyAutoChainModes(ep)
   persistDramas()
@@ -1401,16 +1457,27 @@ async function manualExtractLastFrame(shot, idx) {
   }
 }
 
-/* ------------------------------ 05 拼接导出 ------------------------------ */
+/* ------------------------------ 06 拼接导出 ------------------------------ */
 
 const exporting = ref(false)
-const exportableShots = computed(() => (activeEpisode.value?.shots || []).filter((s) => s.videoUrl))
+const exportableShots = computed(() => {
+  const list=(activeEpisode.value?.shots||[]).filter(s=>s.videoUrl)
+  const order=activeEpisode.value?.exportOrder||[]
+  const map=new Map(list.map(s=>[s.id,s]))
+  return [...order.map(id=>map.get(id)).filter(Boolean),...list.filter(s=>!order.includes(s.id))]
+})
+function moveExportShot(index,delta){
+  const list=exportableShots.value.map(s=>s.id)
+  if(index+delta<0||index+delta>=list.length)return
+  ;[list[index],list[index+delta]]=[list[index+delta],list[index]]
+  activeEpisode.value.exportOrder=list;persistDramas()
+}
 
 async function doExportEpisode() {
   const ep = activeEpisode.value
   const drama = activeDrama.value
   if (!ep || !drama || exporting.value || clearingShots.value) return
-  const clips = ep.shots.filter((s) => s.videoUrl && s.includeExport !== false).map((s) => s.videoUrl)
+  const clips = exportableShots.value.filter((s) => s.videoUrl && s.includeExport !== false).map((s) => s.videoUrl)
   if (!clips.length) { toast('请至少勾选 1 个已出片的分镜', 'info'); return }
   exporting.value = true
   try {
@@ -1722,7 +1789,7 @@ function sendExportToCanvas() {
       </div>
     </div>
 
-    <!-- ==================== 视图 B：单集 5 步工作台（对齐 hail-drama 交互） ==================== -->
+    <!-- ==================== 视图 B：单集 6 步工作台（对齐 hail-drama 交互） ==================== -->
     <div v-else class="ep-shell">
       <!-- 顶栏：返回 + 剧集信息 + 文本/图片/视频三模型选择器 -->
       <header class="ep-topbar">
@@ -1736,8 +1803,8 @@ function sendExportToCanvas() {
             </div>
             <div class="ep-sub-row">
               <span class="ep-stage-pill">{{ currentStepMeta.group }} · {{ currentStepMeta.label }}</span>
-              <span class="ep-stat-pill">{{ epStats.doneSteps }}/2</span>
-              <span class="ep-stat-text">{{ epStats.chars }} 角色 · {{ epStats.paras }} 段落</span>
+              <span class="ep-stat-pill">{{ epStats.doneSteps }}/6</span>
+              <span class="ep-stat-text">{{ epStats.chars }} 角色 · {{ epStats.paras }} 场 · {{ activeEpisode.shots.length }} 镜</span>
             </div>
           </div>
         </div>
@@ -1757,31 +1824,35 @@ function sendExportToCanvas() {
         </div>
       </header>
 
-      <!-- 主体：左侧 5 步导航 + 右侧工作区 -->
+      <!-- 主体：左侧 6 步导航 + 右侧工作区 -->
       <div class="ep-body">
         <aside class="ep-rail">
           <div class="rail-group">
             <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('source') && stepDone('rewrite') }"><Check :size="10" /></span> 剧本</div>
             <button class="rail-item" :class="{ active: activeEpisode.step === 'source' }" @click="goStep('source')">
               <span class="ri-dot" :class="{ ok: stepDone('source') }"><Check :size="10" /></span>
-              <span>原始内容</span>
+              <span>01 · 原始内容</span>
             </button>
             <button class="rail-item" :class="{ active: activeEpisode.step === 'rewrite' }" @click="goStep('rewrite')">
               <span class="ri-dot" :class="{ ok: stepDone('rewrite') }"><Check :size="10" /></span>
-              <span>AI 改写</span>
+              <span>02 · AI 改写</span>
             </button>
           </div>
 
           <div class="rail-group">
-            <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('assets') && stepDone('video') }"><Check :size="10" /></span> 制作</div>
+            <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('assets') && stepDone('storyboard') && stepDone('video') }"><Check :size="10" /></span> 制作</div>
             <button class="rail-item" :class="{ active: activeEpisode.step === 'assets' }" @click="goStep('assets')">
               <span class="ri-dot" :class="{ ok: stepDone('assets') }"><Check :size="10" /></span>
-              <span>资产制作</span>
+              <span>03 · 资产提取</span>
               <em v-if="activeDrama.assets.length">{{ activeDrama.assets.length }}</em>
             </button>
-            <button class="rail-item" :class="{ active: activeEpisode.step === 'video' }" @click="goStep('video')">
+            <button class="rail-item" :class="{active:activeEpisode.step==='storyboard'}" @click="goStep('storyboard')">
+              <span class="ri-dot" :class="{ok:stepDone('storyboard')}"><Check :size="10" /></span><span>04 · 分镜拆解</span>
+              <em v-if="activeEpisode.shots.length">{{ activeEpisode.shots.length }}</em>
+            </button>
+            <button class="rail-item" :class="{ active: activeEpisode.step === 'video' }"  @click="goStep('video')">
               <span class="ri-dot" :class="{ ok: stepDone('video') }"><Check :size="10" /></span>
-              <span>视频制作</span>
+              <span>05 · 视频制作</span>
               <em v-if="activeEpisode.shots.length">{{ activeEpisode.shots.length }}</em>
             </button>
           </div>
@@ -1790,7 +1861,7 @@ function sendExportToCanvas() {
             <div class="rail-g-head"><span class="dot" :class="{ ok: stepDone('export') }"><Check :size="10" /></span> 导出</div>
             <button class="rail-item" :class="{ active: activeEpisode.step === 'export' }" @click="goStep('export')">
               <span class="ri-dot" :class="{ ok: stepDone('export') }"><Download :size="10" /></span>
-              <span>拼接导出</span>
+              <span>06 · 拼接导出</span>
             </button>
           </div>
         </aside>
@@ -1832,13 +1903,18 @@ function sendExportToCanvas() {
                 </select>
               </label>
               <label>
-                <span>单镜 ≤ 秒</span>
+                <span>目标集长（秒，选填）</span><input v-model.number="activeEpisode.targetDuration" type="number" min="0" class="input sm num" placeholder="自动" /></label><label><span>单镜 ≤ 秒</span>
                 <input v-model.number="activeDrama.maxShotSeconds" type="number" min="3" max="30" class="input sm num" />
               </label>
             </div>
 
+            <div class="production-summary source-outline">
+              <label>本集大纲 <textarea v-model="activeEpisode.outlineSummary" rows="2" class="sc-textarea" :disabled="rewriting" placeholder="本集主要冲突、情节走向、结尾钩子（可选）"></textarea></label>
+              <details v-if="activeEpisode.sceneOutlines?.length"><summary>小说分析生成的场次规划（{{activeEpisode.sceneOutlines.length}} 场）</summary><pre>{{ JSON.stringify(activeEpisode.sceneOutlines,null,2) }}</pre></details>
+            </div>
             <textarea
               v-model="activeEpisode.sourceText"
+              :disabled="rewriting||breaking||extracting"
               class="script-editor"
               placeholder="在此粘贴小说原文、故事梗概、分场大纲或镜头想法……&#10;&#10;提示：写完后点击右上角「下一步：AI 改写」，可选择「多模态音画分镜 (H3 格式)」或「标准分场剧本」Skill 自动生成专业脚本。"
             ></textarea>
@@ -1865,7 +1941,7 @@ function sendExportToCanvas() {
                 <button class="btn btn-sm" title="在技能工坊编辑当前 SKILL.md" @click="openSkillInWorkshop(activeEpisode.rewriteSkillId)">
                   <Edit3 :size="13" /> 编辑 Skill
                 </button>
-                <button class="btn btn-dark btn-sm" :disabled="rewriting" @click="doRewrite">
+                <button class="btn btn-dark btn-sm" :disabled="rewriting" @click="doRewrite()">
                   <Loader2 v-if="rewriting" :size="13" class="spin" />
                   <Sparkles v-else :size="13" />
                   {{ rewriting ? (rewritingProgress || '后台改写中…') : 'AI 改写' }}
@@ -1877,16 +1953,31 @@ function sendExportToCanvas() {
               </div>
             </div>
 
-            <textarea
-              v-model="activeEpisode.rewrittenScript"
-              class="script-editor rewrite-editor"
-              placeholder="点击右上角「AI 改写」，由选中的 SKILL.md 技能自动改写为标准分场剧本或 MiniMax H3 多模态分镜格式（integrated_multimodal_description / overall_soundscape / non_diegetic_music）……&#10;&#10;你也可以直接在此手动编辑或粘贴已有剧本。"
-            ></textarea>
+            <DramaTextProgress :job="rewritingState" kind="rewrite" />
+            <div class="production-summary">
+              <strong>{{ rewriteScenes.length }} 场 · {{ rewriteScenes.reduce((n,s)=>n+s.dialogue.length,0) }} 句对白</strong>
+              <button v-if="rewritingState.resumable" :disabled="rewriting" class="btn btn-sm" @click="retryTextStage('scene.expand')">重试失败分块</button>
+              <button class="btn btn-sm" @click="rawRewrite=!rawRewrite">{{ rawRewrite?'场次卡片':'原始文本编辑' }}</button>
+            </div>
+            <div class="stage-scroll">
+              <textarea v-if="rawRewrite || !rewriteScenes.length" v-model="activeEpisode.rewrittenScript" :disabled="rewriting" class="script-editor rewrite-editor" placeholder="AI 改写后按场次展示，也可直接粘贴或编辑剧本。"></textarea>
+              <div v-else class="scene-cards">
+                <article v-for="scene in rewriteScenes" :key="scene.id" class="scene-card">
+                  <div class="scene-heading"><strong>第 {{ scene.index }} 场 · {{ scene.title }}</strong><div class="foot-btns">
+                    <button class="btn btn-xs" :disabled="rewriting" @click="editScene(scene)">编辑</button>
+                    <button class="btn btn-xs" :disabled="rewriting || sceneEdit!==null" @click="doRewrite(scene.index)">单场改写</button>
+                  </div></div>
+                  <div class="scene-tags"><span v-if="scene.location">{{ scene.location }}</span><span v-if="scene.time">{{ scene.time }}</span><span v-if="scene.interior">{{scene.interior}}</span><span v-if="scene.cast.length">出场人物：{{ scene.cast.join('、') }}</span></div>
+                  <template v-if="sceneEdit===scene.index"><textarea v-model="sceneDraft" rows="8" class="sc-textarea" :disabled="rewriting"></textarea><div class="foot-btns"><button class="btn btn-dark btn-xs" @click="saveScene">保存本场</button><button class="btn btn-xs" @click="sceneEdit=null">取消</button></div></template>
+                  <template v-else><pre>{{ scene.scriptText }}</pre></template>
+                </article>
+              </div>
+            </div>
             <div class="stage-foot">
-              <span>字数：{{ (activeEpisode.rewrittenScript || '').length }} · 约 {{ countScriptParagraphs(activeEpisode.rewrittenScript) }} 段落/镜头</span>
+              <span>字数：{{ (activeEpisode.rewrittenScript || '').length }} · {{ rewriteScenes.length }} 场</span>
               <div class="foot-btns">
                 <button class="btn btn-sm" @click="goStep('assets')">去资产制作</button>
-                <button class="btn btn-dark btn-sm" @click="goStep('video'); quickParseShotTags()">直接按 [Shot] 进视频制作 →</button>
+                <button class="btn btn-dark btn-sm" @click="goStep('storyboard'); quickParseShotTags()">直接按 [Shot] 进入分镜 →</button>
               </div>
             </div>
           </div>
@@ -1896,7 +1987,7 @@ function sendExportToCanvas() {
             <div class="stage-head">
               <div class="sh-left">
                 <span class="step-num">03</span>
-                <h2>资产制作</h2>
+                <h2>资产提取与确认</h2>
                 <div class="mini-tabs">
                   <button v-for="t in [{id:'all',l:'全部'},{id:'character',l:'角色'},{id:'scene',l:'场景'},{id:'prop',l:'道具'}]" :key="t.id" :class="{ active: assetFilter === t.id }" @click="assetFilter = t.id">{{ t.l }}</button>
                 </div>
@@ -1924,6 +2015,8 @@ function sendExportToCanvas() {
               </div>
             </div>
 
+            <DramaTextProgress :job="extractingState" kind="assets" />
+            <div class="production-summary"><strong>{{ activeDrama.assets.length }} 项 · {{ activeDrama.assets.filter(a=>a.locked).length }} 项已确认锁定</strong><button v-if="extractingState.resumable" :disabled="extracting" class="btn btn-sm" @click="retryTextStage('asset.extract')">重试失败分块</button><button class="btn btn-dark btn-sm" @click="goStep('storyboard')">下一步：分镜拆解 →</button></div>
             <div class="stage-scroll">
               <DramaControls :project="activeDrama" :episode="activeEpisode" :hosts="hosts"
                 :text="resolvedText" :image="resolvedImage" :video="resolvedVideo" @inspect-all="inspectAll" />
@@ -1955,6 +2048,11 @@ function sendExportToCanvas() {
                       </select>
                       <button class="icon-btn sm" title="删除" @click="removeDramaAsset(a.id)"><Trash2 :size="13" /></button>
                     </div>
+                    <label class="asset-confirm"><input type="checkbox" v-model="a.locked" /> 已确认 · 重新提取保留手动设定与身份</label>
+                    <small v-if="a.sources?.length">出现：{{ a.sources.slice(0,6).map(s=>(s.episodeTitle||'本集')+' · 第'+s.sceneIndex+'场').join('；') }}{{ a.sources.length>6?' 等 '+a.sources.length+' 场':'' }}</small>
+                    <textarea v-model="a.summary" rows="2" class="ac-prompt" placeholder="叙事作用 / 介绍"></textarea>
+                    <textarea v-model="a.appearance" rows="2" class="ac-prompt" placeholder="外观设定"></textarea>
+                    <template v-if="a.type==='prop'"><small>允许状态：{{ a.states?.join('；') || '未声明' }}</small><small>禁止状态：{{ a.forbiddenStates?.join('；') || '未声明' }}</small><small v-if="a.textPolicy">{{ a.textPolicy }}</small><small v-if="a.sizeAnchor">{{ a.sizeAnchor }}</small></template>
                     <template v-if="a.type === 'character'">
                       <small v-if="a.subjectNo">角色 #{{ a.subjectNo }}</small>
                       <input v-model="currentLook(a).outfit" class="input sm" placeholder="服装与配饰" />
@@ -2020,21 +2118,13 @@ function sendExportToCanvas() {
             <input ref="assetFileInput" type="file" accept="image/*" hidden @change="onAssetFileSelected" />
           </div>
 
-          <!-- ==================== 04 视频制作 ==================== -->
-          <div v-else-if="activeEpisode.step === 'video'" class="stage-card">
-            <div class="stage-head">
-              <div class="sh-left">
-                <span class="step-num">04</span>
-                <h2>视频制作</h2>
-              </div>
-              <div class="sh-right">
+          <!-- 04 独立分镜工作台：无需生图或视频即可审阅 -->
+          <div v-else-if="activeEpisode.step==='storyboard'" class="stage-card">
+            <div class="stage-head"><div class="sh-left"><span class="step-num">04</span><h2>分镜拆解</h2></div><div class="sh-right">
                 <select v-model="activeEpisode.storyboardSkillId" class="input sm skill-select">
                   <option v-for="s in storyboardSkills" :key="s.id" :value="s.id">{{ s.name }}</option>
                 </select>
                 <button class="btn btn-sm" @click="openSkillInWorkshop(activeEpisode.storyboardSkillId)"><Edit3 :size="13" /> 编辑 Skill</button>
-                <select v-model="activeEpisode.videoPromptSkillId" class="input sm skill-select" title="视频提示词 Skill">
-                  <option v-for="skill in videoPromptSkills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
-                </select>
                 <button class="btn btn-sm danger" :disabled="clearingShots || breaking || batchVideoRunning || batchKeyframeRunning" @click="doClearShots">
                   <Loader2 v-if="clearingShots" :size="13" class="spin" /><Trash2 v-else :size="13" />
                   {{ clearingShots ? '清空中…' : '清空分镜' }}
@@ -2048,9 +2138,44 @@ function sendExportToCanvas() {
                   <Square :size="12" /> 取消
                 </button>
                 <button v-else-if="resumableBreakTask" :disabled="clearingShots" class="btn btn-sm" style="border-color: rgba(24,160,88,.45); color: #19824a" title="从上次已落库的分块继续，不重做已完成块" @click="resumeFailedStoryboard">
-                  <RefreshCw :size="12" /> 从断点继续 ({{ Object.keys(resumableBreakTask.checkpoint?.completedChunks || {}).length }}/{{ resumableBreakTask.progressTotal || '?' }} 块)
+                  <RefreshCw :size="12" /> 重试失败分块 ({{ resumableBreakTask.checkpoint?.completedChunkCount || 0 }}/{{ resumableBreakTask.progressTotal || '?' }} 块)
                 </button>
                 <button class="btn btn-sm" :disabled="clearingShots" title="直接按 [Shot N] 标记解析" @click="quickParseShotTags">按 [Shot] 秒拆</button>
+
+              <button class="btn btn-sm" :disabled="breaking||clearingShots" @click="addManualShot"><Plus :size="13"/> 新增镜头</button>
+              <button class="btn btn-sm" :disabled="breaking||clearingShots||!activeEpisode.shots.length" @click="repairEpisodeReferences">绑定本集参考图</button>
+              <button class="btn btn-dark btn-sm" @click="goStep('video')">下一步：视频制作 →</button>
+            </div></div>
+            <DramaTextProgress :job="breakingState" kind="storyboard" />
+            <div class="production-summary"><strong>{{ activeEpisode.shots.length }} 镜 · {{ activeEpisode.shots.reduce((n,s)=>n+(Number(s.duration)||0),0) }} 秒</strong>
+              <select v-model="sourceSceneIndex" class="input sm"><option value="all">全部场次</option><option v-for="n in [...new Set(activeEpisode.shots.map(s=>s.sceneNum||1))]" :key="n" :value="String(n)">第 {{ n }} 场</option></select>
+            </div>
+            <div v-if="storyboardStale" class="production-summary sc-err">剧本内容已修改，旧分镜与成片保留，请核对后决定是否重新拆镜。</div>
+            <div class="stage-scroll">
+              <div v-if="!activeEpisode.shots.length" class="inner-empty"><Scissors :size="28"/><strong>暂无分镜</strong><p>先完成剧本改写与资产提取，再按场次拆解；不会启动视频模型。</p></div>
+              <div v-else class="storyboard-table-wrap"><table class="storyboard-table"><thead><tr><th>镜号 / 场次</th><th>镜头 / 秒数</th><th>动作与对白</th><th>场景 / 资产参考</th><th>衔接</th><th>调整</th></tr></thead>
+                <tbody :inert="breaking||clearingShots||batchVideoRunning||batchKeyframeRunning"><tr v-for="{shot:s,index:idx} in filteredStoryboard" :key="s.id">
+                  <td><strong>#{{idx+1}}</strong><small>第 {{s.sceneNum||1}} 场</small></td>
+                  <td><input v-model="s.title" class="input sm"/><input v-model="s.shotSize" class="input sm" placeholder="景别"/><input v-model="s.cameraMove" class="input sm" placeholder="运镜"/><label>时长 <input v-model.number="s.duration" type="number" min="3" :max="activeDrama.maxShotSeconds||10" class="input sm num"/> s</label></td>
+                  <td><textarea v-model="s.description" rows="3" class="sc-textarea" placeholder="动作"/><textarea v-model="s.dialogue" rows="2" class="sc-textarea" placeholder="对白"/><details><summary>生成提示词（编辑动作后请同步确认）</summary><textarea v-model="s.keyframePrompt" rows="2" class="sc-textarea" placeholder="首帧提示词"/><textarea v-model="s.videoPrompt" rows="3" class="sc-textarea" placeholder="视频提示词"/></details></td>
+                  <td><input v-model="s.sceneName" class="input sm" placeholder="场景"/><small>{{s.characters?.join('、')}}</small><small>道具：{{s.props?.join('、')||'无'}}</small><input class="input sm" :value="(s.referenceImages||[]).join('，')" @change="editReferenceLabels(s,$event.target.value)"/><small v-for="(slot,i) in referenceSlots(s)" :key="i" :class="{'sc-err':!slot.asset}">图{{i+1}} · {{slot.asset?.name||'未匹配：'+slot.label}}</small><small v-if="s.propLedger">{{ JSON.stringify(s.propLedger) }}</small></td>
+                  <td><select v-model="s.driveMode" class="input sm"><option value="reference">参考图</option><option value="keyframe">首帧</option><option value="prev_frame" :disabled="idx===0">接上一镜尾帧</option></select><small>{{s.transition||'未指定'}}</small><small v-if="s.videoUrl">已有视频</small></td>
+                  <td><button class="btn btn-xs" :disabled="idx===0" @click="moveShot(idx,-1)">上移</button><button class="btn btn-xs" :disabled="idx===activeEpisode.shots.length-1" @click="moveShot(idx,1)">下移</button><button class="btn btn-xs danger" @click="removeShot(s.id)">删除</button></td>
+                </tr></tbody></table></div>
+            </div>
+          </div>
+
+          <!-- ==================== 05 视频制作 ==================== -->
+          <div v-else-if="activeEpisode.step === 'video'" class="stage-card">
+            <div class="stage-head">
+              <div class="sh-left">
+                <span class="step-num">05</span>
+                <h2>视频制作</h2>
+              </div>
+              <div class="sh-right">
+                <select v-model="activeEpisode.videoPromptSkillId" class="input sm skill-select" title="视频提示词 Skill">
+                  <option v-for="skill in videoPromptSkills" :key="skill.id" :value="skill.id">{{ skill.name }}</option>
+                </select>
                 <label class="chain-toggle" title="同场景相邻镜头自动使用上一镜尾帧做首帧（超过2代防劣化自动降级为参考图），切换场景自动断开">
                   <input type="checkbox" :checked="activeEpisode.autoChainSameScene !== false" :disabled="batchVideoRunning || batchKeyframeRunning" @change="toggleAutoChain" />
                   <span>同场景自动尾帧接戏</span>
@@ -2065,7 +2190,7 @@ function sendExportToCanvas() {
                 </button>
                 <button v-else class="btn btn-sm danger" @click="stopBatchVideos"><Square :size="12" /> {{ videoBatch?.serial ? '停止顺序生成' : '停止批量' }}</button>
                 <button class="btn btn-sm" :disabled="clearingShots || batchVideoRunning || batchKeyframeRunning || breaking || !activeEpisode.shots.length" @click="repairEpisodeReferences"><Link2 :size="13" /> 绑定本集参考图</button>
-                <button class="btn btn-sm" :disabled="clearingShots" @click="addManualShot"><Plus :size="13" /> 新增镜头</button>
+                <button class="btn btn-sm" @click="goStep('storyboard')">编辑分镜</button>
               </div>
             </div>
 
@@ -2077,7 +2202,7 @@ function sendExportToCanvas() {
               <div v-if="!activeEpisode.shots.length" class="inner-empty">
                 <Video :size="28" />
                 <strong>还没有分镜</strong>
-                <p>点击「AI 拆解分镜」让分镜 Skill 自动按单镜时长拆分镜头；若你的改写剧本已包含 <code>[Shot 1]</code> 标记，也可点「按 [Shot] 秒拆」。</p>
+                <p>先在「分镜拆解」步骤确认镜头，再回来生成视频。 <button class="btn btn-sm" @click="goStep('storyboard')">去分镜拆解</button></p>
               </div>
               <div v-else class="shot-list" :inert="clearingShots">
                 <article v-for="(s, idx) in activeEpisode.shots" :key="s.id" :data-batch-owner="s.id" class="shot-card" :class="s.status">
@@ -2094,11 +2219,7 @@ function sendExportToCanvas() {
                         <option value="prev_frame" :disabled="idx === 0">上一镜尾帧接戏</option>
                       </select>
                     </div>
-                    <div class="sc-head-btns">
-                      <button class="icon-btn sm" :disabled="idx === 0" @click="moveShot(idx, -1)"><ChevronUp :size="13" /></button>
-                      <button class="icon-btn sm" :disabled="idx === activeEpisode.shots.length - 1" @click="moveShot(idx, 1)"><ChevronDown :size="13" /></button>
-                      <button class="icon-btn sm" @click="removeShot(s.id)"><Trash2 :size="13" /></button>
-                    </div>
+
                   </div>
 
                   <div class="prod-row">
@@ -2272,11 +2393,11 @@ function sendExportToCanvas() {
             </div>
           </div>
 
-          <!-- ==================== 05 拼接导出 ==================== -->
+          <!-- ==================== 06 拼接导出 ==================== -->
           <div v-else-if="activeEpisode.step === 'export'" class="stage-card">
             <div class="stage-head">
               <div class="sh-left">
-                <span class="step-num">05</span>
+                <span class="step-num">06</span>
                 <h2>拼接导出</h2>
               </div>
               <div class="sh-right">
@@ -2295,16 +2416,17 @@ function sendExportToCanvas() {
                 <div v-if="!exportableShots.length" class="inner-empty">
                   <Film :size="26" />
                   <strong>还没有可导出的分镜视频</strong>
-                  <p>请先到「04 视频制作」生成至少 1 个镜头的视频。</p>
+                  <p>请先到「05 视频制作」生成至少 1 个镜头的视频。</p>
                 </div>
-                <label v-for="(s, i) in exportableShots" :key="s.id" class="exp-item">
+                <div v-for="(s, i) in exportableShots" :key="s.id" class="exp-item">
                   <input v-model="s.includeExport" type="checkbox" />
                   <video :src="s.videoUrl" muted preload="metadata"></video>
                   <div class="exp-info">
                     <strong>#{{ i + 1 }} {{ s.title }}</strong>
                     <span>{{ s.duration }}s · {{ s.shotSize }}</span>
                   </div>
-                </label>
+                  <button class="btn btn-xs" :disabled="exporting||i===0" @click="moveExportShot(i,-1)">上移</button><button class="btn btn-xs" :disabled="exporting||i===exportableShots.length-1" @click="moveExportShot(i,1)">下移</button>
+                </div>
               </div>
 
               <div class="export-preview">
@@ -2462,7 +2584,7 @@ function sendExportToCanvas() {
 .hub-ep-sub { font-size: 11.5px; color: var(--muted); }
 .hub-ep-actions { display: flex; align-items: center; gap: 5px; margin-top: auto; padding-top: 4px; }
 
-/* 单集 5 步工作台 */
+/* 单集 6 步工作台 */
 .ep-shell { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .ep-topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-shrink: 0; flex-wrap: wrap; }
 .ep-top-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -2643,4 +2765,22 @@ function sendExportToCanvas() {
 .wardrobe-panel strong{font-size:12px}.wardrobe-refs{display:grid;grid-template-columns:1fr 1fr;gap:6px}
 .wardrobe-ref{border:1px dashed var(--line);border-radius:6px;padding:5px;display:flex;align-items:center;flex-direction:column;gap:3px;min-width:0}
 .wardrobe-ref img{width:100%;height:78px;object-fit:contain;cursor:pointer}.wardrobe-ref span{font-size:11px;color:var(--muted);height:30px}
+
+.production-summary{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--line,#ddd);font-size:13px}
+.source-outline label{width:100%}.source-outline pre{white-space:pre-wrap;max-height:180px;overflow:auto}
+.scene-cards{display:grid;gap:12px;padding:12px}
+.scene-card{border:1px solid var(--line,#ddd);border-radius:10px;padding:14px;min-width:0}
+.scene-heading{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.scene-tags{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;font-size:12px;opacity:.8}
+.scene-card pre{font:inherit;font-size:13px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}
+.asset-confirm{font-size:12px;display:flex;gap:5px;align-items:center}
+.storyboard-table-wrap{overflow:auto;padding:12px;max-width:100%}
+.storyboard-table{width:100%;min-width:920px;table-layout:fixed;border-collapse:collapse;font-size:12px}
+.storyboard-table th,.storyboard-table td{border-bottom:1px solid var(--line,#ccc);padding:9px;vertical-align:top;text-align:left}
+.storyboard-table th{position:sticky;top:0;background:var(--panel-soft,#eee);color:var(--ink,#333)}
+.storyboard-table th:nth-child(1){width:7%}.storyboard-table th:nth-child(2){width:22%}.storyboard-table th:nth-child(3){width:29%}.storyboard-table th:nth-child(4){width:21%}.storyboard-table th:nth-child(5){width:14%}.storyboard-table th:nth-child(6){width:7%}
+.production-summary select{width:auto;min-width:130px;max-width:300px}
+.storyboard-table td input,.storyboard-table td textarea,.storyboard-table td select{width:100%;margin-bottom:4px;box-sizing:border-box}
+.storyboard-table small{display:block;overflow-wrap:anywhere;margin:3px 0}
+.storyboard-table td:last-child button{display:block;margin-bottom:4px}
 </style>

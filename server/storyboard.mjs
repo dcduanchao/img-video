@@ -1,3 +1,4 @@
+import { scriptScenes, scriptRevision } from './productionScenes.mjs'
 /**
  * 服务端分块拆镜引擎（storyboard.split）
  * - 按场次 / Token 预算自动切块
@@ -72,8 +73,8 @@ export function splitStoryboardScript(scriptText, { maxChars = 2400, maxScenes =
 }
 
 function normalizeShot(s, i, maxShotSeconds) {
-  const rawDur = Number(s?.duration) || 5
-  const duration = Math.max(2, Math.min(rawDur, Number(maxShotSeconds) || 10))
+  const duration = Number(s?.duration)
+  if(!Number.isFinite(duration)||duration<3||duration>Number(maxShotSeconds)) throw Error('分镜时长不合法：必须为 3–'+maxShotSeconds+' 秒，超长动作须拆为连续镜头')
   return {
     id: `shot_${Date.now()}_${i}_${crypto.randomBytes(2).toString('hex')}`,
     clipId: s?.clipId,
@@ -86,6 +87,7 @@ function normalizeShot(s, i, maxShotSeconds) {
     characters: Array.isArray(s?.characters) ? s.characters.map(String) : [],
     characterLooks:s?.characterLooks&&typeof s.characterLooks==='object'&&!Array.isArray(s.characterLooks)?s.characterLooks:{},
     props: Array.isArray(s?.props) ? s.props.map(String) : [],
+    propLedger:s?.propLedger||s?.prop_ledger||s?.ledger||null,
     duration,
     shotSize: String(s?.shotSize || '中景').trim(),
     cameraMove: String(s?.cameraMove || '平稳运镜').trim(),
@@ -135,7 +137,7 @@ function applyAutoChain(shots, enabled = true) {
       continue
     }
     const prev = shots[i - 1]
-    const sameScene = Boolean(prev?.sceneName?.trim() && prev.sceneName.trim() === s?.sceneName?.trim() && (!s.transition || s.transition === 'CONTINUE'))
+    const sameScene = Boolean(prev?.sceneName?.trim() && prev.sceneName.trim() === s?.sceneName?.trim() && (!prev.sceneNum||!s.sceneNum||prev.sceneNum===s.sceneNum) && (!s.transition || s.transition === 'CONTINUE'))
     if (sameScene) {
       if (!s.keyframeAssetId && !s.keyframeSrc) s.driveMode = 'prev_frame'
     } else if (s.driveMode === 'prev_frame') {
@@ -154,6 +156,9 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     if (!model) throw new Error('未指定文本模型')
 
     const scriptText = String(p.scriptText || '').trim()
+    const originalEpisode=p.dramaId&&p.episodeId?dbStore.getDramaItem(p.dramaId)?.episodes?.find(e=>e.id===p.episodeId):null
+    if(p.dramaId&&p.episodeId&&!originalEpisode)throw Error('剧集不存在')
+    if(originalEpisode&&p.expectedScript!==undefined&&String(originalEpisode.rewrittenScript||originalEpisode.sourceText||'').trim()!==String(p.expectedScript).trim())throw Error('剧本已修改，请重新提交拆镜')
     if (!scriptText) throw new Error('剧本内容为空，无法拆镜')
 
     const maxShotSeconds = Math.max(3, Number(p.maxShotSeconds) || 10)
@@ -172,16 +177,10 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
 
     // 复用断点中的分块列表，确保重启/重试后索引严格一致
     const prevCp = task.checkpoint && typeof task.checkpoint === 'object' ? task.checkpoint : {}
-    const chunks = Array.isArray(prevCp.chunks) && prevCp.chunks.length
-      ? prevCp.chunks
-      : splitStoryboardScript(scriptText, { maxChars: maxChunkChars, maxScenes: 1 })
+    const units=scriptScenes(scriptText,p.episodeId).flatMap(scene=>splitStoryboardScript(scene.scriptText,{maxChars:maxChunkChars,maxScenes:1}).map(text=>({text,index:scene.index})))
+    const chunks = Array.isArray(prevCp.chunks)&&prevCp.chunks.length?prevCp.chunks:units.map(x=>x.text)
     if (!chunks.length) throw new Error('未切分出有效剧本内容')
-
-    const sceneIndices=[];let sceneNum=0
-    for(const chunk of chunks){
-      if(!sceneNum||/^\s*(?:#{1,6}\s*|\*\*)?(?:(?:第\s*)?[\d一二三四五六七八九十百零两]+\s*场|场(?:次|景)?\s*[\d一二三四五六七八九十百零两]+|Scene\s+\d+|(?:INT|EXT)\.)/i.test(chunk))sceneNum++
-      sceneIndices.push(sceneNum)
-    }
+    const sceneIndices=Array.isArray(prevCp.sceneIndices)?prevCp.sceneIndices:chunks.length===units.length?units.map(x=>x.index):chunks.map((_,i)=>i+1)
     const completedChunks = { ...(prevCp.completedChunks || {}) }
     const countDone = () => Object.keys(completedChunks).length
     const countShots = () => Object.values(completedChunks).reduce((sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0), 0)
@@ -214,7 +213,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         current: countDone(),
         total: chunks.length,
         msg,
-        checkpoint: { chunks, completedChunks },
+        checkpoint: { chunks, sceneIndices, completedChunks },
       })
     }
 
@@ -222,14 +221,15 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       ? `从断点恢复：已完成 ${countDone()}/${chunks.length} 块（${countShots()} 镜）…`
       : `开始拆镜：共 ${chunks.length} 块（每批目标 ${budget.shotsPerBatch} 镜）`)
 
-    function buildSystemForChunk(chunkText) {
-      const relevant = selectRelevantAssets(allAssets, chunkText)
+    function buildSystemForChunk(chunkText,idx) {
+      const scoped=allAssets.filter(a=>a.sources?.some(s=>s.episodeId===p.episodeId&&s.sceneIndex===sceneIndices[idx]))
+      const relevant=[...new Map([...scoped,...selectRelevantAssets(allAssets,chunkText)].map(a=>[a.id||a.storyCode||a.type+':'+a.name,a])).values()]
       const assetList = relevant.length
         ? relevant.map((a) => `- [${a.type || a.kind}] ${a.name}（资产ID:${a.id||a.storyCode||a.name}）：${assetDescription(a)}${a.type==='character'?'；可用造型：基础造型、'+[...(a.looks||[]).map(v=>v.name),...(a.variants||[]).map(v=>v.label||v.name||v)].filter(Boolean).join('、'):''}`).join('\n')
         : '（暂未提取资产，可直接按剧本中的角色与场景命名）'
       return [
         skillBody || '将剧本拆解为分镜 JSON：{ "shots": [...] }。',
-        `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长上限：${maxShotSeconds} 秒（超过必须拆成连续镜头）\n- 单次建议产出：${budget.shotsPerBatch} 镜以内（保证完整输出不截断）`,
+        `\n# 制作参数\n- 画幅比例：${aspect}\n- 单镜时长 3–${maxShotSeconds} 秒（动作完整优先，短对白/反应镜头3–5秒，连续动作可接近时长上限，不统一写成5秒；超过必须拆成连续镜头）\n- 单次建议产出：${budget.shotsPerBatch} 镜以内（保证完整输出不截断）`,
         stylePrompt ? `\n# 全局画风\n${stylePrompt}` : '',
         '输出精简合法 JSON（不缩进、不重复模板化画质词）；description 写本镜叙事动作，keyframePrompt 写开场静态构图，videoPrompt 保留可直接拍摄的动态动作、运镜、对白与参考名。不要在各字段机械复述同一段内容，不删减剧情、对白或镜头。',
         '\n# 角色服装连续性\n每镜输出 characterLooks 对象，仅在剧本明确换装或指定服装时用角色标准名为键、已建档造型名称为值；明确换回基础服装时值为“基础造型”。未换装时省略键，由程序沿时间线继承。禁止将一人的服装套给其他角色。',
@@ -241,7 +241,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       let lastErr
       for (let attempt = 1; attempt <= 3; attempt++) {
         if (ctx.isCancelled()) return []
-        const system = buildSystemForChunk(chunk)
+        const system = buildSystemForChunk(chunk,idx)
         const userContent = `只拆解当前剧本分块内的全部内容，保持原顺序、对白和动作，不重复上一块，不遗漏结尾。严格输出完整 JSON。${previousContext}\n\n${chunk}`
         const inputEst = estimateTokens(system) + estimateTokens(userContent) + 32
         if (inputEst > budget.availableInput && depth < 4 && chunk.length >= 400) {
@@ -322,6 +322,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
     await Promise.all(Array.from({ length: pool }, worker))
     if (ctx.isCancelled()) return { cancelled: true, completedChunks: countDone(), totalChunks: chunks.length }
     if (failure) throw failure
+    if(originalEpisode){const live=dbStore.getDramaItem(p.dramaId)?.episodes?.find(e=>e.id===p.episodeId);if(!live||String(live.rewrittenScript||live.sourceText||'').trim()!==String(originalEpisode.rewrittenScript||originalEpisode.sourceText||'').trim()||JSON.stringify(live.shots||[])!==JSON.stringify(originalEpisode.shots||[]))throw Error('拆镜期间剧本或旧分镜已修改，未覆盖最新内容')}
 
     // 按块序合并并重排 clipId / 镜号
     const merged = []
@@ -330,7 +331,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       const list = completedChunks[String(i)] || []
       const clipMap = new Map()
       for (const s of list) {
-        const copy = { ...s, sceneNum: sceneIndices[i] || 1 }
+        const copy = { ...s, sceneNum: sceneIndices[i] || 1, sceneId:String(p.episodeId||'')+':scene:'+(sceneIndices[i]||1) }
         if (copy.clipId == null) copy.clipId = nextClipId++
         else {
           const key = String(copy.clipId)
@@ -409,6 +410,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
         const ep = (drama.episodes || []).find((e) => e.id === p.episodeId)
         if (!ep) return
         ep.shots = merged
+        ep.storyboardRevision=scriptRevision(scriptText)
         if (ep.autoChainSameScene === undefined) ep.autoChainSameScene = true
         ep.updatedAt = nowIso()
       })
@@ -418,7 +420,7 @@ export function createSplitStoryboardHandler({ dbStore, skillsDir }) {
       current: chunks.length,
       total: chunks.length,
       msg: `拆镜完成：共 ${chunks.length} 块 · ${merged.length} 镜`,
-      checkpoint: { chunks, completedChunks, done: true },
+      checkpoint: { chunks, sceneIndices, completedChunks, done: true },
     })
 
     return {
